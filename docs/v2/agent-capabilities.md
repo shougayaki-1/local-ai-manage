@@ -16,6 +16,7 @@
 | 利用上限検知 | △ 構造化エラー、account 更新。版・契約依存 | △ SDK `rate_limit_event` の rejected。credit 不足を別分類 | △ ACP が provider の status/error を伝達。429 単独は分類に不足 | △ usage と agent error。usage が使えない認証方式では専用契約を要確認 | — 契約枠。過負荷やコンテキスト長は別分類 |
 | リセット時刻 | △ 確認済み bucket の `resetsAt` | △ SDK event の任意 `resetsAt`、全 window 保証なし | △ ACP が provider の retryAfterMs を伝達する場合あり。絶対 reset 時刻とは区別 | △ 対応契約の usage が返す model group ごとの時刻 | — ローカル契約枠 |
 | 認証状態 | ○ App Server `account/read`、秘匿項目を除外 | ○ `claude auth status` / SDK `accountInfo()`、status と inference 成功を区別 | △ credential/provider の存在を観測。認証の有効性は別 | △ 設定済み認証の headless エラー。非対話 status の安定契約は要確認 | — localhost API。接続可否と cloud credential は別 |
+| アカウント選択と分離 | △ 管理済み CODEX_HOME、対象版で照合 | △ CLAUDE_CONFIG_DIR、Console の API key なしでは例外あり | △ 公式 auth list/switch、server/DB ごとに分離 | △ 公式 OAuth/Cloud/ADC。並行多プロフィールは未確認 | — ローカル backend |
 | サンドボックス・権限 | ○ sandbox policy / approval policy、権限昇格を禁止 | ○ permissions / `canUseTool` と設定、OS 隔離は Worker 側でも必須 | ○ permission rules、plugins/hooks を固定。OS 隔離は親で実装 | ○ execution/permission mode と allowlist。headless の soft deny を成功扱いにしない | — ツール実行を許可するのはホスト Agent |
 
 ## 採用面と契約の境界
@@ -26,7 +27,7 @@
 - **Antigravity と Gemini**。公式 `agy` に headless/ACP があるため、デスクトップ操作の自動化を前提にせず統合できる。デスクトップ App の検出だけでは CLI 通過条件を満たさない。既存 Gemini CLI は旧環境として認証・プランをプローブ対象にし、新規の既定は `agy`。必要なら公式 Gemini Developer API/Vertex AI を別 inference provider とし、契約を明示して別途承認する。Google の Python Antigravity SDK は独立した認証と runtime を要するため初期 Node daemon では CLI を選ぶ。 [公式 Antigravity][4] [Google の移行案内][6]
 - **Ollama / Local LLM**。初期は OpenCode 等の coding Agent と、loopback 限定の Ollama backend を組み合わせる。モデル名だけでローカル処理を保証せず、cloud model/自動 pull を除外。digest、tool calling と context、温度・think 対応、機械容量を確認する。 [公式 Ollama][5]
 
-各 adapter の受入では disposable Git repo と fake provider で model ピン留め、stream schema、同一 session の再開、中断・子孫プロセス終了、認証喪失、quota、禁止 tool、設定上書き拒否を確認する。schema が違う場合は capability を unknown へ降格して監査に残す。実認証や推論を使った確認は契約・支出許可のある環境で別途実施する。
+各 adapter の受入では disposable Git repo と fake provider で model ピン留め、stream schema、同一 session の再開、中断・子孫プロセス終了、認証喪失、quota、禁止 tool、設定上書き拒否を確認する。schema が違う場合は capability を unknown へ降格して監査に残す。実認証や推論を使った確認は契約・支出許可のある環境で別途実施する。 [公式認証経路と割り当て](account-management.md) · [異常終了の分類](agent-failures.md)
 
 [1]: https://learn.chatgpt.com/docs/app-server
 [2]: https://code.claude.com/docs/en/agent-sdk/typescript
