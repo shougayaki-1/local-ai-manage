@@ -17,6 +17,8 @@ export type Execution = Readonly<{
   launchClaimed?: true;
   launchIntent?: LaunchIntent;
   events?: readonly AgentEvent[];
+  launchReports?: readonly LaunchReceipt[];
+  exitReports?: readonly ExitReceipt[];
   exitEvidence?: ExitReceipt;
   evidenceConflict?: true;
 }>;
@@ -93,11 +95,12 @@ export function markRunning(execution: Execution, receipt: LaunchReceipt): Execu
   requireState(task.status === 'reserved' && attempt.status === 'launching' && reservation.status === 'launching'
     && receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
   const observed = { ...attempt, effectiveRoute: receipt.effectiveRoute };
+  const recorded = recordLaunchReport(execution, receipt);
   if (!sameRoute(attempt.spec.route, receipt.effectiveRoute)) {
-    return conflictingEvidence({ ...execution, attempt: observed });
+    return conflictingEvidence({ ...recorded, attempt: observed });
   }
   return {
-    ...execution,
+    ...recorded,
     task: { ...task, status: 'running', revision: task.revision + 1 },
     attempt: { ...observed, status: 'running', revision: attempt.revision + 1,
       sessionId: attempt.spec.intent.kind === 'native_resume' ? attempt.spec.intent.sessionId : null },
@@ -105,19 +108,34 @@ export function markRunning(execution: Execution, receipt: LaunchReceipt): Execu
   };
 }
 
+function recordLaunchReport(execution: Execution, receipt: LaunchReceipt): Execution {
+  const reports = execution.launchReports ?? [];
+  return reports.some(prior => isDeepStrictEqual(prior, receipt)) ? execution
+    : { ...execution, launchReports: [...reports, receipt] };
+}
+
+/** Preserve supervisor reports that contradict the Gate's durable launch decision. */
+export function recordUnpermittedLaunch(execution: Execution, receipt: LaunchReceipt | null): Execution {
+  if (receipt) requireState(receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
+  return conflictingEvidence(receipt ? recordLaunchReport(execution, receipt) : execution);
+}
+
 /** Record trusted supervisor evidence for a previously committed launch. This grants no start authority. */
 export function recoverLaunchReceipt(execution: Execution, receipt: LaunchReceipt): Execution {
   const { task, attempt, reservation } = execution;
   requireState(receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
-  if (attempt.effectiveRoute && sameRoute(attempt.effectiveRoute, receipt.effectiveRoute)) return execution;
-  requireState(task.status === 'reconcile_required' && attempt.status === 'reconcile_required'
-    && reservation.status === 'reconciling' && execution.launchClaimed, 'launch_not_recoverable');
-  if (execution.evidenceConflict) return execution;
+  if (execution.evidenceConflict && execution.exitEvidence?.kind !== 'never_started_confirmed') return execution;
+  const recorded = recordLaunchReport(execution, receipt);
+  if (execution.exitEvidence?.kind === 'never_started_confirmed') return conflictingEvidence(recorded);
+  if (attempt.effectiveRoute && sameRoute(attempt.effectiveRoute, receipt.effectiveRoute)) return recorded;
+  requireState((task.status === 'reconcile_required' && attempt.status === 'reconcile_required'
+    && reservation.status === 'reconciling' && execution.launchClaimed)
+    || reservation.status === 'released' && attempt.effectiveRoute, 'launch_not_recoverable');
   if (attempt.effectiveRoute || !sameRoute(attempt.spec.route, receipt.effectiveRoute)) {
-    return conflictingEvidence(execution);
+    return conflictingEvidence(recorded);
   }
   return {
-    ...execution,
+    ...recorded,
     attempt: {
       ...attempt, effectiveRoute: receipt.effectiveRoute, revision: attempt.revision + 1,
       sessionId: attempt.spec.intent.kind === 'native_resume' ? attempt.spec.intent.sessionId : attempt.sessionId,
@@ -161,8 +179,8 @@ function eventOrder(execution: Execution, event: AgentEvent, observedAt: EpochMs
 }
 
 function conflictingEvidence(execution: Execution): Execution {
-  if (execution.evidenceConflict || execution.reservation.status === 'released') return execution;
-  const waiting = requireReconciliation(execution);
+  if (execution.evidenceConflict) return execution;
+  const waiting = execution.reservation.status === 'released' ? execution : requireReconciliation(execution);
   return {
     ...waiting,
     evidenceConflict: true,
@@ -226,36 +244,41 @@ export function settleExecution(
   checkpoint?: Checkpoint,
 ): Execution {
   const { task, reservation } = execution;
-  if (reservation.status === 'released' || execution.evidenceConflict) return execution;
   let pending = execution;
-  let { attempt } = execution;
-  if (completion) {
-    const order = eventOrder(execution, completion, observedAt);
-    if (order === 'conflict') return conflictingEvidence(execution);
-    if (order === 'next') {
-      requireState(attempt.status === 'running' || attempt.status === 'reconcile_required', 'unexpected_completion');
-      attempt = {
-        ...attempt, lastSequence: completion.sequence, revision: attempt.revision + 1,
-        completion: { sequence: completion.sequence, occurredAt: completion.occurredAt, observedAt, outcome: completion.outcome },
-      };
-      pending = { ...execution, attempt, events: [...execution.events ?? [], completion] };
-    }
-  }
   if (exit && owns(execution, exit)
     && (exit.kind === 'exit_confirmed' || exit.kind === 'never_started_confirmed')) {
-    if (pending.exitEvidence && pending.exitEvidence.kind !== exit.kind) return conflictingEvidence(pending);
-    if (!pending.exitEvidence) {
-      attempt = { ...attempt, revision: attempt.revision + 1 };
-      pending = { ...pending, attempt, exitEvidence: exit };
+    const reports = execution.exitReports ?? (execution.exitEvidence ? [execution.exitEvidence] : []);
+    if (!reports.some(prior => isDeepStrictEqual(prior, exit))) {
+      pending = { ...execution, exitReports: [...reports, exit], exitEvidence: execution.exitEvidence ?? exit,
+        attempt: { ...execution.attempt, revision: execution.attempt.revision + 1 } };
+    }
+    if (pending.exitEvidence?.kind !== exit.kind) pending = conflictingEvidence(pending);
+  }
+  if (completion && !pending.evidenceConflict) {
+    const order = eventOrder(pending, completion, observedAt);
+    if (order === 'conflict' || order === 'next' && reservation.status === 'released') {
+      const events = pending.events ?? [];
+      if (!events.some(prior => isDeepStrictEqual(prior, completion))) {
+        pending = conflictingEvidence({ ...pending, events: [...events, completion] });
+      }
+    } else if (order === 'next') {
+      const { attempt } = pending;
+      requireState(attempt.status === 'running' || attempt.status === 'reconcile_required', 'unexpected_completion');
+      pending = { ...pending, attempt: {
+        ...attempt, lastSequence: completion.sequence, revision: attempt.revision + 1,
+        completion: { sequence: completion.sequence, occurredAt: completion.occurredAt, observedAt, outcome: completion.outcome },
+      }, events: [...pending.events ?? [], completion] };
     }
   }
+  const { attempt } = pending;
+  const neverStarted = pending.exitEvidence?.kind === 'never_started_confirmed';
+  if (neverStarted && (pending.launchReports?.length || attempt.effectiveRoute || attempt.lastSequence > 0)) {
+    return conflictingEvidence(pending);
+  }
+  if (reservation.status === 'released' || pending.evidenceConflict) return pending;
   const awaitingExit = pending;
   if (!pending.exitEvidence) return requireReconciliation(awaitingExit);
 
-  const neverStarted = pending.exitEvidence.kind === 'never_started_confirmed';
-  if (neverStarted && (attempt.effectiveRoute || attempt.lastSequence > 0)) {
-    return conflictingEvidence(awaitingExit);
-  }
   const outcome = attempt.completion?.outcome;
   // A confirmed process exit can still leave unknown side effects.
   if (!neverStarted && (!outcome || outcome.kind === 'unknown' || !attempt.effectiveRoute

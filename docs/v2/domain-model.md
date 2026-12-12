@@ -80,3 +80,11 @@ Issue #23 の検証はマージ後の専用 worktree で実施。Node 24.12.0、
 `recordAgentEvent` は起動が確認できてから未処理イベントを順番に反映する。`settleExecution` は完了通知と独立した終了証跡を別々に保存し、到着順序にかかわらず、起動・終了・既知の完了結果がそろった時点で解放する。候補の場合は seal 済み checkpoint の照合も必要。欠番は再取得し、同じ sequence の矛盾、実効 Route の不一致、終了証跡の矛盾は予約を維持したまま停止する。起動が永久に取り消され、副作用がないことを同じ Supervisor が確定した場合は `never_started_confirmed` を保存して解放できる。PID 不在やタイムアウトは確定証跡として使えない。
 
 集約と監査履歴は CAS で保存する。失敗・応答喪失時は集約を再読取し、同じ証跡だけを再提出する。互換用の旧スナップショットに起動許可やイベントの証跡がなければ、不明な証跡を補完せず照合を継続する。
+
+### Attempt ごとの解放記録（SQLite #25 の受入契約）
+
+`ExecutionStore.read` は Task の最新状態を返す。`readAttempt` は Task が次の Attempt に進んだ後も、同じ `LaunchIntent` の実行履歴を返す。保存する binding は canonical repository ID、Gate Run ID、Task ID、Attempt ID、Reservation ID、Worker ID、owner epoch、fence、worktree と Git common dir の両 identity。Attempt ID と (repository ID, Gate Run ID) は一意。いずれの値も後から付け替えない。
+
+Gate の予約後、bind の前に、保存済み Domain 予約の revision を照合して `registerLaunchIntent` を記録する。登録には完全一致した binding が必要。既存の予約や台帳から関係を立証できない場合は手動照合まで保持する。通常の更新は Task snapshot、Attempt と予約、起動・完了・終了・取消証跡、解放状態、矛盾、Attempt revision、正規化した監査を同じ CAS transaction で確定させる。Domain 解放とその証跡が別々に見える中間状態を許さない。SQLite #25 では一意制約、CAS と監査の原子性、コミット前後のプロセス停止と応答喪失、旧 Attempt を保持した次回予約を検証する。
+
+Gate 枠の解放確認と、解放済み Attempt への追加証跡は Attempt revision の CAS で保存する。Gate の解放確認が済むまで、同じ repo の別 Attempt は起動できない。矛盾が発見された repo の新規起動も拒否する。既に別 Attempt が存在していても、その Task 状態、実行予約、session、worktree を巻き戻さない。過去の起動証跡と取消証跡が両方届けば、受信順にかかわらず監査付きの矛盾として保存する。旧形式から移行する際に証跡や Gate 解放確認を推測で補わない。

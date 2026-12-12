@@ -1,3 +1,4 @@
+import type { LaunchIntent } from './launch-intent.ts';
 import type { AgentEvent, Completion, Execution } from './lifecycle.ts';
 import type {
   AccountIdentity, Capability, Checkpoint, EpochMs, ExecutionOwner, Id, QuotaObservation, Revision, RunRoute, RunSpec, Verification,
@@ -20,10 +21,28 @@ export type ExecutionSnapshot = Readonly<{
   execution: Execution;
 }>;
 
-/** Atomically commits the aggregate and its audit event using compare-and-swap. */
+export type AttemptRelease = Readonly<{
+  intent: LaunchIntent;
+  revision: Revision;
+  /** The retained execution contains the Attempt, Domain reservation state and its evidence. */
+  execution: Execution;
+  gateRelease: 'pending' | 'confirmed';
+  audit: readonly Readonly<{ revision: Revision; event: AuditEvent }>[];
+}>;
+
 export interface ExecutionStore {
   read(taskId: Id<'task'>): Promise<ExecutionSnapshot | null>;
+  /** CAS the current snapshot, matching Attempt record, and audit together, including Domain release. */
   commit(expectedRevision: Revision, value: ExecutionSnapshot, audit: AuditEvent): Promise<void>;
+  /** CAS the current reservation's revision and journal its exact intent before Gate bind. Idempotent. */
+  registerLaunchIntent(intent: LaunchIntent, expectedTaskRevision: Revision, audit: AuditEvent): Promise<void>;
+  readAttempt(intent: LaunchIntent): Promise<AttemptRelease | null>;
+  /** CAS late evidence or Gate confirmation against the released Attempt alone. */
+  commitReleasedAttempt(
+    expectedRevision: Revision, execution: Execution, gateRelease: AttemptRelease['gateRelease'], audit: AuditEvent,
+  ): Promise<void>;
+  /** Repository-wide unresolved evidence and other Attempts with unconfirmed Gate release block start. */
+  launchBlocked(intent: LaunchIntent): Promise<boolean>;
 }
 
 export type StartInput =
