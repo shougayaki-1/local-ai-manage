@@ -1,0 +1,379 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { approvalStatus, parseGrant } from '../src/approval-policy.ts';
+import { approvalCovers, launchBlock } from '../src/v2/authority.ts';
+import type { DispatchFacts } from '../src/v2/authority.ts';
+import { deferred, FakeAgentAdapter, FakeClock, FakeExecutionStore, FakeVerifier, fakeRun } from '../src/v2/fakes.ts';
+import {
+  authorizeAgentStart, authorizePublication, beginLaunch, exhaustRepairs, markRunning, pauseQueuedTask, preparePublication,
+  recordAgentEvent, recordDraft, recordMerged, requeueTask, reserveTask, settleExecution,
+} from '../src/v2/lifecycle.ts';
+import type { AgentEventHeader, Completion } from '../src/v2/lifecycle.ts';
+import { initialLocalInferenceSlots, parseId } from '../src/v2/model.ts';
+import type {
+  Approval, ApprovalTarget, Attempt, Capability, Checkpoint, ExecutionOutcome, ExitReceipt, LaunchReceipt,
+  QuotaObservation, Reservation, RunRoute, RunSpec, Session, Task, Verification,
+} from '../src/v2/model.ts';
+import { acceptQuotaObservation, classifyAgentError, startInputMatches } from '../src/v2/observations.ts';
+import type { AuditEvent } from '../src/v2/ports.ts';
+
+function id<Entity extends string>(value: number) {
+  return parseId<Entity>(`00000000-0000-4000-8000-${String(value).padStart(12, '0')}`);
+}
+
+const projectId = id<'project'>(1);
+const issueId = id<'issue'>(2);
+const taskId = id<'task'>(3);
+const agentId = id<'agent'>(4);
+const providerId = id<'provider'>(5);
+const accountId = id<'account'>(6);
+const profileId = id<'authProfile'>(7);
+const poolId = id<'quotaPool'>(8);
+const workerId = id<'worker'>(9);
+const machineId = id<'machine'>(23);
+const attemptId = id<'attempt'>(10);
+const reservationId = id<'reservation'>(11);
+const sessionId = id<'session'>(12);
+const checkpointId = id<'checkpoint'>(13);
+const scope = { projectId, issueId, taskId, policyRevision: 2 };
+const worktree = { identity: 'synthetic-worktree', gitCommonDirIdentity: 'git-identity' };
+const diff = { base: 'base', head: 'head', digest: 'sha256:draft' };
+const finalDiff = { ...diff, head: 'candidate', digest: 'sha256:candidate' };
+const profile = { accountId, profileId, generation: 1, namespace: 'isolated' } as const;
+const route = { agentId, providerId, model: 'pinned-model', effort: 'exact',
+  backend: { kind: 'remote', profile, quotaPoolIds: [poolId], spend: 'included_only' } } as const satisfies RunRoute;
+const queued: Task = { id: taskId, projectId, issueId, policyRevision: 2, revision: 0,
+  generation: 1, status: 'queued', attemptId: null, attemptCount: 0, checkpointId: null,
+  sessionId: null, draftPrId: null, publication: null, lastOutcome: null, repairBudget: 1, repairsUsed: 0 };
+const spec: RunSpec = { version: 1, scope, attemptId, reservationId, fence: 'fence', route, capabilityRevision: 2,
+  worktree, diff, sessionNamespace: 'isolated', intent: { kind: 'fresh' }, stage: 'implement', expiresAt: 200, maxInputBytes: 200 };
+const attempt: Attempt = { id: attemptId, number: 1, revision: 0, spec, status: 'reserved', sessionId: null,
+  lastSequence: 0, effectiveRoute: null, completion: null };
+const reservation: Reservation = { id: reservationId, taskId, attemptId, workerId, route, worktree,
+  ownerEpoch: 'boot', fence: 'fence', status: 'reserved', expiresAt: 200, revision: 0 };
+const owner = { reservationId, attemptId, workerId, ownerEpoch: 'boot', fence: 'fence' };
+const launch: LaunchReceipt = { ...owner, kind: 'started', effectiveRoute: route };
+const exit: ExitReceipt = { ...owner, kind: 'exit_confirmed' };
+
+const capability: Capability = {
+  id: id<'capability'>(14), revision: 2, evidenceRef: 'check', route, status: 'supported', evidence: 'runtime',
+  operation: 'execute', adapterVersion: '1', protocolVersion: '1', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
+};
+const quota: QuotaObservation = { poolId, topologyRevision: 1, sequence: 1, observedAt: 90, validUntil: 150, status: 'available' };
+const facts = { now: 100, globallyPaused: false, projectPaused: false, projectEnabled: true, ownerEpoch: 'boot', workerId, machineId,
+  approvedRoute: route, observedDiff: diff, observedWorktree: worktree, requiredApprovals: [], approvals: [],
+  agent: { id: agentId, revision: 1, kind: 'codex', availability: 'available',
+    adapterVersion: '1', protocolVersion: '1', binaryIdentity: 'binary' },
+  provider: { id: providerId, kind: 'remote', enabled: true, revision: 1 },
+  capabilities: [capability], continuation: { kind: 'fresh' }, backend: { kind: 'remote',
+    account: { id: accountId, providerId, revision: 1, subject: 'synthetic-subject', billingScope: 'plan', ownership: 'verified' },
+    profile: { id: profileId, agentId, accountId, revision: 1, generation: 1, namespace: 'isolated',
+      credentialRef: 'opaque-ref', status: 'authorized' },
+    identity: { status: 'verified', providerId, subject: 'synthetic-subject', billingScope: 'plan' },
+    spendAuthorized: true, extraSpendAuthorized: false, observations: [quota],
+    pools: [{ id: poolId, providerId, revision: 1, owner: 'org', externalPoolId: 'weekly', scope: 'all-models',
+      accountIds: [accountId, id<'account'>(99)], window: 'week', status: 'verified' }],
+  },
+} as const satisfies DispatchFacts;
+const savedSession: Session = { id: sessionId, taskId, route, worktree, createdBy: attemptId,
+  revision: 1, nativeId: 'opaque-session', namespace: 'isolated', status: 'resumable' };
+const checkpoint: Checkpoint = { id: checkpointId, scope, attemptId, worktree, diff: finalDiff, revision: 1,
+  status: 'sealed', artifactDigest: 'sha256:artifact', remainingWork: ['run independent checks'] };
+const verification: Verification = { scope, checkpointId, diff: finalDiff, verdict: 'passed', evidenceRef: 'verifier-result' };
+const header: AgentEventHeader = { attemptId, version: 1, sequence: 1, occurredAt: 101 };
+const complete = (outcome: ExecutionOutcome, sequence = 1): Completion =>
+  ({ ...header, sequence, kind: 'complete', outcome });
+const candidate = complete({ kind: 'candidate', checkpointId });
+
+const reserved = () => reserveTask(queued, attempt, reservation, facts);
+const running = () => markRunning(beginLaunch(reserved(), facts), launch);
+const verifiedTask = () => settleExecution(running(), candidate, exit, 102, checkpoint).task;
+
+test('persistent IDs survive JSON and reservations bind the entire execution', () => {
+  assert.throws(() => parseId('native-session-id'), /invalid_persistent_id/);
+  assert.equal(parseId(JSON.parse(JSON.stringify(taskId))), taskId);
+  assert.throws(() => reserveTask(queued, attempt, { ...reservation, fence: 'stale' }, facts), /reservation_binding/);
+  assert.throws(() => reserveTask(queued, { ...attempt, number: 2 }, reservation, facts), /reservation_binding/);
+  assert.equal(reserved().task.status, 'reserved');
+  assert.throws(() => reserveTask(reserved().task, attempt, reservation, facts), /task_not_reservable/);
+});
+
+test('launch checks pause, disable, lease, scope, account drift and observed capabilities', () => {
+  const { task } = reserved();
+  assert.equal(launchBlock(task, attempt, reservation, facts), null);
+  assert.throws(() => authorizeAgentStart(reserved(), facts), /launch_not_claimed/);
+  const launching = beginLaunch(reserved(), facts);
+  authorizeAgentStart(launching, facts);
+  assert.throws(() => authorizeAgentStart(launching, { ...facts, projectEnabled: false }), /dispatch_paused/);
+  assert.throws(() => reserveTask(queued, attempt, reservation, { ...facts, globallyPaused: true }), /dispatch_paused/);
+  for (const controls of [{ globallyPaused: true }, { projectPaused: true }, { projectEnabled: false }]) {
+    assert.equal(launchBlock(task, attempt, reservation, { ...facts, ...controls }), 'dispatch_paused');
+  }
+  assert.equal(launchBlock(task, attempt, { ...reservation, expiresAt: 99 }, facts), 'reservation');
+  assert.equal(launchBlock(task, attempt, reservation, { ...facts, ownerEpoch: 'another-boot' }), 'reservation');
+  assert.equal(launchBlock(task, attempt, reservation, { ...facts,
+    observedDiff: { ...diff, digest: 'other' } }), 'worktree');
+  assert.equal(launchBlock(task, attempt, reservation, { ...facts, capabilities: [
+    { ...capability, status: 'unknown', evidence: 'handshake' },
+  ] }), 'capability');
+  assert.equal(launchBlock(task, attempt, reservation, { ...facts, backend: { ...facts.backend,
+    profile: { ...facts.backend.profile, generation: 2 } } }), 'identity');
+  assert.equal(launchBlock(task, attempt, reservation, { ...facts, backend: { ...facts.backend,
+    identity: { ...facts.backend.identity, billingScope: 'different-billing-scope' } } }), 'identity');
+  assert.equal(launchBlock(task, attempt, reservation, { ...facts, backend: { ...facts.backend,
+    spendAuthorized: false } }), 'spend');
+  assert.equal(markRunning(beginLaunch(reserved(), facts),
+    { ...launch, effectiveRoute: { ...route, model: 'different' } }).reservation.status, 'reconciling');
+});
+
+test('every verified shared quota gate is required, including after its reported reset', () => {
+  const secondPool = id<'quotaPool'>(15);
+  const multi = { ...route, backend: { ...route.backend, quotaPoolIds: [poolId, secondPool] } };
+  const nextAttempt = { ...attempt, spec: { ...spec, route: multi } };
+  const nextReservation = { ...reservation, route: multi };
+  const expected = { ...facts, approvedRoute: multi, capabilities: [{ ...capability, route: multi }],
+    backend: { ...facts.backend, pools: [...facts.backend.pools, { ...facts.backend.pools[0], id: secondPool }] } };
+  const { task } = reserveTask(queued, nextAttempt, nextReservation, facts);
+  assert.equal(launchBlock(task, nextAttempt, nextReservation, expected), 'quota');
+  assert.equal(launchBlock(task, nextAttempt, nextReservation, { ...expected, backend: { ...expected.backend,
+    observations: [quota, { ...quota, poolId: secondPool, status: 'limited', resetsAt: 99 }] } }), 'quota');
+  assert.equal(launchBlock(task, nextAttempt, nextReservation, { ...expected, backend: { ...expected.backend,
+    observations: [quota, { ...quota, poolId: secondPool }] } }), null);
+});
+
+test('local inference has an initial one-slot default and pins digest, context and local-only evidence', () => {
+  const capacityId = id<'machineCapacity'>(16);
+  const local = { ...route, backend: { kind: 'local', capacityId, modelDigest: 'sha256:model',
+    effectiveContextTokens: 65536 } } as const;
+  const nextAttempt = { ...attempt, spec: { ...spec, route: local } };
+  const nextReservation = { ...reservation, route: local };
+  const { task } = reserveTask(queued, nextAttempt, nextReservation, facts);
+  const localFacts = { ...facts, approvedRoute: local, provider: { ...facts.provider, kind: 'local' },
+    capabilities: [{ ...capability, route: local }], backend: {
+      kind: 'local', machine: { id: capacityId, revision: 1, machineId, status: 'available',
+        localInferenceSlots: initialLocalInferenceSlots }, modelDigest: 'sha256:model', effectiveContextTokens: 65536,
+      localOnlyVerified: true,
+    } } as const satisfies DispatchFacts;
+  assert.equal(initialLocalInferenceSlots, 1);
+  assert.equal(launchBlock(task, nextAttempt, nextReservation, localFacts), null);
+  for (const backend of [{ modelDigest: 'different' }, { effectiveContextTokens: 4096 }, { localOnlyVerified: false }]) {
+    assert.equal(launchBlock(task, nextAttempt, nextReservation,
+      { ...localFacts, backend: { ...localFacts.backend, ...backend } }), 'local_model');
+  }
+  assert.equal(launchBlock(task, nextAttempt, nextReservation,
+    { ...localFacts, backend: { ...localFacts.backend, machine: { ...localFacts.backend.machine,
+      localInferenceSlots: 0 } } }), 'machine_capacity');
+  assert.equal(launchBlock(task, nextAttempt, nextReservation, { ...localFacts, approvedRoute: route }), 'route');
+});
+
+test('native resume uses the saved profile generation and worktree, and handoff requires explicit authorization', () => {
+  const next = { ...attempt, spec: { ...spec, intent: { kind: 'native_resume', sessionId } as const } };
+  const previous = { ...queued, sessionId, checkpointId };
+  const { task } = reserveTask(previous, next, reservation, facts);
+  const resumeFacts = { ...facts, continuation: { kind: 'native_resume', session: savedSession },
+    capabilities: [capability, { ...capability, operation: 'native_resume' }] } as const;
+  assert.equal(launchBlock(task, next, reservation, resumeFacts), null);
+  for (const session of [{ ...savedSession, namespace: 'other' },
+    { ...savedSession, route: { ...route, backend: { ...route.backend, profile: { ...profile, generation: 5 } } } },
+    { ...savedSession, worktree: { ...worktree, identity: 'different' } }]) {
+    assert.equal(launchBlock(task, next, reservation,
+      { ...resumeFacts, continuation: { kind: 'native_resume', session } }), 'continuation');
+  }
+  assert.equal(launchBlock(task, next, reservation, { ...resumeFacts, capabilities: [capability] }), 'continuation');
+  assert.equal(launchBlock(task, attempt, reservation, facts), 'continuation');
+  assert.ok(startInputMatches(next.spec, { kind: 'native_resume', prompt: 'next', nativeId: savedSession.nativeId }, savedSession));
+  assert.ok(!startInputMatches(next.spec, { kind: 'native_resume', prompt: 'next', nativeId: 'another' }, savedSession));
+
+  const handoff = { ...attempt, spec: { ...spec, diff: finalDiff, intent: { kind: 'handoff', checkpointId } as const } };
+  const continuing = { ...facts, observedDiff: finalDiff, continuation: { kind: 'handoff', checkpoint, authorized: true } } as const;
+  assert.equal(launchBlock(task, handoff, reservation, continuing), null);
+  assert.equal(launchBlock(task, handoff, reservation, { ...continuing,
+    continuation: { ...continuing.continuation, authorized: false } }), 'continuation');
+  assert.ok(startInputMatches(handoff.spec, { kind: 'handoff', prompt: 'next', checkpoint }, checkpoint));
+  assert.ok(!startInputMatches(handoff.spec, { kind: 'handoff', prompt: 'next',
+    checkpoint: { ...checkpoint, remainingWork: ['changed'] } }, checkpoint));
+  assert.ok(!startInputMatches({ ...spec, maxInputBytes: 2 }, { kind: 'fresh', prompt: '再' }));
+});
+
+test('approval matches one category, operation, scope and immutable binding and expires exactly on time', () => {
+  const target: ApprovalTarget = { operation: 'implement', category: 'db', diff };
+  const grant: Approval = { id: id<'approval'>(17), revision: 1, scope, target, status: 'granted',
+    source: 'github', actorId: 'reviewer', decidedAt: 10, expiresAt: 110 };
+  assert.ok(approvalCovers(grant, scope, target, 109));
+  assert.ok(!approvalCovers(grant, scope, target, 110));
+  assert.ok(!approvalCovers(grant, { ...scope, policyRevision: 3 }, target, 109));
+  assert.ok(!approvalCovers(grant, scope, { ...target, operation: 'publish' }, 109));
+  assert.ok(!approvalCovers(grant, scope, { ...target, category: 'auth' }, 109));
+  assert.ok(!approvalCovers(grant, scope, { ...target, diff: finalDiff }, 109));
+  const e2e = { operation: 'verify', category: 'local_e2e', diff, issueDigest: 'issue-version', scopeDigest: 'desktop-checks' } as const;
+  assert.ok(!approvalCovers({ ...grant, target: e2e }, scope, { ...e2e, scopeDigest: 'mobile-checks' }, 109));
+  assert.ok(!approvalCovers({ ...grant, target: e2e }, scope, { ...e2e, issueDigest: 'changed-issue' }, 109));
+  assert.equal(launchBlock(reserved().task, attempt, reservation,
+    { ...facts, requiredApprovals: [target, { ...target, category: 'auth' }], approvals: [grant] }), 'approval');
+});
+
+test('v1 persisted approval and v2 binding both reject cross-category and changed content', () => {
+  const binding = { kind: 'diff', base: 'a'.repeat(40), head: 'b'.repeat(40), diffDigest: 'c'.repeat(64) } as const;
+  const v1 = parseGrant({ repositoryId: 'example--repo', repo: 'example/repo', issue: 23,
+    reason: 'security', binding, approvedAt: 97, e2e: null });
+  const v2Diff = { base: binding.base, head: binding.head, digest: binding.diffDigest };
+  const target = { operation: 'publish', category: 'security', diff: v2Diff } as const;
+  const v2: Approval = { id: id<'approval'>(24), revision: 1, scope, target, status: 'granted',
+    actorId: 'human', source: 'local', decidedAt: 97, expiresAt: 102 };
+  assert.equal(approvalStatus([v1], v1.repositoryId, v1.repo, v1.issue, v1.reason, binding), 'approved');
+  assert.ok(approvalCovers(v2, scope, target, 100));
+  assert.equal(approvalStatus([v1], v1.repositoryId, v1.repo, v1.issue, 'auth', binding), 'missing');
+  assert.ok(!approvalCovers(v2, scope, { ...target, category: 'auth' }, 100));
+  const changed = 'd'.repeat(64);
+  assert.equal(approvalStatus([v1], v1.repositoryId, v1.repo, v1.issue, v1.reason, { ...binding, diffDigest: changed }), 'stale');
+  assert.ok(!approvalCovers(v2, scope, { ...target, diff: { ...v2Diff, digest: changed } }, 100));
+});
+
+test('event ordering preserves a saved session and compares event time with the read-side observation', () => {
+  const execution = running();
+  const session = { ...header, kind: 'session', session: { ...savedSession, status: 'active' } } as const;
+  assert.throws(() => recordAgentEvent(execution, { ...header, kind: 'quota',
+    observation: { ...quota, poolId: id<'quotaPool'>(99) } }, 102), /quota_binding/);
+  assert.throws(() => recordAgentEvent(execution, session, 100), /event_timestamp/);
+  assert.throws(() => recordAgentEvent(execution, { ...session, sequence: 2 }, 101), /event_gap/);
+  const updated = recordAgentEvent(execution, session, 102);
+  assert.equal(updated.task.sessionId, sessionId);
+  assert.strictEqual(recordAgentEvent(updated, session, 102), updated);
+  assert.equal(recordAgentEvent(updated, { ...session, sequence: 2, occurredAt: 99 }, 102).attempt.lastSequence, 2);
+});
+
+test('completion remains durable while waiting for matching exit evidence and replays do not mutate state', () => {
+  const active = running();
+  const awaitingExit = settleExecution(active, candidate, { ...exit, fence: 'stale' }, 102, checkpoint);
+  assert.equal(awaitingExit.task.status, 'reconcile_required');
+  assert.equal(awaitingExit.reservation.status, 'reconciling');
+  assert.equal(awaitingExit.attempt.completion?.observedAt, 102);
+  assert.equal(awaitingExit.attempt.completion?.occurredAt, 101);
+  const result = settleExecution(awaitingExit, null, exit, 103, checkpoint);
+  assert.equal(result.task.status, 'verifying');
+  assert.equal(result.reservation.status, 'released');
+  assert.strictEqual(settleExecution(result, candidate, exit, 103, checkpoint), result);
+  assert.equal(settleExecution(active, null, exit, 102).reservation.status, 'reconciling');
+  assert.equal(settleExecution(active, candidate, exit, 102,
+    { ...checkpoint, worktree: { ...worktree, identity: 'outside' } }).reservation.status, 'reconciling');
+  const double = settleExecution(awaitingExit, complete({ kind: 'unknown' }), exit, 104, checkpoint);
+  assert.equal(double.task.status, 'verifying');
+});
+
+test('a confirmed never-start releases only an unstarted reservation', () => {
+  const neverStarted = { ...exit, kind: 'never_started_confirmed' } as const;
+  assert.equal(settleExecution(reserved(), null, null, 999).reservation.status, 'reconciling');
+  assert.equal(settleExecution(reserved(), null, neverStarted, 999).reservation.status, 'released');
+  assert.equal(settleExecution(running(), null, neverStarted, 999).reservation.status, 'reconciling');
+  assert.throws(() => requeueTask(settleExecution(running(), null, null, 999).task, 'human_recovery'), /task_not_requeueable/);
+  assert.equal(requeueTask(pauseQueuedTask(queued), 'operator_resume').status, 'queued');
+});
+
+test('Safety, Copyright, billing, context and machine pressure cannot enter the quota retry path', () => {
+  const known = ['content_safety', 'copyright_filter', 'billing_blocked', 'context_limited', 'machine_overloaded'] as const;
+  for (const kind of known) {
+    const error = classifyAgentError([{ kind, evidence: 'versioned_diagnostic' }], 'sanitized', spec, 101);
+    const failed = settleExecution(running(), complete({ kind: 'failed', error }), exit, 102);
+    assert.equal(error.kind, kind);
+    assert.equal(failed.task.status, 'blocked');
+    assert.throws(() => requeueTask(failed.task, 'quota_recovered'), /task_not_requeueable/);
+  }
+  const limited = { kind: 'quota_limited', poolId, evidence: 'structured', resetsAt: 151 } as const;
+  const quotaError = classifyAgentError([limited], 'quota', spec, 101);
+  assert.equal(quotaError.kind, 'quota_limited');
+  assert.equal(settleExecution(running(), complete({ kind: 'failed', error: quotaError }), exit, 102).task.status, 'quota_wait');
+  assert.equal(classifyAgentError([], 'retries exhausted', spec, 101).kind, 'unknown_agent_error');
+  assert.equal(classifyAgentError([{ ...limited, evidence: 'versioned_diagnostic' }], '429', spec, 101).kind, 'unknown_agent_error');
+  assert.equal(classifyAgentError([limited, { kind: 'content_safety', evidence: 'structured' }],
+    'conflict', spec, 101).kind, 'unknown_agent_error');
+});
+
+test('stale and future quota observations cannot overwrite a limit', () => {
+  const limited = { ...quota, status: 'limited', resetsAt: null, sequence: 2 } as const;
+  assert.strictEqual(acceptQuotaObservation(quota, limited, 100), limited);
+  assert.strictEqual(acceptQuotaObservation(limited, quota, 100), limited);
+  assert.strictEqual(acceptQuotaObservation(limited, { ...quota, sequence: 3, observedAt: 101 }, 100), limited);
+  assert.strictEqual(acceptQuotaObservation(limited, { ...quota, sequence: 3, topologyRevision: 2 }, 100), limited);
+});
+
+test('finite repair records consumption and survives pause or quota requeue', () => {
+  const initial = verifiedTask();
+  const repairAttemptId = id<'attempt'>(18);
+  const repairAttempt: Attempt = { ...attempt, id: repairAttemptId, number: 2,
+    spec: { ...spec, attemptId: repairAttemptId, stage: 'repair', diff: finalDiff,
+      intent: { kind: 'handoff', checkpointId } } };
+  const failedVerification = { ...verification, verdict: 'failed' } as const;
+  const allocated = reserveTask(initial, repairAttempt, { ...reservation, attemptId: repairAttemptId }, facts, failedVerification);
+  assert.equal(allocated.task.repairsUsed, 1);
+  const exhausted = { ...initial, repairsUsed: allocated.task.repairsUsed };
+  assert.throws(() => reserveTask(exhausted, repairAttempt, { ...reservation, attemptId: repairAttemptId }, facts,
+    failedVerification), /task_not_reservable/);
+  assert.equal(exhaustRepairs(exhausted, checkpoint, failedVerification).status, 'failed');
+  assert.equal(requeueTask({ ...exhausted, status: 'quota_wait' }, 'quota_recovered').repairsUsed, 1);
+});
+
+test('publication uses independent verifier evidence, exact current approval, and bound Draft and merge receipts', async () => {
+  const task = verifiedTask();
+  const verifier = new FakeVerifier(async () => verification);
+  const target = { operation: 'publish', category: 'security', diff: finalDiff } as const;
+  const preflight = { checkpoint, verification: await verifier.verify(checkpoint), currentDiff: finalDiff,
+    currentPolicyRevision: 2, requiredApprovals: [target], approvals: [], now: 100 };
+  assert.throws(() => preparePublication(task, { ...preflight, verification: { ...verification, verdict: 'failed' } }),
+    /verification_binding/);
+  const waiting = preparePublication(task, preflight);
+  assert.equal(waiting.status, 'approval_required');
+  const grant: Approval = { id: id<'approval'>(19), revision: 1, scope, target, status: 'granted',
+    actorId: 'human', source: 'local', decidedAt: 96, expiresAt: 105 };
+  const approved = { ...preflight, approvals: [grant] };
+  const publishing = preparePublication(waiting, approved);
+  authorizePublication(publishing, approved);
+  assert.throws(() => authorizePublication(publishing, { ...approved, now: 105 }), /publication_binding/);
+  assert.throws(() => authorizePublication(publishing, { ...approved, currentDiff: diff }), /publication_binding/);
+  const draftPrId = id<'pullRequest'>(20);
+  const review = recordDraft(publishing, { taskId, checkpointId, diff: finalDiff, draftPrId });
+  assert.equal(review.status, 'review');
+  assert.throws(() => recordMerged(review, { draftPrId: id<'pullRequest'>(21) }), /merge_binding/);
+  assert.equal(recordMerged(review, { draftPrId }).status, 'completed');
+});
+
+test('fake storage hides pending writes, injects failures and rejects concurrent stale writes', async () => {
+  const clock = new FakeClock(100);
+  const store = new FakeExecutionStore();
+  const writeGate = deferred<void>();
+  const audit: AuditEvent = { requestId: id<'request'>(22), actorId: 'operator', reason: 'reserve',
+    eventAt: 99, observedAt: clock.now() };
+  store.beforeCommit = async () => { await writeGate.promise; throw new Error('storage_failed'); };
+  const write = store.commit(0, { revision: 1, execution: reserved() }, audit);
+  assert.equal(await store.read(taskId), null);
+  writeGate.resolve();
+  await assert.rejects(write, /storage_failed/);
+  assert.equal(await store.read(taskId), null);
+  assert.equal(store.events.length, 0);
+  store.beforeCommit = undefined;
+  clock.advance(1);
+  const results = await Promise.allSettled([1, 2].map(() =>
+    store.commit(0, { revision: 1, execution: reserved() }, { ...audit, observedAt: clock.now() })));
+  assert.deepEqual(results.map(value => value.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal((await store.read(taskId))?.revision, 1);
+  assert.equal(store.events[0]?.observedAt, 101);
+  assert.throws(() => clock.advance(-1), /invalid_clock/);
+});
+
+test('fake adapter progresses on demand and EOF does not imply completion', async () => {
+  const { run, complete } = fakeRun([{ ...header, kind: 'progress', messageRef: 'first' },
+    { ...header, sequence: 2, kind: 'progress', messageRef: 'second' }]);
+  const adapter = new FakeAgentAdapter(async () => run, [capability], [quota]);
+  const handle = await adapter.start(spec, owner, { kind: 'fresh', prompt: 'fixture' });
+  let completed = false;
+  void handle.completion.then(() => { completed = true; });
+  const events = handle.events[Symbol.asyncIterator]();
+  assert.equal((await events.next()).value?.sequence, 1);
+  assert.equal((await events.next()).value?.sequence, 2);
+  assert.ok((await events.next()).done);
+  await adapter.cancel(owner);
+  assert.ok(!completed);
+  complete(null);
+  assert.equal(await handle.completion, null);
+  assert.ok(completed);
+  assert.equal(adapter.cancellations.length, 1);
+});
