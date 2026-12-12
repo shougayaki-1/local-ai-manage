@@ -24,6 +24,13 @@ export interface OwnedAgentStarter {
   start(spec: RunSpec, intent: LaunchIntent, input: StartInput): Promise<AgentRun>;
 }
 
+function assertStartInput(spec: RunSpec, input: unknown, facts: DispatchFacts): void {
+  const { continuation } = facts;
+  const source = continuation.kind === 'native_resume' ? continuation.session
+    : continuation.kind === 'handoff' ? continuation.checkpoint : undefined;
+  if (!startInputMatches(spec, input, source)) throw new Error('domain_denied');
+}
+
 /** A successful Gate commit is a one-shot decision of this invocation. Never replay start on an uncertain response. */
 export async function startOwnedExecution(
   deps: LaunchDependencies, intent: LaunchIntent, adapter: OwnedAgentStarter, input: StartInput, audit: AuditEvent,
@@ -45,6 +52,8 @@ export async function startOwnedExecution(
     if (run.gateOnly || run.intent && !sameLaunchIntent(run.intent, intent)) throw new Error('launch_binding');
     if (await deps.store.launchBlocked(intent)) throw new Error('manual_reconciliation');
 
+    const dispatchFacts = deps.dispatchFacts(intent);
+    assertStartInput(snapshot.execution.attempt.spec, payload, dispatchFacts);
     await deps.store.registerLaunchIntent(intent, snapshot.revision, audit);
     const bound = deps.gate.bindV2Launch(intent);
     if (!bound.ok) throw new Error(bound.reason);
@@ -54,10 +63,7 @@ export async function startOwnedExecution(
 
     const released = await deps.gate.releaseV2ForLaunch(intent, deps.store, revision, committed => {
       const facts = deps.dispatchFacts(intent);
-      const { continuation } = facts;
-      const source = continuation.kind === 'native_resume' ? continuation.session
-        : continuation.kind === 'handoff' ? continuation.checkpoint : undefined;
-      if (!startInputMatches(committed.attempt.spec, payload, source)) throw new Error('start_input');
+      assertStartInput(committed.attempt.spec, payload, facts);
       return facts;
     });
     if (!released.ok) throw new Error(released.reason);

@@ -635,3 +635,107 @@ test('late evidence from the old epoch quarantines the repository after rollback
   assert.deepEqual(f.gate.releaseForLaunch(f.intent.repositoryId, restored, next),
     { ok: false, reason: 'manual_reconciliation' });
 });
+
+test('released Attempt CAS may append evidence but must reject replacement of the original exit', async t => {
+  const f = ownedFixture(t);
+  const released = await domainRelease(f);
+  certify(f);
+  gateValue(await settleOwnedLaunch(f.deps, f.intent));
+  const saved = await f.store.readAttempt(f.intent);
+  assert.ok(saved);
+  assert.deepEqual(saved.execution.exitEvidence, f.exited);
+
+  // Simulate a late contradictory report that would overwrite rather than append.
+  const replacement = { ...saved.execution, exitEvidence: f.canceled, exitReports: [f.canceled] };
+  await assert.rejects(f.store.commitReleasedAttempt(saved.revision, replacement, 'confirmed', f.audit),
+    /attempt_release_transition|evidence_conflict/);
+  assert.deepEqual(await f.store.readAttempt(f.intent), saved);
+  assert.deepEqual((await f.store.read(taskId))?.execution, released);
+});
+
+test('a second Task cannot commit an already allocated Attempt ID before intent registration', async t => {
+  const f = ownedFixture(t);
+  const otherTaskId = id<'task'>(89);
+  const otherReservationId = id<'reservation'>(90);
+  const other = reserveTask({ ...queued, id: otherTaskId }, {
+    ...attempt, spec: { ...spec, scope: { ...scope, taskId: otherTaskId }, reservationId: otherReservationId },
+  }, { ...reservation, taskId: otherTaskId, id: otherReservationId }, f.goodFacts);
+  await assert.rejects(f.store.commit(0, { revision: 1, execution: other }, f.audit), /attempt_reuse|launch_binding/);
+  assert.equal(await f.store.read(otherTaskId), null);
+});
+
+test('Handoff refuses a payload whose prompt is not a string', async t => {
+  const f = ownedFixture(t);
+  const { handoffFacts, store, input } = handoffFixture(f);
+  const invalid = { ...input, prompt: 123 } as unknown as StartInput;
+  await assert.rejects(startOwnedExecution({ ...f.deps, store, dispatchFacts: () => handoffFacts },
+    f.intent, f.adapter, invalid, f.audit), /domain_denied/);
+  assert.equal(f.adapter.calls.length, 0);
+  assert.equal(gateValue(f.gate.status(f.intent.repositoryId)).run?.phase, 'reserved');
+  assert.equal((await store.read(taskId))?.execution.reservation.status, 'reserved');
+});
+
+for (const boundary of ['Gate hold', 'Domain evidence'] as const) {
+  test(`third review: acknowledgement lost after ${boundary} still stops admission and replays once`, async t => {
+    const f = ownedFixture(t);
+    await f.start();
+    certify(f);
+    await submit(f, null, f.canceled);
+    gateValue(await settleOwnedLaunch(f.deps, f.intent));
+    const before = await f.store.readAttempt(f.intent);
+    const fail = () => { throw new Error('response lost'); };
+    if (boundary === 'Gate hold') f.db.faults.afterCommit = fail;
+    else f.store.afterAttemptCommit = async () => fail();
+    await assert.rejects(submit(f, f.started, null), /unavailable|response lost/);
+    f.db.faults.afterCommit = undefined;
+    f.store.afterAttemptCommit = undefined;
+    assert.deepEqual(f.gate.reserve(f.intent.repositoryId, f.currentOwner), { ok: false, reason: 'manual_reconciliation' });
+    assert.equal((await submit(f, f.started, null)).evidenceConflict, true);
+    const after = await f.store.readAttempt(f.intent);
+    assert.equal(after?.revision, (before?.revision ?? 0) + 1);
+    assert.deepEqual(after?.execution.launchReports, [f.started]);
+    assert.deepEqual(after?.execution.exitReports, [f.canceled]);
+  });
+}
+
+test('third review: a journaled cancel wins against a start queued before Gate bind', async t => {
+  const f = ownedFixture(t);
+  await f.store.registerLaunchIntent(f.intent, 1, f.audit);
+  assert.equal(gateValue(f.gate.launchState(f.intent)).run?.intent, undefined);
+  certify(f);
+  const entered = deferred<void>();
+  const proceed = deferred<void>();
+  f.store.beforeCommit = async () => {
+    entered.resolve();
+    await proceed.promise;
+  };
+  const cancellation = submit(f, null, f.canceled);
+  await entered.promise;
+  const start = f.start();
+  const result = assert.rejects(start, /manual_reconciliation/);
+  proceed.resolve();
+  assert.equal((await cancellation).reservation.status, 'released');
+  await result;
+  gateValue(await settleOwnedLaunch(f.deps, f.intent));
+  assert.equal(f.adapter.calls.length, 0);
+});
+
+test('third review: a start queued before Gate bind wins and later cancellation is contradictory', async t => {
+  const f = ownedFixture(t);
+  const entered = deferred<void>();
+  const proceed = deferred<void>();
+  f.store.afterAttemptCommit = async () => {
+    entered.resolve();
+    await proceed.promise;
+  };
+  const start = f.start();
+  await entered.promise;
+  assert.equal(gateValue(f.gate.launchState(f.intent)).run?.intent, undefined);
+  const cancellation = submit(f, f.started, f.canceled);
+  proceed.resolve();
+  await start;
+  assert.equal((await cancellation).evidenceConflict, true);
+  assert.equal(f.adapter.calls.length, 1);
+  certify(f);
+  assert.deepEqual(await settleOwnedLaunch(f.deps, f.intent), { ok: false, reason: 'launch_binding' });
+});
