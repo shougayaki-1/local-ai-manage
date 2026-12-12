@@ -510,6 +510,7 @@ executionStoreConformance('ExecutionStore conformance / Fake', {
   released: releasedForStore,
   releasedWithoutIntent: settleExecution(running(), complete({ kind: 'interrupted' }), exit, 103),
   contradictory: contradictionForStore,
+  laterCompletion: { ...complete({ kind: 'candidate', checkpointId }, 4), occurredAt: 104 },
   next: allocateForStore(requeueTask(releasedForStore.task, 'human_recovery'), id<'attempt'>(53), id<'reservation'>(52)),
   intent: storeIntent,
   audit: { requestId: id<'request'>(54), actorId: 'store-conformance', reason: 'fixture', eventAt: 100, observedAt: 104 },

@@ -97,9 +97,9 @@ export function markRunning(execution: Execution, receipt: LaunchReceipt): Execu
   requireState(task.status === 'reserved' && attempt.status === 'launching' && reservation.status === 'launching'
     && receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
   const observed = { ...attempt, effectiveRoute: receipt.effectiveRoute };
-  const recorded = recordLaunchReport(execution, receipt);
-  if (!sameRoute(attempt.spec.route, receipt.effectiveRoute)) {
-    return conflictingEvidence({ ...recorded, attempt: observed });
+  const recorded = recordLaunchReport({ ...execution, attempt: observed }, receipt);
+  if (contradictoryReceipts(recorded)) {
+    return conflictingEvidence(recorded);
   }
   return {
     ...recorded,
@@ -163,23 +163,35 @@ export type AgentEvent = AgentEventHeader & (
 
 export type Completion = Extract<AgentEvent, { kind: 'complete' }>;
 
-function eventOrder(execution: Execution, event: AgentEvent, observedAt: EpochMs): 'next' | 'replayed' | 'conflict' {
-  const { attempt } = execution;
-  requireState(event.version === 1 && event.attemptId === attempt.id, 'event_identity');
+/** Used both for live delivery and replay of the persisted journal. */
+export function eventOrder(
+  attemptId: Id<'attempt'>, accepted: readonly AgentEvent[], terminal: boolean, event: AgentEvent, observedAt: EpochMs,
+): 'next' | 'replayed' | 'conflict' {
+  requireState(event.version === 1 && event.attemptId === attemptId, 'event_identity');
   requireState(Number.isSafeInteger(event.sequence) && event.sequence > 0, 'event_sequence');
-  if (event.sequence <= attempt.lastSequence) {
-    const prior = execution.events?.find(record => record.sequence === event.sequence);
-    // Pre-journal snapshots can still verify a saved completion.
-    const saved = attempt.completion;
-    const legacy = saved?.sequence === event.sequence && {
-      version: 1, attemptId: attempt.id, kind: 'complete', sequence: saved.sequence,
-      occurredAt: saved.occurredAt, outcome: saved.outcome,
-    };
-    return isDeepStrictEqual(prior ?? legacy, event) ? 'replayed' : 'conflict';
+  requireState(isTimestamp(event.occurredAt), 'event_timestamp');
+  if (event.sequence <= accepted.length) {
+    return isDeepStrictEqual(accepted[event.sequence - 1], event) ? 'replayed' : 'conflict';
   }
-  requireState(event.sequence === attempt.lastSequence + 1, 'event_gap');
-  requireState(isTimestamp(event.occurredAt) && isTimestamp(observedAt) && event.occurredAt <= observedAt, 'event_timestamp');
-  return attempt.completion ? 'conflict' : 'next';
+  requireState(event.sequence === accepted.length + 1, 'event_gap');
+  requireState(isTimestamp(observedAt) && event.occurredAt <= observedAt, 'event_timestamp');
+  return terminal ? 'conflict' : 'next';
+}
+
+function deliveryOrder(execution: Execution, event: AgentEvent, observedAt: EpochMs) {
+  const { attempt, events = [] } = execution;
+  requireState(execution.evidenceConflict || events.length === attempt.lastSequence, 'event_gap');
+  return eventOrder(attempt.id, events, !!attempt.completion || execution.reservation.status === 'released', event, observedAt);
+}
+
+export function contradictoryReceipts(execution: Execution): boolean {
+  const { attempt, launchReports = [], exitEvidence, exitReports = exitEvidence ? [exitEvidence] : [] } = execution;
+  return exitReports.some(report => report.kind !== exitEvidence?.kind)
+    || (exitEvidence?.kind === 'never_started_confirmed'
+      && (launchReports.length > 0 || !!attempt.effectiveRoute || attempt.lastSequence > 0))
+    || !!launchReports.length !== !!attempt.effectiveRoute
+    || launchReports.some(report => !sameRoute(report.effectiveRoute, attempt.spec.route))
+    || (!!attempt.effectiveRoute && !sameRoute(attempt.effectiveRoute, attempt.spec.route));
 }
 
 function conflictingEvidence(execution: Execution): Execution {
@@ -196,9 +208,9 @@ export function recordAgentEvent(
   execution: Execution, event: Exclude<AgentEvent, Completion>, observedAt: EpochMs,
 ): Execution {
   const { task, attempt } = execution;
-  const order = eventOrder(execution, event, observedAt);
+  const order = deliveryOrder(execution, event, observedAt);
   if (order === 'replayed' || execution.evidenceConflict) return execution;
-  if (order === 'conflict') return conflictingEvidence(execution);
+  if (order === 'conflict') return conflictingEvidence({ ...execution, events: [...execution.events ?? [], event] });
   requireState((attempt.status === 'running' && task.status === 'running')
     || (attempt.status === 'reconcile_required' && task.status === 'reconcile_required'
       && attempt.effectiveRoute && sameRoute(attempt.spec.route, attempt.effectiveRoute)), 'attempt_not_running');
@@ -259,8 +271,8 @@ export function settleExecution(
     if (pending.exitEvidence?.kind !== exit.kind) pending = conflictingEvidence(pending);
   }
   if (completion && !pending.evidenceConflict) {
-    const order = eventOrder(pending, completion, observedAt);
-    if (order === 'conflict' || order === 'next' && reservation.status === 'released') {
+    const order = deliveryOrder(pending, completion, observedAt);
+    if (order === 'conflict') {
       const events = pending.events ?? [];
       if (!events.some(prior => isDeepStrictEqual(prior, completion))) {
         pending = conflictingEvidence({ ...pending, events: [...events, completion] });
@@ -276,7 +288,7 @@ export function settleExecution(
   }
   const { attempt } = pending;
   const neverStarted = pending.exitEvidence?.kind === 'never_started_confirmed';
-  if (neverStarted && (pending.launchReports?.length || attempt.effectiveRoute || attempt.lastSequence > 0)) {
+  if (contradictoryReceipts(pending)) {
     return conflictingEvidence(pending);
   }
   if (reservation.status === 'released' || pending.evidenceConflict) return pending;

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import type { LaunchIntent } from '../../src/v2/launch-intent.ts';
-import type { Execution } from '../../src/v2/lifecycle.ts';
+import { recordAgentEvent, settleExecution } from '../../src/v2/lifecycle.ts';
+import type { Completion, Execution } from '../../src/v2/lifecycle.ts';
 import type { AuditEvent, ExecutionSnapshot, ExecutionStore } from '../../src/v2/ports.ts';
 
 type Fixture = Readonly<{
@@ -12,6 +13,7 @@ type Fixture = Readonly<{
   released: Execution;
   releasedWithoutIntent: Execution;
   contradictory: Execution;
+  laterCompletion: Completion;
   next: Execution;
   intent: LaunchIntent;
   audit: AuditEvent;
@@ -96,6 +98,57 @@ export function executionStoreConformance(
       await store.commit(3, { revision: 4, execution: released }, audit);
       assert.deepEqual((await store.readAttempt(intent))?.execution, released);
       assert.deepEqual(await h.audit(), [audit]);
+    });
+
+    test('a terminal journal rejects unmarked contradictions atomically and retains marked reports once', async t => {
+      const h = await open([{ revision: 4, execution: released }]);
+      const live = await open([{ revision: 3, execution: running }]);
+      t.after(() => h.close?.());
+      t.after(() => live.close?.());
+      const { store } = h;
+      const initialAttempt = await store.readAttempt(intent);
+      assert.ok(initialAttempt);
+      await store.commitReleasedAttempt(initialAttempt.revision, released, 'confirmed', audit);
+      const prior = await store.readAttempt(intent);
+      const baseline = await store.read(taskId);
+      const events = released.events ?? [];
+      const last = events.at(-1);
+      const saved = released.attempt.completion;
+      assert.ok(prior && last?.kind === 'complete' && saved);
+      assert.strictEqual(settleExecution(released, last, null, audit.observedAt), released);
+      const later = fixture.laterCompletion;
+      const conflict = settleExecution(released, later, null, audit.observedAt);
+      const progress = recordAgentEvent(released, { ...later, kind: 'progress', messageRef: 'late' }, audit.observedAt);
+      const replaced = settleExecution(released, { ...later, sequence: last.sequence }, null, audit.observedAt);
+      for (const report of [conflict, progress, replaced, contradictory]) assert.equal(report.evidenceConflict, true);
+      for (const bad of [
+        ...[conflict, progress, replaced, contradictory].map(report => ({ ...report, evidenceConflict: undefined })),
+        { ...released, events: [...events, last] },
+        { ...released, events: [...events, { ...later, sequence: later.sequence + 1 }] },
+        { ...released, events: events.slice(0, -1) },
+        { ...released, attempt: { ...released.attempt, lastSequence: later.sequence } },
+        { ...released, attempt: { ...released.attempt, completion: { ...saved, outcome: later.outcome } } },
+        { ...released, attempt: { ...released.attempt, completion: { ...saved, occurredAt: saved.occurredAt - 1 } } },
+      ]) {
+        await assert.rejects(open([{ revision: 4, execution: bad }]));
+        await assert.rejects(live.store.commit(3, { revision: 4, execution: bad }, audit));
+        await assert.rejects(store.commitReleasedAttempt(prior.revision, bad, 'confirmed', audit));
+        assert.deepEqual(await live.store.read(taskId), { revision: 3, execution: running });
+        assert.deepEqual(await live.audit(), []);
+        assert.deepEqual(await store.readAttempt(intent), prior);
+        assert.deepEqual(await store.read(taskId), baseline);
+        assert.deepEqual(await h.audit(), [audit]);
+        assert.equal(await store.launchBlocked(intent), false);
+      }
+      await store.commitReleasedAttempt(prior.revision, conflict, 'confirmed', audit);
+      const after = await store.readAttempt(intent);
+      assert.ok(after);
+      assert.deepEqual(after.execution.events, [...events, later]);
+      assert.deepEqual(after.execution.attempt.completion, saved);
+      assert.equal(after.execution.evidenceConflict, true);
+      assert.equal(await store.launchBlocked(intent), true);
+      await store.commitReleasedAttempt(after.revision, conflict, 'confirmed', audit);
+      assert.deepEqual(await h.audit(), [audit, audit]);
     });
 
     test('after rollover, history CAS only appends evidence and keeps confirmation', async t => {
