@@ -25,6 +25,7 @@ async function fixture() {
 }
 const outcome=(issue:number):DispatchOutcome=>({version:1,issue,status:'idle',paused:false,currentIssue:null,nextRetryAt:null});
 function deferred<T>(){let resolve!:(value:T)=>void;const promise=new Promise<T>(done=>{resolve=done;});return {promise,resolve};}
+async function waitUntil(predicate:()=>boolean,timeoutMs=5000){const deadline=Date.now()+timeoutMs;while(!predicate()){if(Date.now()>=deadline)throw new Error('wait_timeout');await new Promise(resolve=>setTimeout(resolve,5));}}
 test('round-robin, priority, global slot and durable cursor survive restart',async t=>{
  const f=await fixture();const calls:string[]=[];let scheduler=await Scheduler.create({...f,snapshot:async()=>f.snapshot,now:()=>f.clock.now,dispatch:async(id,issue)=>{calls.push(id+':'+issue);return outcome(issue);}});
  t.after(async()=>{await scheduler.close();await f.controller.close();await rm(f.root,{recursive:true,force:true});});
@@ -167,9 +168,9 @@ test('independent repositories overlap, keep one job per repo and drain all slot
  await f.resume();await scheduler.tick();await scheduler.tick();await scheduler.tick();
  assert.deepEqual(calls,['example--a','example--b']);assert.equal(scheduler.view().activeJobs?.length,2);
  const pause=f.request('example--b','pause');assert.equal((await f.controller.apply(pause)).application?.status,'draining');
- a.resolve(outcome(10));await new Promise(resolve=>setTimeout(resolve,20));
+ a.resolve(outcome(10));await waitUntil(()=>{const active=scheduler.view().activeJobs??[];return active.length===1&&active[0]?.repositoryId==='example--b';});
  const saved=JSON.parse(await readFile(join(f.root,'controller/scheduler.json'),'utf8'));assert.deepEqual(saved.active,[{repositoryId:'example--b',issue:10}]);
- let closed=false;const closing=scheduler.close().then(()=>{closed=true;});await new Promise(resolve=>setTimeout(resolve,10));assert.equal(closed,false);
+ let closed=false;const closing=scheduler.close().then(()=>{closed=true;});await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(closed,false);
  b.resolve(outcome(10));await closing;assert.equal(f.controller.ack(pause.requestId)?.application?.status,'applied');assert.deepEqual(scheduler.view().activeJobs,[]);
 });
 
@@ -212,7 +213,7 @@ test('shutdown cancels an in-flight GitHub observation before awaiting scheduler
  const f=await fixture();const abort=new AbortController();let observed=false;let dispatched=false;
  const scheduler=await Scheduler.create({...f,snapshot:()=>new Promise<Snapshot>((_resolve,reject)=>{observed=true;abort.signal.addEventListener('abort',()=>reject(new Error('stopped')),{once:true});}),now:()=>f.clock.now,dispatch:async(_id,issue)=>{dispatched=true;return outcome(issue);}});
  t.after(async()=>{abort.abort();await scheduler.close();await f.controller.close();await rm(f.root,{recursive:true,force:true});});await f.resume();void scheduler.tick();assert.equal(observed,true);
- const drained=drainDispatch(scheduler,{close:()=>abort.abort()});await Promise.race([drained,new Promise((_,reject)=>setTimeout(()=>reject(new Error('drain hung')),500))]);assert.equal(dispatched,false);await f.controller.close();await assert.rejects(readFile(join(f.root,'controller/controller.lock')),error=>(error as NodeJS.ErrnoException).code==='ENOENT');
+ const drained=drainDispatch(scheduler,{close:()=>abort.abort()});let timer:ReturnType<typeof setTimeout>|undefined;try{await Promise.race([drained,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('drain hung')),500);})]);}finally{clearTimeout(timer);}assert.equal(dispatched,false);await f.controller.close();await assert.rejects(readFile(join(f.root,'controller/controller.lock')),error=>(error as NodeJS.ErrnoException).code==='ENOENT');
 });
 
 test('a reviewed parked job is selected while the current job needs investigation',async t=>{
