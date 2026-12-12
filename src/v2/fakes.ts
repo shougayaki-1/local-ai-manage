@@ -31,6 +31,7 @@ export class FakeExecutionStore implements ExecutionStore {
   private readonly snapshots = new Map<Id<'task'>, ExecutionSnapshot>();
   private readonly audit: AuditEvent[] = [];
   beforeCommit?: () => Promise<void>;
+  afterCommit?: () => Promise<void>;
 
   constructor(initial: readonly ExecutionSnapshot[] = []) {
     for (const snapshot of initial) this.snapshots.set(snapshot.execution.task.id, structuredClone(snapshot));
@@ -53,6 +54,7 @@ export class FakeExecutionStore implements ExecutionStore {
     if (current !== expectedRevision || proposed.revision !== current + 1) throw new Error('revision_conflict');
     this.snapshots.set(taskId, proposed);
     this.audit.push(record);
+    await this.afterCommit?.();
   }
 }
 

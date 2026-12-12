@@ -6,7 +6,7 @@ import type { DispatchFacts } from '../src/v2/authority.ts';
 import { deferred, FakeAgentAdapter, FakeClock, FakeExecutionStore, FakeVerifier, fakeRun } from '../src/v2/fakes.ts';
 import {
   authorizeAgentStart, authorizePublication, beginLaunch, exhaustRepairs, markRunning, pauseQueuedTask, preparePublication,
-  recordAgentEvent, recordDraft, recordMerged, requeueTask, reserveTask, settleExecution,
+  recordAgentEvent, recordDraft, recordMerged, recoverLaunchReceipt, requeueTask, requireReconciliation, reserveTask, settleExecution,
 } from '../src/v2/lifecycle.ts';
 import type { AgentEventHeader, Completion } from '../src/v2/lifecycle.ts';
 import { initialLocalInferenceSlots, parseId } from '../src/v2/model.ts';
@@ -257,7 +257,9 @@ test('completion remains durable while waiting for matching exit evidence and re
   assert.equal(settleExecution(active, candidate, exit, 102,
     { ...checkpoint, worktree: { ...worktree, identity: 'outside' } }).reservation.status, 'reconciling');
   const double = settleExecution(awaitingExit, complete({ kind: 'unknown' }), exit, 104, checkpoint);
-  assert.equal(double.task.status, 'verifying');
+  assert.equal(double.task.status, 'reconcile_required');
+  assert.equal(double.reservation.status, 'reconciling');
+  assert.strictEqual(settleExecution(double, candidate, exit, 104, checkpoint), double);
 });
 
 test('a confirmed never-start releases only an unstarted reservation', () => {
@@ -376,4 +378,106 @@ test('fake adapter progresses on demand and EOF does not imply completion', asyn
   assert.equal(await handle.completion, null);
   assert.ok(completed);
   assert.equal(adapter.cancellations.length, 1);
+});
+
+test('lost startup response can be reconciled from the committed launch without spawning again', async () => {
+  const store = new FakeExecutionStore([{ revision: 1, execution: reserved() }]);
+  const audit: AuditEvent = { requestId: id<'request'>(31), actorId: 'worker', reason: 'launch',
+    eventAt: 100, observedAt: 100 };
+  const launching = beginLaunch(reserved(), facts);
+  await store.commit(1, { revision: 2, execution: launching }, audit);
+  let processStarts = 0;
+  const adapter = new FakeAgentAdapter(async () => {
+    processStarts += 1;
+    throw new Error('startup_response_lost');
+  });
+  const committed = await store.read(taskId);
+  assert.ok(committed);
+  authorizeAgentStart(committed.execution, facts);
+  await assert.rejects(adapter.start(spec, owner, { kind: 'fresh', prompt: 'fixture' }), /startup_response_lost/);
+  const waiting = requireReconciliation(committed.execution);
+  await store.commit(2, { revision: 3, execution: waiting }, audit);
+  assert.equal(waiting.reservation.status, 'reconciling');
+
+  const recovered = recoverLaunchReceipt(waiting, launch);
+  store.beforeCommit = async () => { throw new Error('not_saved'); };
+  await assert.rejects(store.commit(3, { revision: 4, execution: recovered }, audit), /not_saved/);
+  assert.deepEqual((await store.read(taskId))?.execution, waiting);
+  store.beforeCommit = undefined;
+  store.afterCommit = async () => { throw new Error('recovery_response_lost'); };
+  await assert.rejects(store.commit(3, { revision: 4, execution: recovered }, audit), /recovery_response_lost/);
+  const reread = await store.read(taskId);
+  assert.ok(reread);
+  assert.strictEqual(recoverLaunchReceipt(reread.execution, launch), reread.execution);
+  const result = settleExecution(reread.execution, candidate, exit, 102, checkpoint);
+  store.afterCommit = undefined;
+  await store.commit(4, { revision: 5, execution: result }, audit);
+  assert.equal(result.task.status, 'verifying');
+  assert.equal(result.reservation.status, 'released');
+  assert.equal(adapter.calls.length, 1);
+  assert.equal(processStarts, 1);
+});
+
+test('startup reconciliation accepts only the claimed reservation, worker, epoch, fence and route', () => {
+  const waiting = requireReconciliation(beginLaunch(reserved(), facts));
+  for (const mismatch of [
+    { reservationId: id<'reservation'>(99) }, { attemptId: id<'attempt'>(99) },
+    { workerId: id<'worker'>(99) }, { ownerEpoch: 'old-epoch' }, { fence: 'old-fence' },
+  ]) {
+    assert.throws(() => recoverLaunchReceipt(waiting, { ...launch, ...mismatch }), /launch_receipt/);
+    assert.equal(settleExecution(waiting, candidate, { ...exit, ...mismatch }, 102, checkpoint)
+      .reservation.status, 'reconciling');
+  }
+  assert.throws(() => recoverLaunchReceipt(requireReconciliation(reserved()), launch), /launch_not_recoverable/);
+  assert.throws(() => markRunning(waiting, launch), /launch_receipt/);
+  const otherRoute = { ...launch, effectiveRoute: { ...route, model: 'other' } };
+  for (const conflict of [recoverLaunchReceipt(waiting, otherRoute), markRunning(beginLaunch(reserved(), facts), otherRoute)]) {
+    assert.strictEqual(recoverLaunchReceipt(conflict, launch), conflict);
+    assert.equal(settleExecution(conflict, candidate, exit, 102, checkpoint).reservation.status, 'reconciling');
+  }
+});
+
+test('recovery joins independently replayed exit, completion and startup evidence in either order', () => {
+  const waiting = requireReconciliation(beginLaunch(reserved(), facts));
+  const exitFirst = settleExecution(waiting, null, exit, 102);
+  const completionFirst = settleExecution(waiting, candidate, null, 102);
+  assert.equal(exitFirst.reservation.status, 'reconciling');
+  assert.equal(completionFirst.reservation.status, 'reconciling');
+  for (const result of [
+    settleExecution(recoverLaunchReceipt(exitFirst, launch), candidate, null, 103, checkpoint),
+    settleExecution(recoverLaunchReceipt(completionFirst, launch), null, exit, 103, checkpoint),
+    settleExecution(recoverLaunchReceipt(settleExecution(waiting, candidate, exit, 102, checkpoint), launch),
+      null, null, 103, checkpoint),
+  ]) {
+    assert.equal(result.task.status, 'verifying');
+    assert.equal(result.reservation.status, 'released');
+    assert.strictEqual(settleExecution(result, candidate, exit, 104, checkpoint), result);
+  }
+});
+
+test('gaps, contradictory events and conflicting supervisor evidence retain the reservation', () => {
+  const waiting = requireReconciliation(beginLaunch(reserved(), facts));
+  const recovered = recoverLaunchReceipt(waiting, launch);
+  const event = { ...header, kind: 'progress', messageRef: 'first' } as const;
+  const terminal = { ...candidate, sequence: 2 };
+  const never = { ...exit, kind: 'never_started_confirmed' } as const;
+  assert.throws(() => recordAgentEvent(waiting, event, 102), /attempt_not_running/);
+  assert.throws(() => settleExecution(recovered, terminal, exit, 102, checkpoint), /event_gap/);
+  const progressed = recordAgentEvent(recovered, event, 102);
+  assert.strictEqual(recordAgentEvent(progressed, event, 102), progressed);
+  assert.equal(settleExecution(progressed, terminal, exit, 102, checkpoint).task.status, 'verifying');
+  const conflicts = [
+    recordAgentEvent(progressed, { ...event, messageRef: 'conflicting' }, 102),
+    settleExecution(progressed, candidate, exit, 102, checkpoint),
+    settleExecution(settleExecution(waiting, null, exit, 102), null, never, 102),
+    settleExecution(recovered, null, never, 102),
+  ];
+  for (const state of conflicts) {
+    assert.equal(state.evidenceConflict, true);
+    assert.equal(settleExecution(state, terminal, exit, 103, checkpoint).reservation.status, 'reconciling');
+  }
+  const canceled = settleExecution(waiting, null, never, 103);
+  assert.equal(canceled.reservation.status, 'released');
+  assert.equal(canceled.attempt.status, 'interrupted');
+  assert.strictEqual(settleExecution(canceled, null, never, 104), canceled);
 });

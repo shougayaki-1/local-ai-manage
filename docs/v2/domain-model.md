@@ -72,3 +72,11 @@ Issue #23 の検証はマージ後の専用 worktree で実施。Node 24.12.0、
 | `git diff --check` / `git diff --cached --check` | 成功 |
 
 既知の Scheduler・Telemetry の固定待機は #39、Producer バンドル・子プロセステストの負荷依存は #40。本検証で両者の失敗は再現しなかった。両修正の差分はこの実装の範囲外。#41・#42 の実行時課題は [最終設計レビュー](final-design-review.md) と各 Issue の受入条件を参照。
+
+### 起動応答を失ったとき
+
+起動前に `beginLaunch` の更新を永続化し、起動応答が不明なら予約を保持したまま `requireReconciliation` を保存する。`markRunning` は通常の起動応答を扱う。照合待ちでは、同じ Reservation / Attempt / Worker / owner epoch / fence の Supervisor 起動証跡を `recoverLaunchReceipt` に渡す。保存済みの起動許可が必要で、実効 Route は予定 Route と一致しなければならない。この遷移は起動権限を発行せず、照合待ちを維持する。Native Resume の session は保存済み ID から復元する。
+
+`recordAgentEvent` は起動が確認できてから未処理イベントを順番に反映する。`settleExecution` は完了通知と独立した終了証跡を別々に保存し、到着順序にかかわらず、起動・終了・既知の完了結果がそろった時点で解放する。候補の場合は seal 済み checkpoint の照合も必要。欠番は再取得し、同じ sequence の矛盾、実効 Route の不一致、終了証跡の矛盾は予約を維持したまま停止する。起動が永久に取り消され、副作用がないことを同じ Supervisor が確定した場合は `never_started_confirmed` を保存して解放できる。PID 不在やタイムアウトは確定証跡として使えない。
+
+集約と監査履歴は CAS で保存する。失敗・応答喪失時は集約を再読取し、同じ証跡だけを再提出する。互換用の旧スナップショットに起動許可やイベントの証跡がなければ、不明な証跡を補完せず照合を継続する。
