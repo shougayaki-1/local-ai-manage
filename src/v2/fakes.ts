@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { isTimestamp } from './authority.ts';
-import { matchesExecution, sameLaunchIntent, validLaunchIntent } from './launch-intent.ts';
+import { assertExecutionUpdate } from './execution-store-invariants.ts';
+import { matchesExecution, sameLaunchIntent } from './launch-intent.ts';
 import type { LaunchIntent } from './launch-intent.ts';
 import type { AgentEvent, Completion, Execution } from './lifecycle.ts';
 import type { AccountIdentity, Capability, Checkpoint, EpochMs, Id, QuotaObservation, Revision, Verification } from './model.ts';
@@ -30,9 +31,12 @@ export function deferred<Value>() {
   return { promise, resolve };
 }
 
+type StoredAttempt = Omit<AttemptRelease, 'intent'> & { readonly intent?: LaunchIntent };
+
 export class FakeExecutionStore implements ExecutionStore {
   private readonly snapshots = new Map<Id<'task'>, ExecutionSnapshot>();
-  private readonly attempts = new Map<Id<'attempt'>, AttemptRelease>();
+  private readonly attempts = new Map<Id<'attempt'>, StoredAttempt>();
+  private readonly reservationOwners = new Map<Id<'reservation'>, Id<'attempt'>>();
   private readonly audit: AuditEvent[] = [];
   beforeCommit?: () => Promise<void>;
   afterCommit?: () => Promise<void>;
@@ -42,12 +46,10 @@ export class FakeExecutionStore implements ExecutionStore {
   constructor(initial: readonly ExecutionSnapshot[] = []) {
     for (const snapshot of structuredClone(initial)) {
       const { execution } = snapshot;
+      if (this.snapshots.has(execution.task.id) || this.attempts.has(execution.attempt.id)) throw new Error('attempt_reuse');
+      this.assertWrite(execution);
+      this.saveAttempt(execution, 'pending');
       this.snapshots.set(execution.task.id, snapshot);
-      if (execution.launchIntent) {
-        const intent = execution.launchIntent;
-        this.assertIntent(intent, execution);
-        this.attempts.set(intent.attemptId, { intent, execution, revision: 0, gateRelease: 'pending', audit: [] });
-      }
     }
   }
 
@@ -57,11 +59,12 @@ export class FakeExecutionStore implements ExecutionStore {
 
   async readAttempt(intent: LaunchIntent): Promise<AttemptRelease | null> {
     const record = this.attempts.get(intent.attemptId);
-    return record && sameLaunchIntent(record.intent, intent) ? structuredClone(record) : null;
+    return record?.intent && sameLaunchIntent(record.intent, intent)
+      ? structuredClone({ ...record, intent: record.intent }) : null;
   }
 
   async launchBlocked(intent: LaunchIntent): Promise<boolean> {
-    return [...this.attempts.values()].some(record => record.intent.repositoryId === intent.repositoryId
+    return [...this.attempts.values()].some(record => record.intent?.repositoryId === intent.repositoryId
       && (record.execution.evidenceConflict || record.gateRelease === 'pending'
         && (record.execution.reservation.status === 'released' || !sameLaunchIntent(record.intent, intent))));
   }
@@ -76,11 +79,16 @@ export class FakeExecutionStore implements ExecutionStore {
     await this.beforeAttemptCommit?.();
     const snapshot = this.snapshots.get(binding.taskId);
     if (!snapshot || snapshot.revision !== expectedTaskRevision) throw new Error('revision_conflict');
-    this.assertIntent(binding, snapshot.execution);
     const prior = this.attempts.get(binding.attemptId);
-    if (prior) return;
-    if (snapshot.execution.reservation.status !== 'reserved') throw new Error('launch_binding');
-    this.saveAttempt({ ...snapshot.execution, launchIntent: binding }, 'pending', event);
+    const execution = { ...snapshot.execution, launchIntent: binding };
+    if (!prior || !matchesExecution(binding, snapshot.execution)) throw new Error('launch_binding');
+    if (prior.intent) {
+      if (!sameLaunchIntent(prior.intent, binding)) throw new Error('launch_binding');
+      return;
+    }
+    if (execution.reservation.status !== 'reserved') throw new Error('launch_binding');
+    this.assertWrite(execution, prior.execution);
+    this.saveAttempt(execution, 'pending', event);
     this.audit.push(event);
     await this.afterAttemptCommit?.();
   }
@@ -97,25 +105,24 @@ export class FakeExecutionStore implements ExecutionStore {
 
     const prior = this.attempts.get(execution.attempt.id);
     const previousId = previous?.execution.attempt.id;
-    if (previousId && previousId !== execution.attempt.id && this.attempts.has(previousId)
-      && previous?.execution.reservation.status !== 'released') throw new Error('attempt_reserved');
     if (prior && previousId !== execution.attempt.id) throw new Error('attempt_reuse');
+    if (previousId && previousId !== execution.attempt.id
+      && previous.execution.reservation.status !== 'released') throw new Error('attempt_reserved');
 
     const intent = execution.launchIntent ?? prior?.intent;
-    if (intent) {
-      this.assertIntent(intent, execution);
-      if (!execution.launchIntent && execution.reservation.status !== 'reserved') throw new Error('launch_binding');
-      const bound = { ...execution, launchIntent: intent };
-      if (prior?.execution.reservation.status === 'released') {
-        // Later evidence is committed against the history revision, independently of Task state.
-        if (!previous || !isDeepStrictEqual({ ...bound, task: previous.execution.task }, previous.execution)) {
-          throw new Error('attempt_released');
-        }
-      } else {
-        if (prior?.execution.evidenceConflict && !execution.evidenceConflict) throw new Error('evidence_conflict');
-        this.saveAttempt(bound, 'pending', event);
+    if (prior?.intent && !execution.launchIntent
+      && (previous?.execution.launchIntent || execution.reservation.status !== 'reserved')) throw new Error('launch_binding');
+    const bound = intent ? { ...execution, launchIntent: intent } : execution;
+    if (prior?.execution.reservation.status === 'released') {
+      // Later evidence belongs to the history CAS. A Task-only update can use its original snapshot.
+      if (!previous || !isDeepStrictEqual({ ...execution, task: previous.execution.task }, previous.execution)) {
+        throw new Error('attempt_released');
       }
+    } else {
+      this.assertWrite(bound, prior?.execution);
     }
+    if (previous && isDeepStrictEqual(execution, previous.execution)) return;
+    if (prior?.execution.reservation.status !== 'released') this.saveAttempt(bound, 'pending', event);
     this.snapshots.set(taskId, proposed);
     this.audit.push(event);
     await this.afterCommit?.();
@@ -130,40 +137,42 @@ export class FakeExecutionStore implements ExecutionStore {
     const intent = next.launchIntent;
     const prior = this.attempts.get(next.attempt.id);
     if (!prior || prior.revision !== expectedRevision) throw new Error('revision_conflict');
-    if (!intent) throw new Error('launch_binding');
-    this.assertIntent(intent, next);
+    if (!intent || !prior.intent) throw new Error('launch_binding');
+    this.assertWrite(next, prior.execution);
     if (prior.execution.reservation.status !== 'released' || next.reservation.status !== 'released'
+      || (gateRelease !== 'pending' && gateRelease !== 'confirmed')
       || (prior.gateRelease === 'confirmed' && gateRelease !== 'confirmed')
-      || (prior.execution.evidenceConflict && !next.evidenceConflict)
       || !isDeepStrictEqual(next.task, prior.execution.task)
       || !isDeepStrictEqual(next.reservation, prior.execution.reservation)
       || (prior.gateRelease === 'pending' && gateRelease === 'confirmed'
         && (next.evidenceConflict || !isDeepStrictEqual(next, prior.execution)))) {
       throw new Error('attempt_release_transition');
     }
-    this.saveAttempt({ ...next, launchIntent: intent }, gateRelease, event);
+    if (prior.gateRelease === gateRelease && isDeepStrictEqual(prior.execution, next)) return;
+    this.saveAttempt(next, gateRelease, event);
     this.audit.push(event);
     await this.afterAttemptCommit?.();
   }
 
-  private assertIntent(intent: LaunchIntent, execution: Execution): void {
-    const prior = this.attempts.get(intent.attemptId);
-    if (!validLaunchIntent(intent) || !matchesExecution(intent, execution)
-      || (prior && !sameLaunchIntent(prior.intent, intent))
-      || (execution.launchIntent && !sameLaunchIntent(execution.launchIntent, intent))
-      || [...this.attempts.values()].some(record => record.intent.repositoryId === intent.repositoryId
-        && record.intent.gateRunId === intent.gateRunId && record.intent.attemptId !== intent.attemptId)) {
+  private assertWrite(execution: Execution, previous?: Execution): void {
+    assertExecutionUpdate(execution, previous);
+    const { launchIntent, attempt, reservation } = execution;
+    const owner = this.reservationOwners.get(reservation.id);
+    if (owner && owner !== attempt.id) throw new Error('reservation_reuse');
+    if (launchIntent && [...this.attempts.values()].some(record => record.intent?.repositoryId === launchIntent.repositoryId
+      && record.intent.gateRunId === launchIntent.gateRunId && record.intent.attemptId !== attempt.id)) {
       throw new Error('launch_binding');
     }
   }
 
-  private saveAttempt(execution: Execution & { launchIntent: LaunchIntent }, gateRelease: AttemptRelease['gateRelease'], event: AuditEvent) {
+  private saveAttempt(execution: Execution, gateRelease: AttemptRelease['gateRelease'], event?: AuditEvent): void {
     const prior = this.attempts.get(execution.attempt.id);
-    const revision = (prior?.revision ?? 0) + 1;
+    const revision = event ? (prior?.revision ?? 0) + 1 : 0;
     this.attempts.set(execution.attempt.id, {
       intent: execution.launchIntent, execution, gateRelease, revision,
-      audit: [...prior?.audit ?? [], { revision, event }],
+      audit: event ? [...prior?.audit ?? [], { revision, event }] : [],
     });
+    this.reservationOwners.set(execution.reservation.id, execution.attempt.id);
   }
 }
 

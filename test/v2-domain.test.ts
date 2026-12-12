@@ -16,6 +16,8 @@ import type {
 } from '../src/v2/model.ts';
 import { acceptQuotaObservation, classifyAgentError, startInputMatches } from '../src/v2/observations.ts';
 import type { AuditEvent } from '../src/v2/ports.ts';
+import type { LaunchIntent } from '../src/v2/launch-intent.ts';
+import { executionStoreConformance } from './fixtures/execution-store-conformance.ts';
 
 function id<Entity extends string>(value: number) {
   return parseId<Entity>(`00000000-0000-4000-8000-${String(value).padStart(12, '0')}`);
@@ -480,4 +482,83 @@ test('gaps, contradictory events and conflicting supervisor evidence retain the 
   assert.equal(canceled.reservation.status, 'released');
   assert.equal(canceled.attempt.status, 'interrupted');
   assert.strictEqual(settleExecution(canceled, null, never, 104), canceled);
+});
+
+const storeIntent: LaunchIntent = { ...owner, repositoryId: '101', engine: 'v2', gateRunId: 'one', taskId, worktree };
+const startedForStore = markRunning(beginLaunch(reserved(), facts, storeIntent), { ...launch, launchIntent: storeIntent });
+const progressedForStore = ['first', 'second'].reduce((execution, messageRef, i) => recordAgentEvent(execution,
+  { ...header, kind: 'progress', messageRef, sequence: i + 1 }, 102), startedForStore);
+const releasedForStore = settleExecution(progressedForStore, complete({ kind: 'interrupted' }, 3),
+  { ...exit, launchIntent: storeIntent }, 103);
+const contradictionForStore = settleExecution(releasedForStore, null,
+  { ...exit, kind: 'never_started_confirmed', launchIntent: storeIntent }, 104);
+const otherTask = { ...queued, id: id<'task'>(51) };
+
+function allocateForStore(task: Task, newAttemptId: Attempt['id'], newReservationId: Reservation['id']) {
+  return reserveTask(task, { ...attempt, id: newAttemptId, number: task.attemptCount + 1,
+    spec: { ...spec, attemptId: newAttemptId, reservationId: newReservationId, scope: { ...scope, taskId: task.id } },
+  }, { ...reservation, taskId: task.id, id: newReservationId, attemptId: newAttemptId }, facts);
+}
+
+executionStoreConformance('ExecutionStore conformance / Fake', {
+  reserved: reserved(),
+  sameAttemptOnOtherTask: allocateForStore(otherTask, attemptId, id<'reservation'>(52)),
+  sameReservationOnOtherAttempt: allocateForStore(otherTask, id<'attempt'>(53), reservationId),
+  running: progressedForStore,
+  released: releasedForStore,
+  contradictory: contradictionForStore,
+  next: allocateForStore(requeueTask(releasedForStore.task, 'human_recovery'), id<'attempt'>(53), id<'reservation'>(52)),
+  intent: storeIntent,
+  audit: { requestId: id<'request'>(54), actorId: 'store-conformance', reason: 'fixture', eventAt: 100, observedAt: 104 },
+}, async initial => {
+  const store = new FakeExecutionStore(initial);
+  return {
+    store,
+    audit: () => store.events,
+    loseNextResponse(write) {
+      const hook = write === 'commit' ? 'afterCommit' : 'afterAttemptCommit';
+      store[hook] = async () => {
+        store[hook] = undefined;
+        throw new Error('response_lost');
+      };
+    },
+  };
+});
+
+test('runtime start payloads require the correct shape and UTF-8 size for each continuation', () => {
+  const nativeSpec: RunSpec = { ...spec, intent: { kind: 'native_resume', sessionId } };
+  const handoffSpec: RunSpec = { ...spec, diff: finalDiff, intent: { kind: 'handoff', checkpointId } };
+  const fresh = { kind: 'fresh', prompt: '再' };
+  const native = { kind: 'native_resume', prompt: '再', nativeId: savedSession.nativeId };
+  const handoff = { kind: 'handoff', prompt: '再', checkpoint };
+  for (const [runSpec, valid, source] of [
+    [spec, fresh, undefined], [nativeSpec, native, savedSession], [handoffSpec, handoff, checkpoint],
+  ] as const) {
+    assert.equal(startInputMatches(runSpec, valid, source), true);
+    for (const invalid of [3, true, null, undefined, [], {}]) {
+      assert.equal(startInputMatches(runSpec, invalid, source), false);
+      assert.equal(startInputMatches(runSpec, { ...valid, prompt: invalid }, source), false);
+      assert.equal(startInputMatches(runSpec, { ...valid, kind: invalid }, source), false);
+    }
+    assert.equal(startInputMatches(runSpec, { ...valid, extra: '' }, source), false);
+  }
+  for (const invalid of [3, true, null, undefined, [], {}, '']) {
+    assert.equal(startInputMatches(nativeSpec, { ...native, nativeId: invalid }, savedSession), false);
+    assert.equal(startInputMatches(handoffSpec, { ...handoff, checkpoint: invalid }, checkpoint), false);
+  }
+  for (const changes of [
+    { remainingWork: [17] }, { remainingWork: new Array(1) }, { remainingWork: 'wrong' },
+    { scope: null }, { diff: [] }, { worktree: {} }, { revision: '1' }, { artifactDigest: [] },
+  ]) {
+    assert.equal(startInputMatches(handoffSpec, { ...handoff, checkpoint: { ...checkpoint, ...changes } }, checkpoint), false);
+  }
+  const nativeBytes = new TextEncoder().encode(native.nativeId).length + 3;
+  const handoffBytes = new TextEncoder().encode(JSON.stringify([handoff.prompt, checkpoint.remainingWork])).length;
+  for (const [runSpec, valid, source, bytes] of [
+    [spec, fresh, undefined, 3], [nativeSpec, native, savedSession, nativeBytes],
+    [handoffSpec, handoff, checkpoint, handoffBytes],
+  ] as const) {
+    assert.equal(startInputMatches({ ...runSpec, maxInputBytes: bytes }, valid, source), true);
+    assert.equal(startInputMatches({ ...runSpec, maxInputBytes: bytes - 1 }, valid, source), false);
+  }
 });

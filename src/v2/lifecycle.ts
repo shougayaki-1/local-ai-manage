@@ -128,8 +128,8 @@ export function recoverLaunchReceipt(execution: Execution, receipt: LaunchReceip
   requireState(receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
   const canceled = execution.exitEvidence?.kind === 'never_started_confirmed'
     || execution.exitReports?.some(report => report.kind === 'never_started_confirmed');
-  if (execution.evidenceConflict && !canceled) return execution;
   const recorded = recordLaunchReport(execution, receipt);
+  if (execution.evidenceConflict) return recorded;
   if (canceled) return conflictingEvidence(recorded);
   if (attempt.effectiveRoute && sameRoute(attempt.effectiveRoute, receipt.effectiveRoute)) return recorded;
   requireState((task.status === 'reconcile_required' && attempt.status === 'reconcile_required'
