@@ -202,6 +202,7 @@ export class OwnershipGate {
       return !!run.intent && sameLaunchIntent(run.intent, intent) && matchesExecution(intent, execution)
         && reservation.status === "released" && !!exitEvidence?.launchIntent
         && sameLaunchIntent(exitEvidence.launchIntent, intent)
+        && (run.phase === "released" || exitEvidence.kind === "never_started_confirmed")
         && (launchIntent ? sameLaunchIntent(launchIntent, intent) : exitEvidence.kind === "never_started_confirmed");
     });
   }

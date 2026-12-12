@@ -561,6 +561,15 @@ test('Gate and Domain must both approve the same bound launch', async t => {
   assert.equal((await store.read(taskId))?.execution.reservation.status, 'launching');
   assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
   assert.equal(adapter.calls.length, 0);
+
+  const committed = await store.read(taskId);
+  assert.ok(committed);
+  const impossible = settleExecution(markRunning(committed.execution, f.started), candidate, f.exited, 102, checkpoint);
+  assert.equal(impossible.reservation.status, 'released');
+  f.checks.observe({ ...clear, settledRunId: intent.gateRunId });
+  const inconsistent = new FakeExecutionStore([{ revision: committed.revision + 1, execution: impossible }]);
+  assert.deepEqual(await gate.settleV2(intent, inconsistent), { ok: false, reason: 'launch_binding' });
+  assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
 });
 
 test('normal launch admits exactly one of two competing start requests', async t => {
