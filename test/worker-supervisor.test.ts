@@ -85,6 +85,7 @@ test('macOS: one spawn, Pause drains, restart sees orphan and cannot steal contr
   const results = await Promise.allSettled([f.start(), f.start()]);
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1, JSON.stringify(results));
   assert.equal(f.handles.length, 1);
+  assert.throws(() => f.handles[0]!.activate(), /activation_denied/);
   assert.equal((await f.state()).reservation.status, 'active');
   assert.equal((await supervisor.drain(intent.repositoryId, f.currentOwner, audit))[0]?.status, 'live');
   const next = await f.restart();
@@ -180,6 +181,7 @@ test('macOS: stalled acknowledgement leaves admission free for Pause and Cancel'
   await f.supervisor.cancel(f.intent, f.audit);
   resume.resolve();
   await pending;
+  assert.notEqual((await f.state()).reservation.status, 'active');
   assert.equal((await f.handles[0]!.exited).signal, 'SIGKILL');
   assert.equal(f.handles.length, 1);
 });
@@ -272,16 +274,17 @@ for (const transfer of [false, true]) {
 }
 
 
-for (const phase of ['spent', 'spawn', 'acknowledged']) {
+for (const phase of ['spent', 'spawn', 'acknowledged', 'killed']) {
   test('separate supervisor exits abruptly at ' + phase, mac, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'supervisor-abort-'));
     const worker = join(dir, 'worker.cjs');
-    writeFileSync(worker, "console.log('ready'); setTimeout(() => process.exit(0), 1800);");
+    const deadline = phase === 'killed' ? 9000 : 1800;
+    writeFileSync(worker, `console.log('ready'); setTimeout(() => process.exit(0), ${deadline});`);
     const host = await macOSHost(worker, dir, async () => { throw new Error('reissued'); });
     const child = spawn(process.execPath, [fileURLToPath(new URL('./fixtures/supervisor-crash.ts', import.meta.url)), dir, phase],
       { env: { HOME: dir, TMPDIR: dir }, stdio: ['ignore', 'ignore', 'inherit'], timeout: 10000 });
-    const code = await new Promise<number | null>((resolve, reject) => {
-      child.once('exit', resolve);
+    const code = await new Promise<number | string | null>((resolve, reject) => {
+      child.once('exit', (value, signal) => resolve(signal ?? value));
       child.once('error', reject);
     });
     const { journal } = temporaryJournal(join(dir, 'journal'));
@@ -297,7 +300,7 @@ for (const phase of ['spent', 'spawn', 'acknowledged']) {
       }
       rmSync(dir, { recursive: true, force: true });
     });
-    assert.equal(code, 71);
+    assert.equal(code, phase === 'killed' ? 'SIGKILL' : 71);
     assert.ok(decision?.kind === 'spent');
     const f = ownedFixture(t);
     const supervisor = new WorkerSupervisor({ deps: f.deps, journal, host, clock, external: { verify: async () => 'unknown' } });

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -9,7 +10,7 @@ import type { LaunchIntent } from '../launch-intent.ts';
 import type { AgentEvent } from '../lifecycle.ts';
 import type { Checkpoint, ExecutionOwner, ExitReceipt, RunSpec } from '../model.ts';
 import type { AgentRun, AuditEvent, Clock, StartInput } from '../ports.ts';
-import { deliver } from './delivery.ts';
+import { deliver, type DeliveryDependencies } from './delivery.ts';
 import type { Delivery, ProcessHost, Reconciler, Report, SupervisorJournal } from './ports.ts';
 
 function binding(intent: LaunchIntent) {
@@ -23,13 +24,36 @@ function receipt(intent: LaunchIntent): ExecutionOwner & { launchIntent: LaunchI
   return { workerId, ownerEpoch, fence, attemptId, reservationId, launchIntent: intent };
 }
 
+// Share this wrapper with controls, handoffs and the Coordinator. Nested lanes can deadlock.
+const lane = new AsyncLocalStorage<{ held: boolean }>();
+export function nonReentrant(admit: LaunchDependencies['withAdmission']): LaunchDependencies['withAdmission'] {
+  return async (repo, action) => {
+    if (lane.getStore()?.held) throw new Error('admission_reentry');
+    return admit(repo, async () => {
+      const token = { held: true };
+      try { return await lane.run(token, action); }
+      finally { token.held = false; }
+    });
+  };
+}
+
 type Services = {
-  deps: LaunchDependencies;
+  deps: DeliveryDependencies;
   journal: SupervisorJournal;
   host: ProcessHost;
   external: Reconciler;
   clock: Clock;
 };
+
+// The process already acknowledged. Await evidence recovery without retrying start.
+export class LaunchDeliveryError extends Error {
+  readonly recovery: Promise<string[]>;
+  constructor(cause: unknown, recovery: Promise<string[]>) {
+    super('launch_delivery: ' + (cause instanceof Error ? cause.message : 'unknown'), { cause });
+    this.recovery = recovery;
+    void recovery.catch(() => {});
+  }
+}
 
 export class WorkerSupervisor {
   readonly instance = randomUUID();
@@ -41,21 +65,23 @@ export class WorkerSupervisor {
 
   start(intent: LaunchIntent, input: StartInput, audit: AuditEvent) {
     const { deps, journal } = this.services;
+    let release!: () => void;
+    const outside = new Promise<void>(resolve => { release = resolve; });
     const guarded: LaunchDependencies = {
       ...deps,
       withAdmission: (repo, action) => deps.withAdmission(repo, async () => {
         if (journal.unresolved(repo).length) throw new Error('journal_pending');
         return action();
-      }),
+      }).finally(release),
     };
     audit = structuredClone(audit);
     return startOwnedExecution(guarded, intent, {
-      start: (spec, allowed, payload) => this.spend(spec, allowed, payload, audit),
+      start: (spec, allowed, payload) => this.spend(spec, allowed, payload, audit, outside),
     }, input, audit);
   }
 
   // No await between spending the permit and invoking spawn. Never resume a spent permit.
-  private async spend(spec: RunSpec, intent: LaunchIntent, input: StartInput, audit: AuditEvent) {
+  private async spend(spec: RunSpec, intent: LaunchIntent, input: StartInput, audit: AuditEvent, outside: Promise<void>) {
     const { host, journal, deps } = this.services;
     const key = { boot: host.boot, supervisor: this.instance, nonce: randomUUID() };
     journal.transaction(intent, tx => {
@@ -64,30 +90,45 @@ export class WorkerSupervisor {
     });
     const handle = host.spawn(structuredClone(key), spec, structuredClone(intent), input);
     void handle.acknowledged.catch(() => {});
-    const process = structuredClone(handle.identity);
+    void handle.exited.catch(() => {});
     try {
+      const process = structuredClone(handle.identity);
       if (process.boot !== key.boot || process.nonce !== key.nonce || process.supervisor !== key.supervisor
         || !Number.isSafeInteger(process.pid) || process.pid < 2 || process.group !== process.pid) throw new Error('identity');
       journal.transaction(intent, tx => {
         tx.save({ intent, decision: { kind: 'spent', key, process } });
       });
+      void handle.exited.then(death => {
+        journal.transaction(intent, tx => {
+          const decision = tx.current.decision;
+          if (decision?.kind !== 'spent' || !isDeepStrictEqual(decision.process, process)) throw new Error('identity');
+          tx.save({ ...tx.current, decision: { ...decision, death } });
+        });
+      }).catch(() => { /* Missing wait status requires independent termination evidence. */ });
       handle.activate();
     } catch (error) {
       handle.abandon();
       throw error;
     }
-    void handle.exited.then(death => {
-      journal.transaction(intent, tx => {
-        const decision = tx.current.decision;
-        if (decision?.kind !== 'spent' || !isDeepStrictEqual(decision.process, process)) throw new Error('identity');
-        tx.save({ ...tx.current, decision: { ...decision, death } });
-      });
-    }).catch(() => { /* Missing wait status requires independent termination evidence. */ });
     const { effectiveRoute, run } = await handle.acknowledged;
+    void run.completion.catch(() => {});
     const item = this.item({ ...receipt(intent), kind: 'started', effectiveRoute });
-    await deps.withAdmission(intent.repositoryId, async () => journal.transaction(intent, tx => tx.append(item)));
-    await deliver(deps, journal, intent, item, audit, true);
-    return run;
+    await outside;
+    const persist = () => deps.withAdmission(intent.repositoryId, async () =>
+      journal.transaction(intent, tx => tx.append(item)));
+    let saved = false;
+    try {
+      await persist();
+      saved = true;
+      await deliver(deps, journal, intent, item, audit, true);
+      return run;
+    } catch (error) {
+      const recovery = async () => {
+        if (!saved && !journal.history(intent).some(entry => entry.id === item.id)) await persist();
+        return this.consume(intent, run, audit);
+      };
+      throw new LaunchDeliveryError(error, recovery());
+    }
   }
 
   private item(report: Report, checkpoint?: Checkpoint): Delivery {
@@ -152,12 +193,16 @@ export class WorkerSupervisor {
   }
 
   /** Demand-driven polling. Consumers can await telemetry storage before requesting the next sample. */
-  async *watch(intent: LaunchIntent, audit: AuditEvent, intervalMs: number, signal: AbortSignal) {
+  watch(intent: LaunchIntent, audit: AuditEvent, intervalMs: number, signal: AbortSignal) {
+    return this.samples(binding(intent), structuredClone(audit), intervalMs, signal);
+  }
+
+  private async *samples(intent: LaunchIntent, audit: AuditEvent, intervalMs: number, signal: AbortSignal) {
     if (!Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > 2147483647) throw new Error('interval');
-    intent = binding(intent);
     while (!signal.aborted) {
       const sample = await this.heartbeat(intent);
-      yield sample;
+      yield structuredClone(sample);
+      if (signal.aborted) return;
       if (sample.inventory.status !== 'live') {
         const result = await this.recover(intent, audit);
         if (result.terminal || result.status !== 'live') return;
@@ -171,6 +216,7 @@ export class WorkerSupervisor {
   }
 
   async drain(repo: string, owner: Owner, audit: AuditEvent) {
+    audit = structuredClone(audit);
     const paused = await this.pause(repo, owner);
     if (!paused.ok) throw new Error(paused.reason);
     return Promise.all(this.services.journal.unresolved(repo).map(intent => this.recover(intent, audit)));
@@ -178,6 +224,7 @@ export class WorkerSupervisor {
 
   /** One bounded pass. Never spawn, adopt, or clear a Gate reservation on the strength of absence. */
   async recover(intent: LaunchIntent, audit: AuditEvent) {
+    audit = structuredClone(audit);
     intent = binding(intent);
     const { deps, host, journal, external } = this.services;
     const record = journal.read(intent);
@@ -186,14 +233,15 @@ export class WorkerSupervisor {
     if (record && decision && !record.terminal) {
       const revoked = decision.kind === 'revoked';
       status = revoked ? 'revoked' : (await host.inspect(decision.key, decision.process)).status;
-      if (revoked || status === 'empty' && decision.process) {
+      if (revoked || !decision.process || status === 'empty') {
         const proof = await external.verify(structuredClone(record));
-        if (proof === (revoked ? 'no_effects' : 'terminated_and_reconciled')) {
+        const sealed = !revoked && !decision.process && proof === 'bootstrap_fenced_no_effects';
+        if (sealed || (revoked ? proof === 'no_effects' : decision.process && proof === 'terminated_and_reconciled')) {
           await deps.withAdmission(intent.repositoryId, async () => {
             await this.active(intent);
             journal.transaction(intent, tx => {
               if (!isDeepStrictEqual(tx.current, record)) return;
-              const terminal: ExitReceipt = { ...receipt(intent), kind: revoked ? 'never_started_confirmed' : 'exit_confirmed' };
+              const terminal: ExitReceipt = { ...receipt(intent), kind: revoked || sealed ? 'never_started_confirmed' : 'exit_confirmed' };
               tx.save({ ...record, terminal });
               tx.append(this.item(terminal));
             });
@@ -210,37 +258,66 @@ export class WorkerSupervisor {
     intent = binding(intent);
     const { deps, journal } = this.services;
     audit = structuredClone(audit);
-    const items = reports.map(report => this.item(report, checkpoint));
+    if (!reports.length) return this.replay(intent, audit);
+    const failures: unknown[] = [];
+    const items: Delivery[] = [];
+    for (const report of reports) {
+      try {
+        const item = this.item(report, report?.kind === 'complete' ? checkpoint : undefined);
+        if (!isDeepStrictEqual(JSON.parse(JSON.stringify(item)), item)) throw new Error('unserializable');
+        items.push(item);
+      } catch (error) { failures.push(error); }
+    }
     await deps.withAdmission(intent.repositoryId, async () => {
       if (!await deps.store.readAttempt(intent)) {
         const snapshot = await this.active(intent);
         await deps.store.registerLaunchIntent(intent, snapshot.revision, audit);
       }
-      journal.transaction(intent, tx => {
-        for (const item of items) tx.append(item);
-      });
+      // Amortize sync writes. Resolve an ambiguous commit by immutable delivery ID.
+      if (!items.length) return;
+      try {
+        journal.transaction(intent, tx => { for (const item of items) tx.append(item); });
+      } catch {
+        const recorded = new Map(journal.history(intent).map(item => [item.id, item]));
+        for (const item of items) {
+          if (isDeepStrictEqual(recorded.get(item.id), item)) continue;
+          try { journal.transaction(intent, tx => tx.append(item)); }
+          catch (error) { failures.push(error); }
+        }
+      }
     });
-    return this.replay(intent, audit);
+    const pending = await this.replay(intent, audit);
+    if (failures.length) throw new AggregateError(failures, 'batch_incomplete');
+    return pending;
   }
 
   async replay(intent: LaunchIntent, audit: AuditEvent) {
+    audit = structuredClone(audit);
     intent = binding(intent);
     const { deps, journal } = this.services;
+    const checkpoints: Delivery[] = [];
     for (const item of journal.pending(intent)) {
       try {
         await deliver(deps, journal, intent, item, audit);
-      } catch {
-        // A gap, malformed entry or uncertain commit must not hide other reports.
+      } catch (error) {
+        if (error instanceof Error && error.message === 'checkpoint_pending') checkpoints.push(item);
+      }
+    }
+    // The independent exit can follow a sealed completion in this same pass.
+    if (checkpoints.length && journal.read(intent)?.terminal) {
+      for (const item of checkpoints) {
+        try { await deliver(deps, journal, intent, item, audit); }
+        catch { /* Still pending. */ }
       }
     }
     return journal.pending(intent).map(item => item.id);
   }
 
   async consume(intent: LaunchIntent, run: AgentRun, audit: AuditEvent) {
+    audit = structuredClone(audit);
     intent = binding(intent);
     const { journal, deps } = this.services;
     const send = async (event: AgentEvent) => {
-      if (!['progress', 'quota', 'session', 'complete'].includes(event.kind)) throw new Error('agent_event');
       const item = this.item(event);
       await deps.withAdmission(intent.repositoryId, async () => {
         journal.transaction(intent, tx => {
@@ -250,9 +327,8 @@ export class WorkerSupervisor {
       });
       try {
         await deliver(deps, journal, intent, item, audit, true);
-      } catch (error) {
-        // Completion can race ahead of the final progress events.
-        if (event.kind !== 'complete' || !(error instanceof Error) || error.message !== 'event_gap') throw error;
+      } catch {
+        // Already durable. Re-read pending once after both producers settle.
       }
     };
     const completion = run.completion.then(event => {
@@ -260,9 +336,21 @@ export class WorkerSupervisor {
       return event ? send(event) : undefined;
     });
     const progress = (async () => {
-      for await (const event of run.events) await send(event);
+      let invalid = false;
+      for await (const event of run.events) {
+        // Never let an untrusted progress stream inject supervisor receipts or completion.
+        if (!['progress', 'quota', 'session'].includes(event?.kind)) {
+          invalid = true;
+          continue;
+        }
+        await send(event);
+      }
+      if (invalid) throw new Error('agent_event');
     })();
-    await Promise.all([progress, completion]);
-    return this.replay(intent, audit);
+    const results = await Promise.allSettled([progress, completion]);
+    const pending = await this.replay(intent, audit);
+    const errors = results.filter(result => result.status === 'rejected').map(result => result.reason);
+    if (errors.length) throw new AggregateError(errors, 'agent_stream');
+    return pending;
   }
 }

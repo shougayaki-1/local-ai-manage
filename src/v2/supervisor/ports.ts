@@ -70,7 +70,9 @@ export interface ProcessHost {
 }
 
 /** Independent verification of external effects, escaped descendants and the sealed process tree.
+ * bootstrap_fenced_no_effects requires a complete journal, an irrevocably fenced launcher,
+ * proof no bootstrap can activate, no surviving descendants and no external effects.
  * For a lost wait status an independent positive termination witness is mandatory. */
 export interface Reconciler {
-  verify(record: RecordState): Promise<'unknown' | 'no_effects' | 'terminated_and_reconciled'>;
+  verify(record: RecordState): Promise<'unknown' | 'bootstrap_fenced_no_effects' | 'no_effects' | 'terminated_and_reconciled'>;
 }

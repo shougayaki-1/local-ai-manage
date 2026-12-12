@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { sameLaunchIntent } from '../launch-intent.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
@@ -24,7 +25,7 @@ export function supervisorChecks(base: OwnershipChecks, journal: SupervisorJourn
       const pending = journal.pending(intent);
       // The Gate checks an unbound cancellation inside Domain delivery, before its journal ACK.
       const cancelOnly = !run?.intent && record.terminal?.kind === 'never_started_confirmed'
-        && pending.every(item => item.report.kind === 'never_started_confirmed');
+        && pending.every(item => isDeepStrictEqual(item.report, record.terminal));
       if (!record.terminal || pending.length && !cancelOnly) {
         return { ...evidence, processes: 'unknown', settledRunId: undefined };
       }
@@ -34,7 +35,7 @@ export function supervisorChecks(base: OwnershipChecks, journal: SupervisorJourn
 }
 
 function evidence({ report, observedAt, checkpoint }: Delivery): ReconciliationEvidence {
-  const empty = { observedAt, checkpoint, launch: null, exit: null, completion: null };
+  const empty = { observedAt, ...(checkpoint && { checkpoint }), launch: null, exit: null, completion: null };
   switch (report.kind) {
     case 'started': return { ...empty, launch: report };
     case 'exit_confirmed':
@@ -48,7 +49,8 @@ function evidence({ report, observedAt, checkpoint }: Delivery): ReconciliationE
 }
 
 // Only the direct acknowledgement path projects running. Recovery never restores a launch right.
-async function live(deps: LaunchDependencies, intent: LaunchIntent, item: Delivery, audit: AuditEvent) {
+async function live(deps: LaunchDependencies, journal: SupervisorJournal, intent: LaunchIntent,
+  item: Delivery, audit: AuditEvent, direct: boolean) {
   const { report } = item;
   if (report.kind === 'complete' || 'reservationId' in report && report.kind !== 'started') return false;
   return deps.withAdmission(intent.repositoryId, async () => {
@@ -59,6 +61,13 @@ async function live(deps: LaunchDependencies, intent: LaunchIntent, item: Delive
       || !sameLaunchIntent(snapshot.execution.launchIntent, intent)
       || deps.repositoryIdFor(snapshot.execution.task.projectId) !== intent.repositoryId) return false;
     const status = snapshot.execution.reservation.status;
+    if (status === 'active' && report.kind === 'started') {
+      return !!snapshot.execution.launchReports?.some(previous => isDeepStrictEqual(previous, report));
+    }
+    if (report.kind === 'started') {
+      const decision = journal.read(intent)?.decision;
+      if (!direct || decision?.kind !== 'spent' || decision.stopRequested) return false;
+    }
     if (status !== (report.kind === 'started' ? 'launching' : 'active')) return false;
     const execution = report.kind === 'started' ? markRunning(snapshot.execution, report)
       : recordAgentEvent(snapshot.execution, report, item.observedAt);
@@ -69,7 +78,15 @@ async function live(deps: LaunchDependencies, intent: LaunchIntent, item: Delive
   });
 }
 
-export async function deliver(deps: LaunchDependencies, journal: SupervisorJournal, intent: LaunchIntent,
+export interface DeliveryDependencies extends LaunchDependencies {
+  /** Optional synchronous #48 inbox on the Domain connection. */
+  readonly inbox?: {
+    receive(item: { id: string; intent: LaunchIntent; evidence: ReconciliationEvidence }): void;
+    processed(id: string): void;
+  };
+}
+
+export async function deliver(deps: DeliveryDependencies, journal: SupervisorJournal, intent: LaunchIntent,
   item: Delivery, source: AuditEvent, direct = false) {
   // Imported receipts may prove a contradiction, but cannot replace local termination checks.
   if (item.report.kind === 'exit_confirmed' || item.report.kind === 'never_started_confirmed') {
@@ -81,9 +98,20 @@ export async function deliver(deps: LaunchDependencies, journal: SupervisorJourn
       if (!contradicted) throw new Error('termination_unverified');
     }
   }
-  const audit = { ...source, requestId: randomUUID() as AuditEvent['requestId'], observedAt: item.observedAt };
-  if (!direct || !await live(deps, intent, item, audit)) {
-    await reconcileOwnedLaunch(deps, intent, evidence(item), audit);
+  const payload = evidence(item);
+  const inbox = deps.inbox;
+  if (inbox) {
+    await deps.withAdmission(intent.repositoryId, async () =>
+      inbox.receive({ id: item.id, intent, evidence: payload }));
   }
-  journal.transaction(intent, tx => tx.acknowledge(item.id));
+  const audit = { ...source, requestId: randomUUID() as AuditEvent['requestId'], observedAt: item.observedAt };
+  if (!await live(deps, journal, intent, item, audit, direct)) {
+    const execution = await reconcileOwnedLaunch(deps, intent, payload, audit);
+    if (item.checkpoint && item.report.kind === 'complete' && item.report.outcome.kind === 'candidate'
+      && !execution.evidenceConflict && execution.reservation.status !== 'released') throw new Error('checkpoint_pending');
+  }
+  await deps.withAdmission(intent.repositoryId, async () => {
+    inbox?.processed(item.id);
+    journal.transaction(intent, tx => tx.acknowledge(item.id));
+  });
 }

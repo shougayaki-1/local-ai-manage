@@ -30,9 +30,14 @@ export class Telemetry {
 export async function observeHeartbeat(
   read: () => Promise<Heartbeat | null>, intent: LaunchIntent, identity: ProcessIdentity, clock: Clock, ttl: number,
 ) {
+  intent = structuredClone(intent);
+  identity = structuredClone(identity);
   const value = await read();
   const now = clock.now();
-  if (!value || !isTimestamp(now) || !isTimestamp(value.at) || value.at > now || now - value.at > ttl
+  if (!value?.process || !value.intent?.worktree || !Number.isSafeInteger(value.pending) || value.pending < 0
+    || !value.inventory || !Array.isArray(value.inventory.members)
+    || !['live', 'orphan', 'empty', 'reused', 'unknown'].includes(value.inventory.status)
+    || !isTimestamp(now) || !isTimestamp(value.at) || value.at > now || now - value.at > ttl
     || !Number.isSafeInteger(ttl) || ttl < 0 || !sameLaunchIntent(intent, value.intent)
     || value.process.boot !== identity.boot || value.process.supervisor !== identity.supervisor
     || value.process.nonce !== identity.nonce || value.process.pid !== identity.pid

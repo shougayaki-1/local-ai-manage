@@ -22,4 +22,5 @@ faults.after = state => {
     || process.argv[3] === 'spawn' && state.decision.process) process.exit(71);
 };
 await supervisor.start(f.intent, { kind: 'fresh', prompt: 'synthetic' }, f.audit);
+if (process.argv[3] === 'killed') process.kill(process.pid, 'SIGKILL');
 process.exit(71);

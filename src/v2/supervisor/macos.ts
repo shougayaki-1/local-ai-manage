@@ -27,7 +27,12 @@ const bootstrap = `
     pipe.unref();
     require(process.argv[1]);
   });
+  // Loss of the only controller bounds the lifetime of a cooperative synthetic worker.
   pipe.on('error', () => pipe.destroy());
+  pipe.once('close', () => {
+    if (!started) process.exit(1);
+    setTimeout(() => process.kill(-process.pid, 'SIGKILL'), 2000).unref();
+  });
 `;
 
 const profile = `(version 1)
@@ -75,7 +80,8 @@ export async function macOSHost(modulePath: string, cwd: string, connect: Connec
   return {
     boot,
     spawn(key, spec, intent, input) {
-      if (key.boot !== boot) throw new Error('boot_changed');
+      key = structuredClone(key);
+      if (controls.has(key.nonce) || !key.nonce || !key.supervisor || key.boot !== boot) throw new Error('boot_changed');
       const child = spawn('/usr/bin/sandbox-exec', ['-D', 'NODE=' + process.execPath, '-D', 'WORKER=' + worker,
         '-p', profile, process.execPath, '-e', bootstrap, worker, key.nonce], {
         detached: true, cwd: home, env: { HOME: home, TMPDIR: home, LC_ALL: 'C' },
@@ -88,31 +94,45 @@ export async function macOSHost(modulePath: string, cwd: string, connect: Connec
         child.once('error', reject);
         child.once('spawn', resolve);
       });
+      void ready.catch(() => {});
       const pipe = child.stdio[3] as Writable;
       const { stdin, stdout } = child;
-      if (!stdin || !stdout) throw new Error('spawn_unknown');
+      if (!stdin || !stdout || !pipe) throw new Error('spawn_unknown');
       stdin.on('error', () => stdin.destroy());
-      pipe.on('error', () => controls.delete(key.nonce));
-      if (!child.pid) {
-        void ready.catch(() => {});
-        throw new Error('spawn_unknown');
-      }
+      if (!child.pid) throw new Error('spawn_unknown');
       const identity = { ...key, pid: child.pid, group: child.pid };
-      controls.set(key.nonce, { identity, stop: () => pipe.end(Buffer.from([0])) });
+      const disconnect = () => {
+        if (controls.get(key.nonce)?.identity === identity) controls.delete(key.nonce);
+      };
+      pipe.on('error', disconnect);
+      pipe.once('close', disconnect);
+      controls.set(key.nonce, { identity, stop: () => {
+        disconnect();
+        pipe.end(Buffer.from([0]));
+      } });
       const exited = new Promise<Death>(resolve => {
         child.once('exit', (code, signal) => {
-          controls.delete(key.nonce);
+          disconnect();
           resolve({ code, signal });
         });
       });
-      const acknowledged = Promise.all([ready, activation]).then(() => connect({ input: stdin, output: stdout }, spec, intent, input));
+      let decided = false;
+      const acknowledged = Promise.all([ready, activation]).then(() => {
+        if (!control(identity)) throw new Error('control_lost');
+        return connect({ input: stdin, output: stdout }, spec, intent, input);
+      });
       return {
         identity: structuredClone(identity), exited, acknowledged,
         activate() {
+          if (decided || !control(identity)) throw new Error('activation_denied');
           pipe.write(Buffer.from([1]));
+          decided = true;
           activate();
         },
         abandon() {
+          if (decided) return;
+          decided = true;
+          disconnect();
           abandon(new Error('identity_unknown'));
           pipe.destroy();
         },
@@ -126,7 +146,7 @@ export async function macOSHost(modulePath: string, cwd: string, connect: Connec
     async inspect(key, identity) {
       const unknown = { status: 'unknown', members: [] } as const;
       if (!identity || key.boot !== boot || identity.boot !== boot || identity.nonce !== key.nonce
-        || identity.supervisor !== key.supervisor || identity.pid !== identity.group || identity.pid <= 1) return unknown;
+        || identity.supervisor !== key.supervisor || identity.pid !== identity.group || !Number.isSafeInteger(identity.pid) || identity.pid <= 1) return unknown;
       try {
         if (await bootId() !== boot) return unknown;
         const { stdout } = await execute('/bin/ps', ['-axo', 'pid=,ppid=,pgid='], options);
