@@ -105,6 +105,9 @@ export function executionStoreConformance(
       const prior = await store.readAttempt(intent);
       assert.ok(prior);
       await store.commitReleasedAttempt(prior.revision, released, 'confirmed', audit);
+      await assert.rejects(store.commit(4, { revision: 5, execution: {
+        ...released, task: { ...released.task, attemptId: next.attempt.id },
+      } }, audit));
       await store.commit(4, { revision: 5, execution: next }, audit);
       const confirmed = await store.readAttempt(intent);
       assert.ok(confirmed);
