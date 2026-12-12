@@ -21,11 +21,7 @@
 
 ## 採用面と契約の境界
 
-- **Codex**。#18 の最初は既存 exec JSONL と保存 session の parity。App Server は既存 HOME への無条件接続を避け、対象バージョン生成 schema と stdio を使う。ChatGPT 認証、従量 API、企業 gateway は別 Account route。plan により quota のフィールドや単位が異なる。 [公式 Codex][1]
-- **Claude Code**。CLI と TypeScript SDK を比較し、常駐操作が必要なら SDK を候補にする。ローカルの Claude Code が使えても、SDK の認証・課金条件が同じと仮定しない。認証元と overage の許可を先に確認。使用量を token 計数から逆算して残量扱いしない。 [公式 Claude][2]
-- **OpenCode**。CLI の headless と ACP または版固定 SDK から選ぶ。V1 HTTP の path を新 SDK の契約として流用しない。project ごとの model/provider 設定を検証し、同じ model 名でも実課金先を識別する。外部 plugins と repo による provider 上書きを許可しない。 [公式 OpenCode][3]
-- **Antigravity と Gemini**。公式 `agy` に headless/ACP があるため、デスクトップ操作の自動化を前提にせず統合できる。デスクトップ App の検出だけでは CLI 通過条件を満たさない。既存 Gemini CLI は旧環境として認証・プランをプローブ対象にし、新規の既定は `agy`。必要なら公式 Gemini Developer API/Vertex AI を別 inference provider とし、契約を明示して別途承認する。Google の Python Antigravity SDK は独立した認証と runtime を要するため初期 Node daemon では CLI を選ぶ。 [公式 Antigravity][4] [Google の移行案内][6]
-- **Ollama / Local LLM**。初期は OpenCode 等の coding Agent と、loopback 限定の Ollama backend を組み合わせる。モデル名だけでローカル処理を保証せず、cloud model/自動 pull を除外。digest、tool calling と context、温度・think 対応、機械容量を確認する。 [公式 Ollama][5]
+採用経路と解禁条件は [最終設計レビュー](final-design-review.md) を参照。上表は公式文書上のインターフェースを記録する比較表。
 
 各 adapter の受入では disposable Git repo と fake provider で model ピン留め、stream schema、同一 session の再開、中断・子孫プロセス終了、認証喪失、quota、禁止 tool、設定上書き拒否を確認する。schema が違う場合は capability を unknown へ降格して監査に残す。実認証や推論を使った確認は契約・支出許可のある環境で別途実施する。 [公式認証経路と割り当て](account-management.md) · [異常終了の分類](agent-failures.md)
 

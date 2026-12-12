@@ -32,4 +32,4 @@ flowchart TD
 
 #16 の fixture は独立したまま進める。#20 で versioned snapshot と cursor 付きの認証済みイベントストリームを接続する。履歴保持外の cursor は snapshot 再取得。更新は typed action、request ID、expected revision を受け付ける。接続断と観測の stale を別に示す。権限付きローカル詳細 API と外部 status は別の投影から提供する。会話・ツール実行・ログ・エラー・ローカルパス・Session ID・Account・差分を閲覧権限に従って表示し、秘密情報と非公開の内部推論を除く。 [GUI データ契約](local-gui-data.md)操作の有効性はサーバーが capability、権限、状態で再判定する。
 
-初期実装は Codex の既存挙動を使う互換 adapter、隔離された 2 repo の検証、正式な adapter discovery の順。ランタイム仕様は [ドメインモデル](domain-model.md)、[利用枠と復旧](quota-and-recovery.md)、[セキュリティ](security-model.md) を参照。 [複数アカウントと認証プロファイル](account-management.md) · [Agent 異常終了](agent-failures.md)
+Codex は App Server を採用し、既存 exec JSONL は互換検証に使用する。各統合の解禁条件と並行処理の受入境界は [最終設計レビュー](final-design-review.md) を参照。ランタイム仕様は [ドメインモデル](domain-model.md)、[利用枠と復旧](quota-and-recovery.md)、[セキュリティ](security-model.md) を参照。 [複数アカウントと認証プロファイル](account-management.md) · [Agent 異常終了](agent-failures.md)
