@@ -30,11 +30,22 @@ export type AttemptRelease = Readonly<{
   audit: readonly Readonly<{ revision: Revision; event: AuditEvent }>[];
 }>;
 
+/**
+ * Allocate each Attempt and Reservation ID once, at their first save. The IDs, Task ownership and
+ * Attempt/Reservation relationship remain immutable, including after release and snapshot rollover.
+ * Check the same rules on import. Enforce uniqueness and CAS in the transaction that writes the
+ * snapshot, history and audit. A rejected write leaves all three unchanged.
+ *
+ * Evidence is append-only: retain first receipts, completion, and the exact order and content of
+ * existing events and reports. Record contradictions without discarding older evidence. Neither
+ * evidenceConflict nor Gate confirmation can regress. Exact replays are no-ops after rereading
+ * committed state, while a stale revision cannot commit a new change.
+ */
 export interface ExecutionStore {
   read(taskId: Id<'task'>): Promise<ExecutionSnapshot | null>;
   /** CAS the current snapshot, matching Attempt record, and audit together, including Domain release. */
   commit(expectedRevision: Revision, value: ExecutionSnapshot, audit: AuditEvent): Promise<void>;
-  /** CAS the current reservation's revision and journal its exact intent before Gate bind. Idempotent. */
+  /** CAS the current snapshot's revision and journal its exact intent before Gate bind. Idempotent. */
   registerLaunchIntent(intent: LaunchIntent, expectedTaskRevision: Revision, audit: AuditEvent): Promise<void>;
   readAttempt(intent: LaunchIntent): Promise<AttemptRelease | null>;
   /** CAS late evidence or Gate confirmation against the released Attempt alone. */

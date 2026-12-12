@@ -88,3 +88,8 @@ Issue #23 の検証はマージ後の専用 worktree で実施。Node 24.12.0、
 Gate の予約後、bind の前に、保存済み Domain 予約の revision を照合して `registerLaunchIntent` を記録する。登録には完全一致した binding が必要。既存の予約や台帳から関係を立証できない場合は手動照合まで保持する。通常の更新は Task snapshot、Attempt と予約、起動・完了・終了・取消証跡、解放状態、矛盾、Attempt revision、正規化した監査を同じ CAS transaction で確定させる。Domain 解放とその証跡が別々に見える中間状態を許さない。SQLite #25 では一意制約、CAS と監査の原子性、コミット前後のプロセス停止と応答喪失、旧 Attempt を保持した次回予約を検証する。
 
 Gate 枠の解放確認と、解放済み Attempt への追加証跡は Attempt revision の CAS で保存する。Gate の解放確認が済むまで、同じ repo の別 Attempt は起動できない。矛盾が発見された repo の新規起動も拒否する。既に別 Attempt が存在していても、その Task 状態、実行予約、session、worktree を巻き戻さない。過去の起動証跡と取消証跡が両方届けば、受信順にかかわらず監査付きの矛盾として保存する。旧形式から移行する際に証跡や Gate 解放確認を推測で補わない。
+
+
+Attempt ID と Reservation ID は LaunchIntent 登録前の初回保存から一意に確保する。Task → Attempt → Reservation の所有関係は解放・次回予約・復元を通じて変更できない。SQLite #25 では主キー・外部キーと同じ transaction 内の CAS で強制する。
+
+更新と import は受信済みイベントと報告の順序・内容、先着の起動・終了・完了証跡、矛盾フラグと Gate 確認を保全する。矛盾は追記し、状態と監査への不正更新は transaction 全体で拒否する。後続ストアは共通の [Attempt 更新検証](../../src/v2/execution-store-invariants.ts) と [適合性試験](../../test/fixtures/execution-store-conformance.ts) を利用できる。

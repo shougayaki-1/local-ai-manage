@@ -1,6 +1,5 @@
-import { canResume, isTimestamp, sameDiff, sameScope, sameWorktree } from './authority.ts';
+import { canResume, isTimestamp, sameDiff, sameScope } from './authority.ts';
 import type { AgentError, Checkpoint, EpochMs, Id, QuotaObservation, RunSpec, Session } from './model.ts';
-import type { StartInput } from './ports.ts';
 
 type NormalizedCode = Exclude<AgentError['kind'], 'unknown_agent_error'>;
 
@@ -48,25 +47,51 @@ export function acceptQuotaObservation(
   return next;
 }
 
-/** The supervisor checks payload identity and limits just before handing it to the adapter. */
-export function startInputMatches(
-  spec: RunSpec, input: StartInput, source?: Session | Checkpoint,
-): boolean {
-  const encoder = new TextEncoder();
-  if (!Number.isSafeInteger(spec.maxInputBytes) || spec.maxInputBytes < 1
-    || encoder.encode(input.prompt).byteLength > spec.maxInputBytes) return false;
-  if (spec.intent.kind === 'fresh') return input.kind === 'fresh' && source === undefined;
-  if (spec.intent.kind === 'native_resume' && input.kind === 'native_resume' && source && 'nativeId' in source) {
-    return canResume(source, spec) && input.nativeId === source.nativeId;
+function hasShape(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function matchesCheckpoint(value: unknown, source: Checkpoint): boolean {
+  if (!hasShape(value, ['id', 'scope', 'attemptId', 'worktree', 'diff', 'artifactDigest', 'remainingWork', 'status', 'revision'])
+    || typeof value.id !== 'string' || value.id !== source.id || value.status !== 'sealed'
+    || typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 0
+    || value.revision !== source.revision || typeof value.attemptId !== 'string' || value.attemptId !== source.attemptId
+    || typeof value.artifactDigest !== 'string' || !value.artifactDigest || value.artifactDigest !== source.artifactDigest
+    || !hasShape(value.scope, ['projectId', 'issueId', 'taskId', 'policyRevision'])
+    || value.scope.projectId !== source.scope.projectId || value.scope.issueId !== source.scope.issueId
+    || value.scope.taskId !== source.scope.taskId || value.scope.policyRevision !== source.scope.policyRevision
+    || !hasShape(value.worktree, ['identity', 'gitCommonDirIdentity'])
+    || value.worktree.identity !== source.worktree.identity || value.worktree.gitCommonDirIdentity !== source.worktree.gitCommonDirIdentity
+    || !hasShape(value.diff, ['base', 'head', 'digest']) || value.diff.base !== source.diff.base
+    || value.diff.head !== source.diff.head || value.diff.digest !== source.diff.digest
+    || !Array.isArray(value.remainingWork) || value.remainingWork.length !== source.remainingWork.length) return false;
+
+  for (const [index, item] of value.remainingWork.entries()) {
+    if (typeof item !== 'string' || item !== source.remainingWork[index]) return false;
   }
-  if (spec.intent.kind !== 'handoff' || input.kind !== 'handoff' || !source || !('artifactDigest' in source)) return false;
-  const checkpoint = input.checkpoint;
-  return source.id === spec.intent.checkpointId && checkpoint.id === source.id && checkpoint.status === 'sealed'
-    && source.status === 'sealed' && checkpoint.revision === source.revision && checkpoint.attemptId === source.attemptId
-    && sameScope(source.scope, spec.scope) && sameScope(checkpoint.scope, source.scope)
-    && sameWorktree(checkpoint.worktree, source.worktree) && sameDiff(checkpoint.diff, source.diff)
-    && sameDiff(source.diff, spec.diff) && checkpoint.artifactDigest === source.artifactDigest
-    && checkpoint.remainingWork.length === source.remainingWork.length
-    && checkpoint.remainingWork.every((item, i) => item === source.remainingWork[i])
-    && encoder.encode(JSON.stringify([input.prompt, checkpoint.remainingWork])).byteLength <= spec.maxInputBytes;
+  return true;
+}
+
+/** The supervisor checks runtime payload shape, identity and limits before granting start. */
+export function startInputMatches(
+  spec: RunSpec, input: unknown, source?: Session | Checkpoint,
+): boolean {
+  const keys = spec.intent.kind === 'fresh' ? ['kind', 'prompt']
+    : ['kind', 'prompt', spec.intent.kind === 'native_resume' ? 'nativeId' : 'checkpoint'];
+  if (!hasShape(input, keys) || input.kind !== spec.intent.kind || typeof input.prompt !== 'string'
+    || !Number.isSafeInteger(spec.maxInputBytes) || spec.maxInputBytes < 1) return false;
+
+  const encoder = new TextEncoder();
+  const promptBytes = encoder.encode(input.prompt).byteLength;
+  if (promptBytes > spec.maxInputBytes) return false;
+  if (spec.intent.kind === 'fresh') return source === undefined;
+  if (spec.intent.kind === 'native_resume') {
+    return typeof input.nativeId === 'string' && input.nativeId.length > 0 && !!source && 'nativeId' in source
+      && canResume(source, spec) && input.nativeId === source.nativeId
+      && promptBytes + encoder.encode(input.nativeId).byteLength <= spec.maxInputBytes;
+  }
+  return !!source && 'artifactDigest' in source && source.id === spec.intent.checkpointId && source.status === 'sealed'
+    && sameScope(source.scope, spec.scope) && sameDiff(source.diff, spec.diff) && matchesCheckpoint(input.checkpoint, source)
+    && encoder.encode(JSON.stringify([input.prompt, source.remainingWork])).byteLength <= spec.maxInputBytes;
 }
