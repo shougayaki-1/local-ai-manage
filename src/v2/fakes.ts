@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
-import { isTimestamp } from './authority.ts';
+import { isTimestamp, sameRoute, sameWorktree } from './authority.ts';
 import { assertExecutionUpdate } from './execution-store-invariants.ts';
 import { matchesExecution, sameLaunchIntent } from './launch-intent.ts';
 import type { LaunchIntent } from './launch-intent.ts';
-import type { AgentEvent, Completion, Execution } from './lifecycle.ts';
+import { advanceTask, projectReservation, replayExecution, requeueTask, resumeSource } from './lifecycle.ts';
+import type { AgentEvent, Completion, Execution, TaskCommand } from './lifecycle.ts';
 import type { AccountIdentity, Capability, Checkpoint, EpochMs, Id, QuotaObservation, Revision, Verification } from './model.ts';
 import type { AgentAdapter, AgentRun, AttemptRelease, AuditEvent, Clock, ExecutionSnapshot, ExecutionStore, Verifier } from './ports.ts';
 
@@ -45,7 +46,12 @@ export class FakeExecutionStore implements ExecutionStore {
 
   constructor(initial: readonly ExecutionSnapshot[] = []) {
     for (const snapshot of structuredClone(initial)) {
-      const { execution } = snapshot;
+      const { taskCommands = [] } = snapshot;
+      const execution = taskCommands.length ? replayExecution(snapshot.execution) : snapshot.execution;
+      const task = taskCommands.reduce((task, command) => advanceTask({ ...execution, task }, command), execution.task);
+      if (!isDeepStrictEqual({ ...execution, task }, snapshot.execution)) {
+        throw new Error('task_projection');
+      }
       if (this.snapshots.has(execution.task.id) || this.attempts.has(execution.attempt.id)) throw new Error('attempt_reuse');
       this.assertWrite(execution);
       this.saveAttempt(execution, 'pending');
@@ -97,6 +103,7 @@ export class FakeExecutionStore implements ExecutionStore {
     const proposed = structuredClone(value);
     const event = structuredClone(audit);
     await this.beforeCommit?.();
+    if (proposed.taskCommands) throw new Error('task_projection');
     const { execution } = proposed;
     const taskId = execution.task.id;
     const previous = this.snapshots.get(taskId);
@@ -109,22 +116,53 @@ export class FakeExecutionStore implements ExecutionStore {
     if (previousId && previousId !== execution.attempt.id
       && previous.execution.reservation.status !== 'released') throw new Error('attempt_reserved');
 
+    if (!prior) {
+      if (execution.reservation.status !== 'reserved') throw new Error('attempt_transition');
+      if (previous) {
+        const task = previous.execution.task;
+        const source = task.status === 'quota_wait' ? requeueTask(task, 'quota_recovered')
+          : task.status === 'failed' || task.status === 'blocked' ? requeueTask(task, 'human_recovery') : task;
+        // Reproduce the reservation from the persisted Task. Live controls are rechecked on admission.
+        const reserved = projectReservation(source, execution.attempt, execution.reservation, execution.repairVerification);
+        if (!isDeepStrictEqual(reserved, execution)) throw new Error('reservation_binding');
+      }
+    }
     const intent = execution.launchIntent ?? prior?.intent;
     if (prior?.intent && !execution.launchIntent
       && (previous?.execution.launchIntent || execution.reservation.status !== 'reserved')) throw new Error('launch_binding');
     const bound = intent ? { ...execution, launchIntent: intent } : execution;
     if (prior?.execution.reservation.status === 'released') {
-      // Later evidence belongs to the history CAS. A Task-only update can use its original snapshot.
-      if (!previous || !isDeepStrictEqual({ ...execution, task: previous.execution.task }, previous.execution)) {
+      // Only an exact replay can reuse the current released Attempt. Late evidence belongs to history CAS.
+      if (!previous || !isDeepStrictEqual(execution, previous.execution)) {
         throw new Error('attempt_released');
       }
-      assertExecutionUpdate(execution, previous.execution);
-    } else {
-      this.assertWrite(bound, prior?.execution);
+      return;
     }
+    this.assertWrite(bound, prior?.execution);
     if (previous && isDeepStrictEqual(execution, previous.execution)) return;
-    if (prior?.execution.reservation.status !== 'released') this.saveAttempt(bound, 'pending', event);
+    this.saveAttempt(bound, 'pending', event);
     this.snapshots.set(taskId, proposed);
+    this.audit.push(event);
+    await this.afterCommit?.();
+  }
+
+  async commitTask(
+    taskId: Id<'task'>, expectedRevision: Revision, command: TaskCommand, audit: AuditEvent,
+  ): Promise<void> {
+    const decision = structuredClone(command);
+    const event = structuredClone(audit);
+    await this.beforeCommit?.();
+    const current = this.snapshots.get(taskId);
+    if (!current || current.revision !== expectedRevision) throw new Error('revision_conflict');
+    const { execution } = current;
+    const prior = this.attempts.get(execution.attempt.id);
+    if (!prior || prior.execution.reservation.status !== 'released' || prior.execution.evidenceConflict) {
+      throw new Error('task_not_settled');
+    }
+    const task = advanceTask(execution, decision);
+    if (task === execution.task) return;
+    this.snapshots.set(taskId, { revision: current.revision + 1, execution: { ...execution, task },
+      taskCommands: [...current.taskCommands ?? [], decision] });
     this.audit.push(event);
     await this.afterCommit?.();
   }
@@ -159,6 +197,17 @@ export class FakeExecutionStore implements ExecutionStore {
   private assertWrite(execution: Execution, previous?: Execution): void {
     assertExecutionUpdate(execution, previous);
     const { launchIntent, attempt, reservation } = execution;
+    const session = resumeSource(execution) ?? execution.events?.find(e => e.kind === 'session')?.session;
+    if (session) {
+      for (const { execution: other } of this.attempts.values()) {
+        const known = resumeSource(other) ?? other.events?.find(e => e.kind === 'session')?.session;
+        if (known?.id === session.id && (known.taskId !== session.taskId || known.createdBy !== session.createdBy
+          || known.nativeId !== session.nativeId || known.namespace !== session.namespace
+          || !sameRoute(known.route, session.route) || !sameWorktree(known.worktree, session.worktree))) {
+          throw new Error('session_binding');
+        }
+      }
+    }
     const owner = this.reservationOwners.get(reservation.id);
     if (owner && owner !== attempt.id) throw new Error('reservation_reuse');
     if (launchIntent && [...this.attempts.values()].some(record => record.intent?.repositoryId === launchIntent.repositoryId

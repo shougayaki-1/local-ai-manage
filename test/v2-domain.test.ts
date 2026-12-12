@@ -567,3 +567,111 @@ test('runtime start payloads require the correct shape and UTF-8 size for each c
     assert.equal(startInputMatches({ ...runSpec, maxInputBytes: bytes - 1 }, valid, source), false);
   }
 });
+
+test('live delivery, import and both CAS paths reject invalid payloads even with matching journal edits', async () => {
+  const session = { ...savedSession, status: 'active' } as const;
+  const audit = { requestId: id<'request'>(55), actorId: 'test', reason: 'observe', eventAt: 101, observedAt: 102 };
+  const live = new FakeExecutionStore([{ revision: 1, execution: startedForStore }]);
+  const history = new FakeExecutionStore([{ revision: 1, execution: releasedForStore }]);
+  const before = await history.readAttempt(storeIntent);
+  assert.ok(before);
+  const variants = [
+    { kind: 'progress', messageRef: '' },
+    { kind: 'quota', observation: { ...quota, observedAt: 103 } },
+    { kind: 'quota', observation: { ...quota, sequence: 0 } },
+    { kind: 'quota', observation: { ...quota, validUntil: quota.observedAt } },
+    { kind: 'quota', observation: { ...quota, poolId: id<'quotaPool'>(99) } },
+    { kind: 'complete', outcome: { kind: 'failed', error: { kind: 'quota_limited', evidence: 'structured',
+      diagnosticRef: 'other', poolId: id<'quotaPool'>(99), resetsAt: null } } },
+    ...[{ taskId: id<'task'>(99) }, { createdBy: id<'attempt'>(99) }, { namespace: 'other' }, { nativeId: '' },
+      { worktree: { ...worktree, gitCommonDirIdentity: 'other' } },
+      ...[{ generation: 9 }, { accountId: id<'account'>(99) }, { profileId: id<'authProfile'>(99) }].map(change =>
+        ({ route: { ...route, backend: { ...route.backend, profile: { ...profile, ...change } } } })),
+    ].map(change => ({ kind: 'session' as const, session: { ...session, ...change } })),
+  ] as const;
+  for (const variant of variants) {
+    for (const base of [startedForStore, releasedForStore]) {
+      const sequence = base.attempt.lastSequence + 1;
+      const bad = { ...header, ...variant, sequence };
+      const deliver = (event: typeof bad | Completion | (AgentEventHeader & { kind: 'progress'; messageRef: string })) =>
+        event.kind === 'complete' ? settleExecution(base, event, null, 102) : recordAgentEvent(base, event, 102);
+      assert.throws(() => deliver(bad));
+      const valid = deliver(bad.kind === 'complete' ? complete({ kind: 'interrupted' }, sequence)
+        : { ...header, kind: 'progress', sequence, messageRef: 'ok' });
+      // Mutate the authoritative input as well as the materialized event list.
+      const forged = JSON.parse(JSON.stringify(valid));
+      const command = forged.journal.commands.at(-1);
+      command[bad.kind === 'complete' ? 'completion' : 'event'] = bad;
+      forged.events[forged.events.length - 1] = bad;
+      assert.throws(() => new FakeExecutionStore([{ revision: 2, execution: forged }]));
+      if (base === startedForStore) await assert.rejects(live.commit(1, { revision: 2, execution: forged }, audit));
+      else await assert.rejects(history.commitReleasedAttempt(before.revision, forged, 'pending', audit));
+    }
+  }
+  assert.deepEqual(await history.readAttempt(storeIntent), before);
+  assert.deepEqual(await live.read(taskId), { revision: 1, execution: startedForStore });
+  assert.deepEqual([...live.events, ...history.events], []);
+});
+
+test('conflict quarantines all event types once without advancing the accepted projection', async () => {
+  const audit = { requestId: id<'request'>(55), actorId: 'test', reason: 'observe', eventAt: 101, observedAt: 102 };
+  const accepted = recordAgentEvent(startedForStore, { ...header, kind: 'progress', messageRef: 'first' }, 102);
+  let state = recordAgentEvent(accepted, { ...header, kind: 'progress', messageRef: 'other' }, 102);
+  const store = new FakeExecutionStore([{ revision: 1, execution: state }]);
+  let revision = 1;
+  for (const event of [
+    { ...header, kind: 'session', session: { ...savedSession, status: 'active' }, sequence: 2 },
+    { ...header, kind: 'quota', observation: quota, sequence: 3 },
+    { ...header, kind: 'progress', messageRef: 'late', sequence: 4 },
+    complete({ kind: 'interrupted' }, 5), complete({ kind: 'unknown' }, 5),
+  ] as const) {
+    const deliver = (current: typeof state) => event.kind === 'complete'
+      ? settleExecution(current, event, null, 102) : recordAgentEvent(current, event, 102);
+    state = deliver(state);
+    await store.commit(revision, { revision: revision + 1, execution: state }, audit);
+    revision++;
+    const reloaded = (await store.read(taskId))!.execution;
+    assert.strictEqual(deliver(reloaded), reloaded);
+    assert.deepEqual(reloaded.attempt, state.attempt);
+    assert.equal(reloaded.attempt.lastSequence, 1);
+    assert.equal(reloaded.attempt.completion, null);
+    assert.equal(reloaded.task.sessionId, null);
+    assert.equal(reloaded.events?.length, revision + 1);
+    assert.equal(await store.launchBlocked(storeIntent), true);
+  }
+});
+
+test('a stable Session UUID cannot be rebound to another native session', () => {
+  const event = { ...header, kind: 'session', session: { ...savedSession, status: 'active' } } as const;
+  const active = recordAgentEvent(startedForStore, event, 102);
+  const changed = { ...event, session: { ...event.session, nativeId: 'another' } };
+  assert.throws(() => recordAgentEvent(active, { ...changed, sequence: 2 }, 102), /session_binding/);
+  const native = reserveTask({ ...queued, sessionId }, { ...attempt,
+    spec: { ...spec, intent: { kind: 'native_resume', sessionId } } }, reservation, facts);
+  const resumed = markRunning(beginLaunch(native, { ...facts, continuation: { kind: 'native_resume', session: savedSession },
+    capabilities: [capability, { ...capability, operation: 'native_resume' }] }), launch);
+  assert.throws(() => recordAgentEvent(resumed, changed, 102), /session_binding/);
+  assert.equal(recordAgentEvent(resumed, event, 102).attempt.sessionId, sessionId);
+});
+
+test('post-release decisions survive import without changing the Attempt or accepting a forged projection', async () => {
+  const audit = { requestId: id<'request'>(55), actorId: 'test', reason: 'publish', eventAt: 101, observedAt: 102 };
+  const execution = settleExecution(startedForStore, candidate, { ...exit, launchIntent: storeIntent }, 102, checkpoint);
+  const store = new FakeExecutionStore([{ revision: 1, execution }]);
+  const frozen = await store.readAttempt(storeIntent);
+  const preflight = { checkpoint, verification, currentDiff: finalDiff,
+    currentPolicyRevision: 2, requiredApprovals: [], approvals: [], now: 103 };
+  await assert.rejects(store.commitTask(taskId, 1, { kind: 'prepare',
+    facts: { ...preflight, checkpoint: { ...checkpoint, artifactDigest: 'replaced' } } }, audit), /verification_binding/);
+  await store.commitTask(taskId, 1, { kind: 'prepare', facts: preflight }, audit);
+  const snapshot = await store.read(taskId);
+  assert.ok(snapshot);
+  assert.equal(snapshot.execution.task.status, 'publishing');
+  assert.deepEqual(await store.readAttempt(storeIntent), frozen);
+  const restored = new FakeExecutionStore([snapshot]);
+  assert.deepEqual(await restored.readAttempt(storeIntent), frozen);
+  assert.throws(() => new FakeExecutionStore([{ ...snapshot, taskCommands: [] }]));
+  await assert.rejects(store.commitTask(taskId, 2, { kind: 'exhaust', checkpoint, verification }, audit));
+  assert.deepEqual(await store.read(taskId), snapshot);
+  assert.deepEqual(store.events, [audit]);
+});

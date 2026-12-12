@@ -148,6 +148,12 @@ function backendBlock(spec: RunSpec, facts: DispatchFacts): DispatchBlock | null
   return null;
 }
 
+export function canHandoff(checkpoint: Checkpoint, spec: RunSpec): boolean {
+  return spec.intent.kind === 'handoff' && checkpoint.id === spec.intent.checkpointId && checkpoint.status === 'sealed'
+    && sameScope(checkpoint.scope, spec.scope) && sameDiff(checkpoint.diff, spec.diff)
+    && sameWorktree(checkpoint.worktree, spec.worktree);
+}
+
 function validContinuation(task: Task, spec: RunSpec, facts: DispatchFacts): boolean {
   const { continuation } = facts;
   if (continuation.kind === 'fresh') return spec.intent.kind === 'fresh' && task.checkpointId === null && task.sessionId === null;
@@ -156,9 +162,7 @@ function validContinuation(task: Task, spec: RunSpec, facts: DispatchFacts): boo
       supports(value, 'native_resume', facts.agent, spec, facts.now));
   }
   const checkpoint = continuation.checkpoint;
-  return spec.intent.kind === 'handoff' && continuation.authorized && checkpoint.status === 'sealed'
-    && checkpoint.id === spec.intent.checkpointId && checkpoint.id === task.checkpointId
-    && sameScope(checkpoint.scope, spec.scope) && sameDiff(checkpoint.diff, facts.observedDiff);
+  return continuation.authorized && checkpoint.id === task.checkpointId && canHandoff(checkpoint, spec);
 }
 
 export type DispatchBlock = 'dispatch_paused' | 'reservation' | 'worktree' | 'approval' | 'route'

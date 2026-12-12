@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, types } from 'node:util';
 import type { StartInput } from './ports.ts';
-import { canResume, isTimestamp, sameDiff, sameScope } from './authority.ts';
+import { canHandoff, canResume, isTimestamp } from './authority.ts';
 import type { AgentError, Checkpoint, EpochMs, Id, QuotaObservation, RunSpec, Session } from './model.ts';
 
 type NormalizedCode = Exclude<AgentError['kind'], 'unknown_agent_error'>;
@@ -73,7 +73,7 @@ function validRevision(value: unknown): boolean {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function checkpointShape(value: unknown): value is Checkpoint {
+export function checkpointShape(value: unknown): value is Checkpoint {
   return hasShape(value, ['id', 'scope', 'attemptId', 'worktree', 'diff', 'artifactDigest', 'remainingWork', 'status', 'revision'])
     && typeof value.id === 'string' && value.status === 'sealed' && validRevision(value.revision)
     && typeof value.attemptId === 'string' && typeof value.artifactDigest === 'string' && !!value.artifactDigest
@@ -122,7 +122,7 @@ export function startInputMatches(
       && canResume(source, spec) && input.nativeId === source.nativeId
       && promptBytes + encoder.encode(input.nativeId).byteLength <= spec.maxInputBytes;
   }
-  return input.kind === 'handoff' && !!source && 'artifactDigest' in source && source.id === spec.intent.checkpointId && source.status === 'sealed'
-    && sameScope(source.scope, spec.scope) && sameDiff(source.diff, spec.diff) && isDeepStrictEqual(input.checkpoint, source)
+  return input.kind === 'handoff' && !!source && 'artifactDigest' in source && canHandoff(source, spec)
+    && isDeepStrictEqual(input.checkpoint, source)
     && encoder.encode(JSON.stringify([input.prompt, source.remainingWork])).byteLength <= spec.maxInputBytes;
 }

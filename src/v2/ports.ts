@@ -1,5 +1,5 @@
 import type { LaunchIntent } from './launch-intent.ts';
-import type { AgentEvent, Completion, Execution } from './lifecycle.ts';
+import type { AgentEvent, Completion, Execution, TaskCommand } from './lifecycle.ts';
 import type {
   AccountIdentity, Capability, Checkpoint, EpochMs, ExecutionOwner, Id, QuotaObservation, Revision, RunRoute, RunSpec, Verification,
 } from './model.ts';
@@ -17,6 +17,8 @@ export type AuditEvent = Readonly<{
 }>;
 
 export type ExecutionSnapshot = Readonly<{
+  /** Decisions since release. Kept out of the immutable Attempt history. */
+  taskCommands?: readonly TaskCommand[];
   revision: Revision;
   execution: Execution;
 }>;
@@ -45,6 +47,8 @@ export interface ExecutionStore {
   read(taskId: Id<'task'>): Promise<ExecutionSnapshot | null>;
   /** CAS the current snapshot, matching Attempt record, and audit together, including Domain release. */
   commit(expectedRevision: Revision, value: ExecutionSnapshot, audit: AuditEvent): Promise<void>;
+  /** Persist a Task decision after release, with no authority to mutate Attempt evidence. */
+  commitTask(taskId: Id<'task'>, expectedRevision: Revision, command: TaskCommand, audit: AuditEvent): Promise<void>;
   /** CAS the current snapshot's revision and journal its exact intent before Gate bind. Idempotent. */
   registerLaunchIntent(intent: LaunchIntent, expectedTaskRevision: Revision, audit: AuditEvent): Promise<void>;
   readAttempt(intent: LaunchIntent): Promise<AttemptRelease | null>;
