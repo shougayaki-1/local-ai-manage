@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { deepStrictEqual } from "node:assert";
-import type { Evidence, Owner, Ownership, OwnershipChecks, OwnershipLedger, Transfer } from "../../src/v2/execution-ownership/gate.ts";
+import type { ClearedRun, Evidence, Owner, Ownership, OwnershipChecks, OwnershipLedger, Transfer } from "../../src/v2/execution-ownership/gate.ts";
 
 export const v1: Owner = { engine: "v1", epoch: "initial-v1" };
 export const clear: Evidence = {
@@ -16,6 +16,7 @@ export function openLedger(path: string) {
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
     CREATE TABLE IF NOT EXISTS ownership (repo TEXT PRIMARY KEY, state TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS cleared_run (repo TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (repo, id));
     CREATE TABLE IF NOT EXISTS receipt (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
   `);
   const faults: { beforeCommit?: () => void; afterCommit?: () => void } = {};
@@ -30,10 +31,17 @@ export function openLedger(path: string) {
             const row = db.prepare("SELECT state FROM ownership WHERE repo = ?").get(repo);
             return row ? JSON.parse(String(row.state)) as Ownership : null;
           },
-          write(state, receipt) {
+          readCleared(id) {
+            const row = db.prepare("SELECT payload FROM cleared_run WHERE repo = ? AND id = ?").get(repo, id);
+            return row ? JSON.parse(String(row.payload)) as ClearedRun : null;
+          },
+          write(state, receipt, cleared) {
             db.prepare("UPDATE ownership SET state = ? WHERE repo = ?").run(JSON.stringify(state), repo);
             if (receipt) {
               db.prepare("INSERT INTO receipt VALUES (?, ?)").run(receipt.transfer.handoffId, JSON.stringify(receipt));
+            }
+            if (cleared) {
+              db.prepare("INSERT INTO cleared_run VALUES (?, ?, ?)").run(repo, cleared.intent.gateRunId, JSON.stringify(cleared));
             }
             wrote = true;
           },

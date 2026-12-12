@@ -568,7 +568,7 @@ test('Gate and Domain must both approve the same bound launch', async t => {
   assert.equal(impossible.reservation.status, 'released');
   f.checks.observe({ ...clear, settledRunId: intent.gateRunId });
   const inconsistent = new FakeExecutionStore([{ revision: committed.revision + 1, execution: impossible }]);
-  assert.deepEqual(await gate.settleV2(intent, inconsistent), { ok: false, reason: 'launch_binding' });
+  assert.deepEqual(await settleOwnedLaunch({ ...f.deps, store: inconsistent }, intent), { ok: false, reason: 'launch_binding' });
   assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
 });
 

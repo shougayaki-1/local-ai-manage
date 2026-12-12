@@ -1,12 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import type { DispatchFacts } from '../authority.ts';
 import { matchesExecution, sameLaunchIntent, validLaunchIntent } from '../launch-intent.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
-import { beginLaunch, recoverLaunchReceipt, requireReconciliation, settleExecution } from '../lifecycle.ts';
+import { beginLaunch, recordUnpermittedLaunch, recoverLaunchReceipt, requireReconciliation, settleExecution } from '../lifecycle.ts';
 import type { Completion, Execution } from '../lifecycle.ts';
+import { parseId } from '../model.ts';
 import type { Checkpoint, EpochMs, ExitReceipt, Id, LaunchReceipt, RunSpec } from '../model.ts';
 import { startInputMatches } from '../observations.ts';
 import type { AgentRun, AuditEvent, ExecutionStore, StartInput } from '../ports.ts';
-import type { OwnershipGate } from './gate.ts';
+import type { OwnershipGate, RepositoryAdmission } from './gate.ts';
 
 export interface LaunchDependencies {
   readonly gate: OwnershipGate;
@@ -14,7 +16,7 @@ export interface LaunchDependencies {
   readonly repositoryIdFor: (projectId: Id<'project'>) => string | null;
   readonly dispatchFacts: (intent: LaunchIntent) => DispatchFacts;
   /** Serialize admission and Domain/controls mutations by canonical repository across supervisors. */
-  readonly withAdmission: <T>(repositoryId: string, action: () => Promise<T>) => Promise<T>;
+  readonly withAdmission: RepositoryAdmission;
 }
 
 export interface OwnedAgentStarter {
@@ -27,6 +29,7 @@ export async function startOwnedExecution(
   deps: LaunchDependencies, intent: LaunchIntent, adapter: OwnedAgentStarter, input: StartInput, audit: AuditEvent,
 ): Promise<AgentRun> {
   if (!validLaunchIntent(intent)) throw new Error('launch_binding');
+  const payload = structuredClone(input);
   const { response } = await deps.withAdmission(intent.repositoryId, async () => {
     const snapshot = await deps.store.read(intent.taskId);
     if (!snapshot || !matchesExecution(intent, snapshot.execution)
@@ -34,6 +37,15 @@ export async function startOwnedExecution(
       throw new Error('launch_binding');
     }
 
+    const gateState = deps.gate.launchState(intent);
+    if (!gateState.ok) throw new Error(gateState.reason);
+    const { owner, run } = gateState.value;
+    if (owner.engine !== intent.engine || owner.epoch !== intent.ownerEpoch) throw new Error('stale_owner');
+    if (run?.id !== intent.gateRunId || run.phase !== 'reserved') throw new Error('stale_run');
+    if (run.gateOnly || run.intent && !sameLaunchIntent(run.intent, intent)) throw new Error('launch_binding');
+    if (await deps.store.launchBlocked(intent)) throw new Error('manual_reconciliation');
+
+    await deps.store.registerLaunchIntent(intent, snapshot.revision, audit);
     const bound = deps.gate.bindV2Launch(intent);
     if (!bound.ok) throw new Error(bound.reason);
     const execution = beginLaunch(snapshot.execution, deps.dispatchFacts(intent), intent);
@@ -42,14 +54,16 @@ export async function startOwnedExecution(
 
     const released = await deps.gate.releaseV2ForLaunch(intent, deps.store, revision, committed => {
       const facts = deps.dispatchFacts(intent);
-      const session = facts.continuation.kind === 'native_resume' ? facts.continuation.session : undefined;
-      if (!startInputMatches(committed.attempt.spec, input, session)) throw new Error('start_input');
+      const { continuation } = facts;
+      const source = continuation.kind === 'native_resume' ? continuation.session
+        : continuation.kind === 'handoff' ? continuation.checkpoint : undefined;
+      if (!startInputMatches(committed.attempt.spec, payload, source)) throw new Error('start_input');
       return facts;
     });
     if (!released.ok) throw new Error(released.reason);
 
     // Invoke before leaving admission. The Supervisor journals this exact intent and handles process acknowledgement.
-    const response = adapter.start(released.value.attempt.spec, intent, input);
+    const response = adapter.start(released.value.attempt.spec, intent, payload);
     void response.catch(() => { /* Forwarded after leaving admission. */ });
     return { response };
   });
@@ -64,33 +78,65 @@ export type ReconciliationEvidence = Readonly<{
   checkpoint?: Checkpoint;
 }>;
 
-/** Recovery reads the existing Gate decision and writes evidence; this path has no adapter. */
+function matchesReceipt(intent: LaunchIntent, receipt: LaunchReceipt | ExitReceipt | null): boolean {
+  return !receipt || !!receipt.launchIntent && sameLaunchIntent(intent, receipt.launchIntent)
+    && receipt.reservationId === intent.reservationId && receipt.attemptId === intent.attemptId
+    && receipt.workerId === intent.workerId && receipt.ownerEpoch === intent.ownerEpoch && receipt.fence === intent.fence;
+}
+
+/** Recovery writes evidence under the admission lane used to launch and clear the Gate. */
 export async function reconcileOwnedLaunch(
   deps: LaunchDependencies, intent: LaunchIntent, evidence: ReconciliationEvidence, audit: AuditEvent,
 ): Promise<Execution> {
-  if (!validLaunchIntent(intent)) throw new Error('launch_binding');
+  if (!validLaunchIntent(intent) || !matchesReceipt(intent, evidence.launch) || !matchesReceipt(intent, evidence.exit)) {
+    throw new Error('launch_binding');
+  }
   return deps.withAdmission(intent.repositoryId, async () => {
-    const gate = deps.gate.status(intent.repositoryId);
+    const gate = deps.gate.launchState(intent);
     if (!gate.ok) throw new Error(gate.reason);
-    const run = gate.value.run;
-    if (!run?.intent || !sameLaunchIntent(run.intent, intent)) throw new Error('launch_binding');
-
-    const stored = await deps.store.read(intent.taskId);
-    if (!stored || !matchesExecution(intent, stored.execution)
-      || deps.repositoryIdFor(stored.execution.task.projectId) !== intent.repositoryId
-      || (stored.execution.launchIntent && !sameLaunchIntent(stored.execution.launchIntent, intent))
-      || (evidence.launch && (!evidence.launch.launchIntent || !sameLaunchIntent(evidence.launch.launchIntent, intent)))
-      || (evidence.exit && (!evidence.exit.launchIntent || !sameLaunchIntent(evidence.exit.launchIntent, intent)))) {
+    const { cleared, owner, run } = gate.value;
+    const active = run?.id === intent.gateRunId ? run : null;
+    const prior = await deps.store.readAttempt(intent);
+    if (cleared) {
+      if (!prior || prior.execution.reservation.status !== 'released') throw new Error('manual_reconciliation');
+    } else if (!active || active.gateOnly || owner.engine !== intent.engine || owner.epoch !== intent.ownerEpoch
+      || active.intent && !sameLaunchIntent(active.intent, intent)) {
       throw new Error('launch_binding');
+    } else if (!active.intent && !prior) {
+      throw new Error('manual_reconciliation');
     }
-    if (stored.execution.reservation.status === 'released') return stored.execution;
-    if (run.phase === 'reserved' && (evidence.launch || evidence.exit?.kind === 'exit_confirmed')) {
-      throw new Error('gate_not_released');
+    const historical = prior?.execution.reservation.status === 'released' ? prior : null;
+    const stored = historical ? null : await deps.store.read(intent.taskId);
+    const current = historical?.execution ?? stored?.execution;
+    if (!current || !matchesExecution(intent, current)
+      || deps.repositoryIdFor(current.task.projectId) !== intent.repositoryId
+      || current.launchIntent && !sameLaunchIntent(current.launchIntent, intent)) throw new Error('launch_binding');
+
+    const permitted = cleared?.launchPermitted ?? active?.phase === 'released';
+    const bound = current.launchIntent ? current : { ...current, launchIntent: intent };
+    let execution = bound.reservation.status === 'released' ? bound : requireReconciliation(bound);
+    if (!permitted && (evidence.launch || evidence.exit?.kind === 'exit_confirmed')) {
+      execution = recordUnpermittedLaunch(execution, evidence.launch);
+    } else if (evidence.launch) {
+      execution = recoverLaunchReceipt(execution, evidence.launch);
     }
-    let execution = requireReconciliation(stored.execution);
-    if (evidence.launch) execution = recoverLaunchReceipt(execution, evidence.launch);
+
+    if (active && !active.intent && !execution.evidenceConflict) {
+      if (evidence.exit?.kind !== 'never_started_confirmed') throw new Error('manual_reconciliation');
+      const verified = deps.gate.verifyUnboundCancellation(intent);
+      if (!verified.ok) throw new Error(verified.reason);
+    }
     execution = settleExecution(execution, evidence.completion, evidence.exit, evidence.observedAt, evidence.checkpoint);
-    if (execution !== stored.execution) {
+    if (execution === current) return execution;
+
+    if (historical) {
+      if (cleared && execution.evidenceConflict) {
+        // Prevent both engines from admitting new work even if the history write must be retried.
+        const held = deps.gate.requireManualReview(intent, audit);
+        if (!held.ok) throw new Error(held.reason);
+      }
+      await deps.store.commitReleasedAttempt(historical.revision, execution, historical.gateRelease, audit);
+    } else if (stored) {
       await deps.store.commit(stored.revision, { revision: stored.revision + 1, execution }, audit);
     }
     return execution;
@@ -98,13 +144,16 @@ export async function reconcileOwnedLaunch(
 }
 
 /** Clear the Gate slot only after an independently committed Domain release. */
-export async function settleOwnedLaunch(deps: LaunchDependencies, intent: LaunchIntent) {
+export async function settleOwnedLaunch(deps: LaunchDependencies, intent: LaunchIntent, audit?: AuditEvent) {
   if (!validLaunchIntent(intent)) throw new Error('launch_binding');
-  return deps.withAdmission(intent.repositoryId, async () => {
-    const stored = await deps.store.read(intent.taskId);
-    if (!stored || deps.repositoryIdFor(stored.execution.task.projectId) !== intent.repositoryId) {
-      throw new Error('launch_binding');
-    }
-    return deps.gate.settleV2(intent, deps.store);
+  const now = Date.now();
+  return deps.gate.settleV2(intent, {
+    store: deps.store,
+    withAdmission: deps.withAdmission,
+    matchesRepository: record => deps.repositoryIdFor(record.execution.task.projectId) === intent.repositoryId,
+    audit: audit ?? {
+      requestId: parseId<'request'>(randomUUID()), actorId: 'ownership-gate',
+      reason: 'gate_release_confirmed', eventAt: now, observedAt: now,
+    },
   });
 }

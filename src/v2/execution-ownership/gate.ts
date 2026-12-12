@@ -4,12 +4,13 @@ import { matchesExecution, sameLaunchIntent, validLaunchIntent } from "../launch
 import type { LaunchIntent } from "../launch-intent.ts";
 import { authorizeAgentStart } from "../lifecycle.ts";
 import type { Execution } from "../lifecycle.ts";
-import type { ExecutionStore } from "../ports.ts";
+import type { AttemptRelease, AuditEvent, ExecutionStore } from "../ports.ts";
 
 export type Engine = "v1" | "v2";
 export type Owner = Readonly<{ engine: Engine; epoch: string }>;
 
-type Run = Readonly<{ id: string; phase: "reserved" | "released"; intent?: LaunchIntent }>;
+type Run = Readonly<{ id: string; phase: "reserved" | "released"; intent?: LaunchIntent; gateOnly?: true }>;
+export type ClearedRun = Readonly<{ intent: LaunchIntent; launchPermitted: boolean }>;
 type Handoff = Readonly<{ id: string; witness: string | null }>;
 
 export type Ownership = Readonly<{
@@ -17,6 +18,7 @@ export type Ownership = Readonly<{
   paused: boolean;
   run: Run | null;
   handoff: Handoff | null;
+  reviewRequired?: Readonly<{ intent: LaunchIntent; audit: AuditEvent }>;
 }>;
 
 export type Transfer = Readonly<{
@@ -40,7 +42,8 @@ export interface OwnershipLedger {
   // Reject corrupt/unsupported persisted formats and write state and receipt atomically.
   transaction<T>(repositoryId: string, action: (entry: {
     read(): Ownership | null;
-    write(state: Ownership, receipt?: TransferReceipt): void;
+    readCleared(runId: string): ClearedRun | null;
+    write(state: Ownership, receipt?: TransferReceipt, cleared?: ClearedRun): void;
   }) => T): T;
 }
 
@@ -55,6 +58,8 @@ export type Evidence = Readonly<{
   handoffWitness?: string;
 }>;
 
+export type RepositoryAdmission = <T>(repositoryId: string, action: () => Promise<T>) => Promise<T>;
+
 export interface OwnershipChecks {
   // Read current, repository-scoped evidence inside the serialized transition.
   observe(repositoryId: string, state: Ownership): Evidence;
@@ -65,7 +70,7 @@ export interface OwnershipChecks {
 type Denial =
   | "unknown_ownership" | "unavailable" | "stale_owner" | "paused" | "not_paused"
   | "busy" | "stale_run" | "launch_binding" | "domain_denied" | "handoff_pending" | "stale_handoff"
-  | "orphan" | "running" | "unreconciled" | "unfenced" | "approval_required";
+  | "manual_reconciliation" | "orphan" | "running" | "unreconciled" | "unfenced" | "approval_required";
 
 type Result<T> = { ok: true; value: T } | { ok: false; reason: Denial };
 
@@ -79,8 +84,13 @@ function valid(state: Ownership | null, repositoryId: string): state is Ownershi
     (state.owner?.engine === "v1" || state.owner?.engine === "v2") &&
     nonempty(state.owner.epoch) &&
     typeof state.paused === "boolean" &&
+    (state.reviewRequired === undefined || !!state.reviewRequired?.intent && state.paused
+      && validLaunchIntent(state.reviewRequired.intent) && state.reviewRequired.intent.repositoryId === repositoryId
+      && !!state.reviewRequired.audit) &&
     (state.run === null || (nonempty(state.run?.id) &&
       (state.run.phase === "reserved" || state.run.phase === "released") &&
+      (state.run.gateOnly === undefined || state.run.gateOnly === true && state.owner.engine === "v2"
+        && state.run.phase === "reserved" && state.run.intent === undefined) &&
       (state.run.intent === undefined
         ? state.owner.engine === "v1" || state.run.phase === "reserved"
         : validLaunchIntent(state.run.intent) && state.run.intent.repositoryId === repositoryId
@@ -118,6 +128,7 @@ export class OwnershipGate {
   resume(repo: string, owner: Owner): Result<undefined> {
     return this.update(repo, (state, write) => {
       if (!sameOwner(state.owner, owner)) return deny("stale_owner");
+      if (state.reviewRequired) return deny("manual_reconciliation");
       if (state.handoff) return deny("handoff_pending");
       if (state.run) return deny("busy");
       const blocked = this.verify(this.checks.observe(repo, state), [opposite(owner.engine)]);
@@ -127,13 +138,14 @@ export class OwnershipGate {
     });
   }
 
-  reserve(repo: string, owner: Owner): Result<string> {
+  /** v2 reservations are protected by default. Gate-only reservations can never be bound to a Domain Attempt. */
+  reserve(repo: string, owner: Owner, options?: { gateOnly: true }): Result<string> {
     return this.admit(repo, owner, (state, write) => {
       if (state.run) return deny("busy");
       const blocked = this.verify(this.checks.observe(repo, state), [opposite(owner.engine)]);
       if (blocked) return blocked;
       const id = randomUUID();
-      write({ ...state, run: { id, phase: "reserved" } });
+      write({ ...state, run: { id, phase: "reserved", ...(owner.engine === "v2" && options?.gateOnly ? { gateOnly: true } : {}) } });
       return allow(id);
     });
   }
@@ -154,6 +166,8 @@ export class OwnershipGate {
     return this.admit(intent.repositoryId, owner, (state, write) => {
       if (!validLaunchIntent(intent)) return deny("launch_binding");
       if (state.run?.id !== intent.gateRunId || state.run.phase !== "reserved") return deny("stale_run");
+      if (state.run.gateOnly) return deny("launch_binding");
+      if (this.checks.observe(intent.repositoryId, state).settledRunId === intent.gateRunId) return deny("unreconciled");
       if (state.run.intent) {
         return sameLaunchIntent(state.run.intent, intent) ? allow(undefined) : deny("launch_binding");
       }
@@ -181,7 +195,9 @@ export class OwnershipGate {
       } catch {
         return deny("domain_denied");
       }
-      const blocked = this.verify(this.checks.observe(intent.repositoryId, state), ["v1"]);
+      const evidence = this.checks.observe(intent.repositoryId, state);
+      if (evidence.settledRunId === intent.gateRunId) return deny("unreconciled");
+      const blocked = this.verify(evidence, ["v1"]);
       if (blocked) return blocked;
       write({ ...state, run: { ...state.run, phase: "released" } });
       return allow(execution);
@@ -189,35 +205,105 @@ export class OwnershipGate {
   }
 
   settle(repo: string, runId: string): Result<undefined> {
-    return this.settleRun(repo, runId, run => !run.intent);
-  }
-
-  /** Domain release is read from its durable store before the Gate slot can be cleared. */
-  async settleV2(intent: LaunchIntent, store: ExecutionStore): Promise<Result<undefined>> {
-    const snapshot = await store.read(intent.taskId).catch(() => null);
-    if (!snapshot) return deny("domain_denied");
-    const { execution } = snapshot;
-    return this.settleRun(intent.repositoryId, intent.gateRunId, run => {
-      const { launchIntent, exitEvidence, reservation } = execution;
-      return !!run.intent && sameLaunchIntent(run.intent, intent) && matchesExecution(intent, execution)
-        && reservation.status === "released" && !!exitEvidence?.launchIntent
-        && sameLaunchIntent(exitEvidence.launchIntent, intent)
-        && (run.phase === "released" || exitEvidence.kind === "never_started_confirmed")
-        && (launchIntent ? sameLaunchIntent(launchIntent, intent) : exitEvidence.kind === "never_started_confirmed");
-    });
-  }
-
-  private settleRun(repo: string, runId: string, canSettle: (run: Run) => boolean): Result<undefined> {
     return this.update(repo, (state, write) => {
-      if (state.run?.id !== runId) return deny("stale_run");
-      if (!canSettle(state.run)) return deny("launch_binding");
-      const evidence = this.checks.observe(repo, state);
-      const blocked = this.verify(evidence, [opposite(state.owner.engine)]);
-      if (blocked) return blocked;
-      if (evidence.settledRunId !== runId) return deny("unreconciled");
+      const { run } = state;
+      if (!run || run.id !== runId) return deny("stale_run");
+      if (run.intent || state.owner.engine === "v2" && !run.gateOnly) return deny("launch_binding");
+      const denied = this.settlementBlock(repo, state, runId);
+      if (denied) return denied;
       write({ ...state, run: null });
       return allow(undefined);
     });
+  }
+
+  launchState(intent: LaunchIntent): Result<{ run: Run | null; owner: Owner; cleared: ClearedRun | null }> {
+    return this.update(intent.repositoryId, (state, _write, readCleared) => {
+      const cleared = readCleared(intent.gateRunId);
+      if (cleared && !this.matchesCleared(state, cleared, intent)) {
+        return deny("launch_binding");
+      }
+      return allow({ run: state.run, owner: state.owner, cleared });
+    });
+  }
+
+  verifyUnboundCancellation(intent: LaunchIntent): Result<undefined> {
+    return this.update(intent.repositoryId, state => {
+      if (!this.matchesRun(state, intent) || state.run.intent || state.run.phase !== "reserved") {
+        return deny("launch_binding");
+      }
+      return this.settlementBlock(intent.repositoryId, state, intent.gateRunId) ?? allow(undefined);
+    });
+  }
+
+  /** Keep the read, Gate clear and Domain confirmation inside the evidence writers' admission lane. */
+  async settleV2(intent: LaunchIntent, options: {
+    store: ExecutionStore;
+    withAdmission: RepositoryAdmission;
+    matchesRepository: (record: AttemptRelease) => boolean;
+    audit: AuditEvent;
+  }): Promise<Result<undefined>> {
+    if (!validLaunchIntent(intent)) return deny("launch_binding");
+    return options.withAdmission(intent.repositoryId, async () => {
+      const record = await options.store.readAttempt(intent).catch(() => null);
+      if (!record || !options.matchesRepository(record)) return deny("domain_denied");
+      const result = this.clearV2(intent, record);
+      if (result.ok && record.gateRelease === "pending") {
+        await options.store.commitReleasedAttempt(record.revision, record.execution, "confirmed", options.audit);
+      }
+      return result;
+    });
+  }
+
+  private clearV2(intent: LaunchIntent, record: AttemptRelease): Result<undefined> {
+    return this.update(intent.repositoryId, (state, write, readCleared) => {
+      const { execution } = record;
+      const { exitEvidence } = execution;
+      if (!sameLaunchIntent(record.intent, intent) || !matchesExecution(intent, execution)
+        || !execution.launchIntent || !sameLaunchIntent(execution.launchIntent, intent)
+        || execution.reservation.status !== "released" || execution.evidenceConflict
+        || !exitEvidence?.launchIntent || !sameLaunchIntent(exitEvidence.launchIntent, intent)) {
+        return deny("launch_binding");
+      }
+      const cleared = readCleared(intent.gateRunId);
+      if (cleared) {
+        if (!this.matchesCleared(state, cleared, intent)) return deny("launch_binding");
+        return record.gateRelease === "confirmed" && state.run ? deny("stale_run") : allow(undefined);
+      }
+      if (record.gateRelease === "confirmed" || !this.matchesRun(state, intent)) return deny("stale_run");
+      const launchPermitted = state.run.phase === "released";
+      if (!launchPermitted && exitEvidence.kind !== "never_started_confirmed") return deny("launch_binding");
+      const denied = this.settlementBlock(intent.repositoryId, state, intent.gateRunId);
+      if (denied) return denied;
+      write({ ...state, run: null }, undefined, { intent, launchPermitted });
+      return allow(undefined);
+    });
+  }
+
+  /** Holds all new admissions and handoffs, including after ownership has changed. */
+  requireManualReview(intent: LaunchIntent, audit: AuditEvent): Result<undefined> {
+    return this.update(intent.repositoryId, (state, write, readCleared) => {
+      const cleared = readCleared(intent.gateRunId);
+      if (!cleared || !this.matchesCleared(state, cleared, intent)) return deny("launch_binding");
+      if (!state.reviewRequired) write({ ...state, paused: true, reviewRequired: { intent, audit } });
+      return allow(undefined);
+    });
+  }
+
+  private matchesCleared(state: Ownership, cleared: ClearedRun, intent: LaunchIntent): boolean {
+    return typeof cleared.launchPermitted === "boolean" && !!cleared.intent && validLaunchIntent(cleared.intent)
+      && sameLaunchIntent(cleared.intent, intent) && state.run?.id !== intent.gateRunId;
+  }
+
+  private matchesRun(state: Ownership, intent: LaunchIntent): state is Ownership & { run: Run } {
+    return validLaunchIntent(intent) && sameOwner(state.owner, { engine: intent.engine, epoch: intent.ownerEpoch })
+      && state.run?.id === intent.gateRunId && !state.run.gateOnly
+      && (!state.run.intent || sameLaunchIntent(state.run.intent, intent));
+  }
+
+  private settlementBlock(repo: string, state: Ownership, runId: string): Result<never> | undefined {
+    const evidence = this.checks.observe(repo, state);
+    return this.verify(evidence, [opposite(state.owner.engine)])
+      ?? (evidence.settledRunId === runId ? undefined : deny("unreconciled"));
   }
 
   beginHandoff(repo: string, owner: Owner): Result<string> {
@@ -260,6 +346,7 @@ export class OwnershipGate {
   private proposal(repo: string, state: Ownership, handoffId: string): Result<Transfer> {
     if (state.handoff?.id !== handoffId) return deny("stale_handoff");
     if (!state.paused) return deny("not_paused");
+    if (state.reviewRequired) return deny("manual_reconciliation");
     const evidence = this.checks.observe(repo, state);
     const blocked = this.verify(evidence, ["v1", "v2"]);
     if (blocked) return blocked;
@@ -287,9 +374,10 @@ export class OwnershipGate {
     if (!requiredFences.every(engine => evidence.fenced.includes(engine))) return deny("unfenced");
   }
 
-  private admit<T>(repo: string, owner: Owner, action: Change<T>): Result<T> {
+  private admit<T>(repo: string, owner: Owner, action: (state: Ownership, write: WriteOwnership) => Result<T>): Result<T> {
     return this.update(repo, (state, write) => {
       if (!sameOwner(state.owner, owner)) return deny("stale_owner");
+      if (state.reviewRequired) return deny("manual_reconciliation");
       if (state.paused || state.handoff) return deny("paused");
       return action(state, write);
     });
@@ -302,7 +390,7 @@ export class OwnershipGate {
       return this.ledger.transaction(repo, entry => {
         const state = entry.read();
         if (!valid(state, repo)) return deny("unknown_ownership");
-        return action(state, (next, receipt) => entry.write(next, receipt));
+        return action(state, (next, receipt, cleared) => entry.write(next, receipt, cleared), runId => entry.readCleared(runId));
       });
     } catch {
       return deny("unavailable");
@@ -310,4 +398,9 @@ export class OwnershipGate {
   }
 }
 
-type Change<T> = (state: Ownership, write: (next: Ownership, receipt?: TransferReceipt) => void) => Result<T>;
+type WriteOwnership = (next: Ownership, receipt?: TransferReceipt, cleared?: ClearedRun) => void;
+type Change<T> = (
+  state: Ownership,
+  write: WriteOwnership,
+  readCleared: (runId: string) => ClearedRun | null,
+) => Result<T>;

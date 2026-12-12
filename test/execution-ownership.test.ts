@@ -163,7 +163,7 @@ test("misrouted ready labels and restarted old workers cannot cross the gate; ro
   denied(gate.resume(repo, v2), "unfenced");
   observe(clear);
   value(gate.resume(repo, v2));
-  const v2Run = value(gate.reserve(repo, v2));
+  const v2Run = value(gate.reserve(repo, v2, { gateOnly: true }));
   denied(requestOldWorker(), "stale_owner");
 
   const rollback = startHandoff(gate, v2);
