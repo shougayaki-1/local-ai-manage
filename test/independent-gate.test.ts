@@ -588,17 +588,21 @@ for (const changed of ['checkpoint', 'artifact', 'expired', 'revoked', 'diff'] a
   });
 }
 
-test('native resume carries the current verified Session to input validation', async t => {
-  const f = ownedFixture(t);
+function nativeFixture(f: Fixture) {
   const nativeSpec: RunSpec = { ...spec, intent: { kind: 'native_resume', sessionId } };
   const nativeFacts: DispatchFacts = { ...f.goodFacts, continuation: { kind: 'native_resume', session: savedSession },
     capabilities: [capability, { ...capability, operation: 'native_resume' }] };
   const execution = reserveTask({ ...queued, sessionId }, { ...attempt, spec: nativeSpec },
     { ...reservation, ownerEpoch: f.intent.ownerEpoch }, nativeFacts);
   const store = new FakeExecutionStore([{ revision: 1, execution }]);
-  await startOwnedExecution({ ...f.deps, store, dispatchFacts: () => nativeFacts }, f.intent, f.adapter, {
-    kind: 'native_resume', nativeId: savedSession.nativeId, prompt: 'fixture',
-  }, f.audit);
+  const input = { kind: 'native_resume', nativeId: savedSession.nativeId, prompt: 'fixture' } as const;
+  return { store, input, nativeFacts };
+}
+
+test('native resume carries the current verified Session to input validation', async t => {
+  const f = ownedFixture(t);
+  const { store, input, nativeFacts } = nativeFixture(f);
+  await startOwnedExecution({ ...f.deps, store, dispatchFacts: () => nativeFacts }, f.intent, f.adapter, input, f.audit);
   assert.equal(f.adapter.calls.length, 1);
 });
 
@@ -738,4 +742,77 @@ test('third review: a start queued before Gate bind wins and later cancellation 
   assert.equal(f.adapter.calls.length, 1);
   certify(f);
   assert.deepEqual(await settleOwnedLaunch(f.deps, f.intent), { ok: false, reason: 'launch_binding' });
+});
+
+test('all start modes reject malformed originals before permits and isolate validated data before admission', async t => {
+  for (const mode of ['fresh', 'native_resume', 'handoff'] as const) {
+    const f = ownedFixture(t);
+    const native = nativeFixture(f);
+    const handoff = handoffFixture(f);
+    const { store, input, source, current } = mode === 'fresh'
+      ? { store: f.store, input: { kind: 'fresh', prompt: 'fixture' } as const, source: undefined, current: f.goodFacts }
+      : mode === 'native_resume' ? { ...native, source: savedSession, current: native.nativeFacts }
+        : { ...handoff, source: checkpoint, current: handoff.handoffFacts };
+    const deps = { ...f.deps, store, dispatchFacts: () => current };
+    const before = await store.read(taskId);
+    assert.ok(before);
+    const trap = () => assert.fail('must not invoke external code');
+    const invalid: unknown[] = [
+      Object.defineProperty({ ...input }, 'extra', { value: true }),
+      { ...input, [Symbol()]: true }, { kind: input.kind }, { ...input, prompt: 1 },
+      Object.defineProperty({ ...input }, 'kind', { get: trap }),
+      Object.defineProperty({ ...input }, 'prompt', { set: trap }),
+      new Proxy(input, { ownKeys: trap }),
+    ];
+    if (input.kind === 'handoff') {
+      const work = () => [...input.checkpoint.remainingWork];
+      for (const remainingWork of [
+        Object.defineProperty(work(), 'unexpected', { value: 'synthetic', enumerable: false }),
+        Object.assign(work(), { extra: true }), Object.assign(work(), { [Symbol()]: true }),
+        Object.defineProperty(work(), '0', { get: trap }), new Array(work().length), [42],
+      ]) invalid.push({ ...input, checkpoint: { ...checkpoint, remainingWork } });
+      invalid.push({ ...input, checkpoint: { ...checkpoint, worktree: {} } },
+        { ...input, checkpoint: { ...checkpoint, scope: { ...scope, policyRevision: '1' } } },
+        { ...input, checkpoint: { ...checkpoint, diff: Object.defineProperty({ ...finalDiff }, 'head', { get: trap }) } });
+    }
+    for (const value of invalid) {
+      assert.equal(startInputMatches(before.execution.attempt.spec, value, source), false);
+      await assert.rejects(startOwnedExecution(deps, f.intent, f.adapter, value as StartInput, f.audit), /domain_denied/);
+      assert.deepEqual(await store.read(taskId), before);
+      assert.equal(await store.readAttempt(f.intent), null);
+      assert.deepEqual(store.events, []);
+      const run = gateValue(f.gate.status(f.intent.repositoryId)).run;
+      assert.equal(run?.phase, 'reserved');
+      assert.equal(run?.intent, undefined);
+      assert.equal(f.adapter.calls.length, 0);
+    }
+    const original = structuredClone(input);
+    const result = startOwnedExecution(deps, f.intent, f.adapter, original, f.audit);
+    Object.assign(original, { prompt: 'changed' });
+    if (original.kind === 'handoff') {
+      Object.assign(original.checkpoint.diff, { digest: 'changed' });
+      Object.assign(original.checkpoint.remainingWork, { 0: 'changed' });
+    }
+    await result;
+    assert.deepEqual(f.adapter.calls[0]?.[2], input);
+  }
+});
+
+test('a second completion holds the Gate before clearance and blocks admission afterwards', async t => {
+  for (const cleared of [false, true]) {
+    const f = ownedFixture(t);
+    const first = await domainRelease(f);
+    certify(f);
+    if (cleared) gateValue(await settleOwnedLaunch(f.deps, f.intent));
+    const later = complete({ kind: 'candidate', checkpointId }, 2);
+    const conflict = await submit(f, null, null, later);
+    assert.equal(conflict.evidenceConflict, true);
+    assert.deepEqual(conflict.attempt.completion, first.attempt.completion);
+    assert.deepEqual(conflict.events, [...first.events ?? [], later]);
+    assert.equal(await f.store.launchBlocked(f.intent), true);
+    if (!cleared) assert.equal((await settleOwnedLaunch(f.deps, f.intent)).ok, false);
+    const state = gateValue(f.gate.status(f.intent.repositoryId));
+    assert.equal(Boolean(state.reviewRequired), cleared);
+    assert.equal(state.run?.id, cleared ? undefined : f.intent.gateRunId);
+  }
 });

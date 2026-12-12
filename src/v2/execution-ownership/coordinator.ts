@@ -6,7 +6,7 @@ import { beginLaunch, recordUnpermittedLaunch, recoverLaunchReceipt, requireReco
 import type { Completion, Execution } from '../lifecycle.ts';
 import { parseId } from '../model.ts';
 import type { Checkpoint, EpochMs, ExitReceipt, Id, LaunchReceipt, RunSpec } from '../model.ts';
-import { startInputMatches } from '../observations.ts';
+import { snapshotStartInput, startInputMatches } from '../observations.ts';
 import type { AgentRun, AuditEvent, ExecutionStore, StartInput } from '../ports.ts';
 import type { OwnershipGate, RepositoryAdmission } from './gate.ts';
 
@@ -36,7 +36,8 @@ export async function startOwnedExecution(
   deps: LaunchDependencies, intent: LaunchIntent, adapter: OwnedAgentStarter, input: StartInput, audit: AuditEvent,
 ): Promise<AgentRun> {
   if (!validLaunchIntent(intent)) throw new Error('launch_binding');
-  const payload = structuredClone(input);
+  const payload = snapshotStartInput(input);
+  if (!payload) throw new Error('domain_denied');
   const { response } = await deps.withAdmission(intent.repositoryId, async () => {
     const snapshot = await deps.store.read(intent.taskId);
     if (!snapshot || !matchesExecution(intent, snapshot.execution)
@@ -57,7 +58,9 @@ export async function startOwnedExecution(
     await deps.store.registerLaunchIntent(intent, snapshot.revision, audit);
     const bound = deps.gate.bindV2Launch(intent);
     if (!bound.ok) throw new Error(bound.reason);
-    const execution = beginLaunch(snapshot.execution, deps.dispatchFacts(intent), intent);
+    const current = deps.dispatchFacts(intent);
+    assertStartInput(snapshot.execution.attempt.spec, payload, current);
+    const execution = beginLaunch(snapshot.execution, current, intent);
     const revision = snapshot.revision + 1;
     await deps.store.commit(snapshot.revision, { revision, execution }, audit);
 
