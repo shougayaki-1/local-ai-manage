@@ -217,6 +217,10 @@ test('invalid stream cannot forge a receipt or discard a later progress event', 
   const f = setup(t);
   await f.start();
   const events = async function* () {
+    let reads = 0;
+    yield { ...f.exited, get kind() { return ++reads === 1 ? 'progress' : 'exit_confirmed'; } } as never;
+    yield { ...progress(1), invalid: 1n };
+    yield { ...progress(1), invalid: () => {} };
     yield f.exited as never;
     yield complete({ kind: 'interrupted' }) as never;
     yield progress(1);
@@ -226,6 +230,7 @@ test('invalid stream cannot forge a receipt or discard a later progress event', 
   }, f.audit), /agent_stream/);
   assert.deepEqual((await f.state()).events, [progress(1)]);
   assert.equal((await f.state()).exitEvidence, undefined);
+  assert.deepEqual(f.journal.history(f.intent).map(item => item.report), [f.started, progress(1)]);
 });
 
 test('watch binds input before first next and does not trust mutated samples', async t => {
@@ -241,4 +246,30 @@ test('watch binds input before first next and does not trust mutated samples', a
   Object.assign(sample.value.inventory, { status: 'live' });
   assert.equal((await watch.next()).done, true);
   assert.equal(f.journal.read(f.intent)?.terminal?.kind, 'exit_confirmed');
+});
+
+test('lost Agent ACK cannot promote an imported cancellation ahead of local termination', async t => {
+  const f = setup(t);
+  const spawn = f.host.spawn;
+  f.host.spawn = (...args) => ({ ...spawn(...args), acknowledged: Promise.reject(new Error('lost_ack')) });
+  await assert.rejects(f.start(), /lost_ack/);
+  const { supervisor, intent, audit } = f;
+  assert.equal((await supervisor.ingest(intent, [f.canceled], audit)).length, 1);
+  assert.deepEqual((await supervisor.recover(intent, audit)).pending, []);
+  const execution = await f.state();
+  assert.equal(execution.evidenceConflict, true);
+  assert.deepEqual(execution.exitReports, [f.exited, f.canceled]);
+  assert.equal(execution.reservation.status, 'reconciling');
+  assert.deepEqual(f.journal.history(intent).map(item => item.report), [f.canceled, f.exited]);
+});
+
+test('unbound cancellation and unexpected exit retain both reports and hold the slot', async t => {
+  const f = setup(t);
+  const { supervisor, intent, audit } = f;
+  assert.equal((await supervisor.ingest(intent, [f.exited], audit)).length, 1);
+  assert.deepEqual((await supervisor.cancel(intent, audit)).pending, []);
+  const execution = await f.state();
+  assert.equal(execution.evidenceConflict, true);
+  assert.equal(execution.exitReports?.length, 2);
+  assert.notEqual(execution.reservation.status, 'released');
 });

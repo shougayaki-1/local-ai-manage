@@ -295,17 +295,17 @@ export class WorkerSupervisor {
     audit = structuredClone(audit);
     intent = binding(intent);
     const { deps, journal } = this.services;
-    const checkpoints: Delivery[] = [];
+    const deferred: Delivery[] = [];
     for (const item of journal.pending(intent)) {
       try {
         await deliver(deps, journal, intent, item, audit);
       } catch (error) {
-        if (error instanceof Error && error.message === 'checkpoint_pending') checkpoints.push(item);
+        if (error instanceof Error && ['checkpoint_pending', 'terminal_pending'].includes(error.message)) deferred.push(item);
       }
     }
     // The independent exit can follow a sealed completion in this same pass.
-    if (checkpoints.length && journal.read(intent)?.terminal) {
-      for (const item of checkpoints) {
+    if (deferred.length && journal.read(intent)?.terminal) {
+      for (const item of deferred) {
         try { await deliver(deps, journal, intent, item, audit); }
         catch { /* Still pending. */ }
       }
@@ -317,8 +317,19 @@ export class WorkerSupervisor {
     audit = structuredClone(audit);
     intent = binding(intent);
     const { journal, deps } = this.services;
-    const send = async (event: AgentEvent) => {
+    const snapshot = (event: AgentEvent) => {
       const item = this.item(event);
+      const fields = { progress: 'messageRef', quota: 'observation', session: 'session', complete: 'outcome' };
+      const report = item.report;
+      if (!Object.hasOwn(fields, report.kind)) throw new Error('agent_event');
+      const keys = ['version', 'attemptId', 'sequence', 'occurredAt', 'kind', fields[report.kind as AgentEvent['kind']]];
+      if (Object.keys(report).length !== keys.length || !keys.every(key => Object.hasOwn(report, key))) {
+        throw new Error('agent_event');
+      }
+      if (!isDeepStrictEqual(JSON.parse(JSON.stringify(item)), item)) throw new Error('agent_encoding');
+      return item;
+    };
+    const send = async (item: Delivery) => {
       await deps.withAdmission(intent.repositoryId, async () => {
         journal.transaction(intent, tx => {
           if (tx.current.decision?.kind !== 'spent') throw new Error('launch_binding');
@@ -332,18 +343,24 @@ export class WorkerSupervisor {
       }
     };
     const completion = run.completion.then(event => {
-      if (event && event.kind !== 'complete') throw new Error('agent_completion');
-      return event ? send(event) : undefined;
+      if (event === null) return;
+      const item = snapshot(event);
+      if (item.report.kind !== 'complete') throw new Error('agent_completion');
+      return send(item);
     });
     const progress = (async () => {
       let invalid = false;
       for await (const event of run.events) {
         // Never let an untrusted progress stream inject supervisor receipts or completion.
-        if (!['progress', 'quota', 'session'].includes(event?.kind)) {
+        let item: Delivery;
+        try {
+          item = snapshot(event);
+          if (!['progress', 'quota', 'session'].includes(item.report?.kind)) throw new Error('agent_event');
+        } catch {
           invalid = true;
           continue;
         }
-        await send(event);
+        await send(item);
       }
       if (invalid) throw new Error('agent_event');
     })();

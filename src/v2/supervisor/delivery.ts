@@ -91,7 +91,17 @@ export async function deliver(deps: DeliveryDependencies, journal: SupervisorJou
   // Imported receipts may prove a contradiction, but cannot replace local termination checks.
   if (item.report.kind === 'exit_confirmed' || item.report.kind === 'never_started_confirmed') {
     const record = journal.read(intent);
-    if (!record?.terminal) {
+    if (record?.terminal && record.terminal.kind !== item.report.kind) {
+      const prior = await deps.store.readAttempt(intent);
+      if (!prior?.execution.exitEvidence && !prior?.execution.evidenceConflict) {
+        // An unpermitted exit is itself a conflict. In the unbound case it must be
+        // recorded before Gate verification of the pending cancellation can proceed.
+        const gate = deps.gate.launchState(intent);
+        const unpermitted = item.report.kind === 'exit_confirmed' && gate.ok && !gate.value.cleared
+          && gate.value.run?.id === intent.gateRunId && gate.value.run.phase === 'reserved';
+        if (!unpermitted) throw new Error('terminal_pending');
+      }
+    } else if (!record?.terminal) {
       const prior = await deps.store.readAttempt(intent);
       const contradicted = prior?.execution.evidenceConflict || prior?.execution.exitEvidence
         || (item.report.kind === 'never_started_confirmed' && prior?.execution.launchReports?.length);
