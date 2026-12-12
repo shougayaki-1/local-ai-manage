@@ -93,3 +93,9 @@ Gate 枠の解放確認と、解放済み Attempt への追加証跡は Attempt 
 Attempt ID と Reservation ID は LaunchIntent 登録前の初回保存から一意に確保する。Task → Attempt → Reservation の所有関係は解放・次回予約・復元を通じて変更できない。SQLite #25 では主キー・外部キーと同じ transaction 内の CAS で強制する。
 
 更新と import は受信済みイベントと報告の順序・内容、先着の起動・終了・完了証跡、矛盾フラグと Gate 確認を保全する。矛盾は追記し、状態と監査への不正更新は transaction 全体で拒否する。後続ストアは共通の [Attempt 更新検証](../../src/v2/execution-store-invariants.ts) と [適合性試験](../../test/fixtures/execution-store-conformance.ts) を利用できる。
+
+### 証跡の再生と起動入力の境界
+
+通常更新、解放済み Attempt の更新、起動意図の登録、初期読込は同じ保存検証を通す。受理済みイベントは 1 から連続し、完了があれば末尾の一件だけとする。履歴から lastSequence と保存済み完了を検証できないデータは拒否する。同一証跡の再送は追記しない。同じ番号の異なる報告や完了後の報告は evidenceConflict を伴う追記として区別し、受理済みの位置と結果を維持する。取消と起動・終了の両立も矛盾とする。解放前は照合を続け、解放後も履歴と監査を残して新規起動を止める。
+
+StartInput は同じ JavaScript 環境の通常のオブジェクト、密な文字列配列、規定のプリミティブ値に限る。各項目は列挙可能な own data property とし、配列の length 以外の隠し属性、余分なキー、Symbol、アクセサ、Proxy、独自 prototype を拒否する。検証と独立したコピーは同期的に行う。組み込み関数と内部の照合元は信頼する。任意の実行可能なオブジェクトに対する隔離機構ではない。外部プロセスからはデータとしてデコードした値を渡す。

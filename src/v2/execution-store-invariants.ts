@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { sameRoute, sameWorktree } from './authority.ts';
 import { matchesExecution, sameLaunchIntent, validLaunchIntent } from './launch-intent.ts';
-import type { Execution } from './lifecycle.ts';
+import { contradictoryReceipts, eventOrder } from './lifecycle.ts';
+import type { AgentEvent, Execution } from './lifecycle.ts';
 import { parseId } from './model.ts';
 import type { AttemptStatus, ExitReceipt, LaunchReceipt, ReservationStatus } from './model.ts';
 
@@ -90,15 +91,34 @@ export function assertExecutionUpdate(next: Execution, previous?: Execution): vo
     || !isDeepStrictEqual(next.exitEvidence, exitReports[0])
     || launchReports.some(report => report.kind !== 'started' || !ownedReceipt(next, report))
     || exitReports.some(report => (report.kind !== 'exit_confirmed' && report.kind !== 'never_started_confirmed')
-      || !ownedReceipt(next, report))
-    || events.some(event => event.attemptId !== attempt.id || event.version !== 1
-      || !Number.isSafeInteger(event.sequence) || event.sequence < 1)) throw new Error('evidence_conflict');
+      || !ownedReceipt(next, report))) throw new Error('evidence_conflict');
 
-  const canceled = exitReports.some(report => report.kind === 'never_started_confirmed');
-  if (!next.evidenceConflict && (canceled && (launchReports.length > 0 || !!attempt.effectiveRoute
-    || attempt.lastSequence > 0 || exitReports.some(report => report.kind === 'exit_confirmed'))
-    || launchReports.some(report => !sameRoute(report.effectiveRoute, spec.route))
-    || events.some((event, i) => i > 0 && event.sequence <= (events[i - 1]?.sequence ?? 0)))) {
-    throw new Error('evidence_conflict');
+  // Only the accepted prefix advances the cursor. Contradictory reports are append-only.
+  const accepted: AgentEvent[] = [];
+  let terminal = false;
+  const canceled = next.exitEvidence?.kind === 'never_started_confirmed' && reservation.status === 'released';
+  let disputed = false;
+  for (const event of events) {
+    const order = eventOrder(attempt.id, accepted, terminal || canceled, event, event.occurredAt);
+    if (order === 'conflict' && next.evidenceConflict === true) {
+      disputed = true;
+      continue;
+    }
+    if (disputed || order !== 'next') throw new Error('evidence_conflict');
+    accepted.push(event);
+    terminal = event.kind === 'complete';
   }
+  const saved = attempt.completion;
+  const last = accepted.at(-1);
+  if (attempt.lastSequence !== accepted.length || terminal !== (saved !== null)
+    || (saved && (last?.kind !== 'complete' || saved.sequence !== last.sequence || saved.occurredAt !== last.occurredAt
+      || !Number.isSafeInteger(saved.observedAt) || saved.observedAt < last.occurredAt
+      || !isDeepStrictEqual(saved.outcome, last.outcome)))
+    || (next.evidenceConflict !== true && contradictoryReceipts(next))
+    || (next.evidenceConflict && reservation.status !== 'reconciling' && reservation.status !== 'released')
+    || (next.evidenceConflict && reservation.status === 'released' && previous && previous.reservation.status !== 'released')
+    || (reservation.status === 'active' && !attempt.effectiveRoute)
+    || (reservation.status === 'reserved' && (next.launchClaimed || attempt.sessionId !== null))
+    || (['reserved', 'launching'].includes(reservation.status)
+      && (events.length || launchReports.length || exitReports.length || attempt.effectiveRoute))) throw new Error('evidence_conflict');
 }
