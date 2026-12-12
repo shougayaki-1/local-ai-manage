@@ -1,0 +1,133 @@
+import type { Readable, Writable } from 'node:stream';
+import { createHash } from 'node:crypto';
+
+export type Pipes = { stdin: Writable; stdout: Readable };
+export type Obj = Record<string, unknown>;
+
+export function check(value: unknown, code = 'codex_protocol'): asserts value {
+  if (!value) throw new Error(code);
+}
+
+export function object(value: unknown): Obj {
+  check(value && typeof value === 'object' && !Array.isArray(value));
+  return value as Obj;
+}
+
+export function token(value: unknown) {
+  check(typeof value === 'string' && /^[a-zA-Z0-9_.-]{1,160}$/.test(value));
+  return value;
+}
+
+// A pipe is dedicated to one supervisor binding. Never destroy or end its process streams.
+const consumed = new WeakSet<Readable>();
+export function claimPipes({ stdout }: Pipes) {
+  check(!consumed.has(stdout) && !stdout.destroyed && !stdout.readableEncoding, 'codex_pipe_reused');
+  consumed.add(stdout);
+}
+
+export async function readLines({ stdout }: Pipes, receive: (frame: Obj) => void, signal: AbortSignal) {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let line = '';
+  const iterator = stdout.iterator({ destroyOnReturn: false });
+  const stop = () => { void iterator.return?.().catch(() => {}); };
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    for await (const chunk of iterator) {
+      const parts = (line + decoder.decode(chunk, { stream: true })).split('\n');
+      line = parts.pop()!;
+      check(line.length <= 4_194_304);
+      for (const part of parts) {
+        if (signal.aborted) return;
+        check(part.length <= 4_194_304);
+        receive(object(JSON.parse(part)));
+        // Let the request continuation bind IDs before the next notification.
+        await Promise.resolve();
+      }
+    }
+    check(!line && !decoder.decode());
+  } finally {
+    signal.removeEventListener('abort', stop);
+  }
+}
+
+export class Rpc {
+  private pipes: Pipes;
+  private next = 0;
+  private pending = new Map<number, { resolve: (value: Obj) => void; reject: (error: Error) => void }>();
+  private seen = new Map<number, string>();
+  private controller = new AbortController();
+  notification: (method: string, params: Obj) => void = method => {
+    check(!/^(thread|turn|item)\//.test(method) && method !== 'error');
+  };
+  disconnected = () => {};
+
+  constructor(pipes: Pipes) {
+    this.pipes = pipes;
+    pipes.stdin.on('error', this.close);
+    void readLines(pipes, frame => this.receive(frame), this.controller.signal).then(this.close, this.close);
+  }
+
+  close = () => {
+    if (this.controller.signal.aborted) return;
+    this.controller.abort();
+    this.pipes.stdin.off('error', this.close);
+    for (const request of this.pending.values()) request.reject(new Error('codex_response_lost'));
+    this.pending.clear();
+    this.disconnected();
+  };
+
+  private receive(frame: Obj) {
+    check(!('attemptId' in frame) && !('sequence' in frame) && !('jsonrpc' in frame));
+    if ('method' in frame) {
+      check(typeof frame.method === 'string' && !('id' in frame || 'result' in frame || 'error' in frame));
+      check(frame.method !== 'model/rerouted');
+      const params = object(frame.params);
+      check(!('attemptId' in params) && !('sequence' in params));
+      if (frame.method === 'account/updated') {
+        check(params.reason === 'workspaceRoutingReady' && params.authMode === 'chatgpt');
+        return;
+      }
+      this.notification(frame.method, params);
+      return;
+    }
+    const id = frame.id;
+    check(typeof id === 'number');
+    if ('error' in frame) {
+      const pending = this.pending.get(id);
+      check(pending && !('result' in frame));
+      const code = object(frame.error).code;
+      this.pending.delete(id);
+      pending.reject(new Error(code === -32601 ? 'codex_unsupported' : 'codex_rpc_error'));
+      this.close();
+      return;
+    }
+    check('result' in frame);
+    const digest = createHash('sha256').update(JSON.stringify(frame)).digest('hex');
+    if (this.seen.get(id) === digest) return;
+    const request = this.pending.get(id);
+    check(request);
+    const result = object(frame.result);
+    this.seen.set(id, digest);
+    this.pending.delete(id);
+    request.resolve(result);
+  }
+
+  send(frame: Obj) {
+    check(!this.controller.signal.aborted, 'codex_disconnected');
+    this.pipes.stdin.write(JSON.stringify(frame) + '\n');
+  }
+
+  request(method: string, params: Obj = {}): Promise<Obj> {
+    return new Promise((resolve, reject) => {
+      const id = ++this.next;
+      check(id <= 1024 && this.pending.size < 8);
+      const timer = setTimeout(this.close, 15_000);
+      this.pending.set(id, {
+        resolve(value) { clearTimeout(timer); resolve(value); },
+        reject(error) { clearTimeout(timer); reject(error); },
+      });
+      try { this.send({ method, id, params }); }
+      catch { clearTimeout(timer); this.pending.delete(id); this.close(); reject(new Error('codex_disconnected')); }
+    });
+  }
+}

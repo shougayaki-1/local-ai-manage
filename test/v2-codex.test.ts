@@ -1,0 +1,320 @@
+import assert from 'node:assert/strict';
+import { PassThrough, Writable } from 'node:stream';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { CodexAdapter } from '../src/v2/codex/adapter.ts';
+import type { CodexHost, Invocation } from '../src/v2/codex/adapter.ts';
+import type { Profile } from '../src/v2/codex/profile.ts';
+import type { DispatchFacts } from '../src/v2/authority.ts';
+import type { AgentEvent, Completion } from '../src/v2/lifecycle.ts';
+import { beginLaunch, markRunning, recordAgentEvent, reserveTask, settleExecution } from '../src/v2/lifecycle.ts';
+import { parseId } from '../src/v2/model.ts';
+import type { Attempt, Capability, Checkpoint, LaunchReceipt, QuotaObservation, Reservation,
+  RunRoute, RunSpec, Session, Task } from '../src/v2/model.ts';
+import type { StartInput } from '../src/v2/ports.ts';
+
+function id<Entity extends string>(value: number) {
+  return parseId<Entity>(`00000000-0000-4000-8000-${String(value).padStart(12, '0')}`);
+}
+
+const projectId = id<'project'>(1);
+const issueId = id<'issue'>(2);
+const taskId = id<'task'>(3);
+const agentId = id<'agent'>(4);
+const providerId = id<'provider'>(5);
+const accountId = id<'account'>(6);
+const profileId = id<'authProfile'>(7);
+const poolId = id<'quotaPool'>(8);
+const workerId = id<'worker'>(9);
+const machineId = id<'machine'>(23);
+const attemptId = id<'attempt'>(10);
+const reservationId = id<'reservation'>(11);
+const sessionId = id<'session'>(12);
+const checkpointId = id<'checkpoint'>(13);
+const scope = { projectId, issueId, taskId, policyRevision: 2 };
+const worktree = { identity: 'synthetic-worktree', gitCommonDirIdentity: 'git-identity' };
+const diff = { base: 'base', head: 'head', digest: 'sha256:draft' };
+const profile = { accountId, profileId, generation: 1, namespace: 'isolated' } as const;
+const route = { agentId, providerId, model: 'pinned-model', effort: 'high',
+  backend: { kind: 'remote', profile, quotaPoolIds: [poolId], spend: 'included_only' } } as const satisfies RunRoute;
+const queued: Task = { id: taskId, projectId, issueId, policyRevision: 2, revision: 0,
+  generation: 1, status: 'queued', attemptId: null, attemptCount: 0, checkpointId: null,
+  sessionId: null, draftPrId: null, publication: null, lastOutcome: null, repairBudget: 1, repairsUsed: 0 };
+const spec: RunSpec = { version: 1, scope, attemptId, reservationId, fence: 'fence', route, capabilityRevision: 2,
+  worktree, diff, sessionNamespace: 'isolated', intent: { kind: 'fresh' }, stage: 'implement', expiresAt: 200, maxInputBytes: 200 };
+const attempt: Attempt = { id: attemptId, number: 1, revision: 0, spec, status: 'reserved', sessionId: null,
+  lastSequence: 0, effectiveRoute: null, completion: null };
+const reservation: Reservation = { id: reservationId, taskId, attemptId, workerId, route, worktree,
+  ownerEpoch: 'boot', fence: 'fence', status: 'reserved', expiresAt: 200, revision: 0 };
+const owner = { reservationId, attemptId, workerId, ownerEpoch: 'boot', fence: 'fence' };
+const launch: LaunchReceipt = { ...owner, kind: 'started', effectiveRoute: route };
+
+const capability: Capability = {
+  id: id<'capability'>(14), revision: 2, evidenceRef: 'check', route, status: 'supported', evidence: 'runtime',
+  operation: 'execute', adapterVersion: 'codex-v2.1', protocolVersion: '0.172.0', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
+};
+const quota: QuotaObservation = { poolId, topologyRevision: 1, sequence: 1, observedAt: 90, validUntil: 150, status: 'available' };
+const facts = { now: 100, globallyPaused: false, projectPaused: false, projectEnabled: true, ownerEpoch: 'boot', workerId, machineId,
+  approvedRoute: route, observedDiff: diff, observedWorktree: worktree, requiredApprovals: [], approvals: [],
+  agent: { id: agentId, revision: 1, kind: 'codex', availability: 'available',
+    adapterVersion: 'codex-v2.1', protocolVersion: '0.172.0', binaryIdentity: 'binary' },
+  provider: { id: providerId, kind: 'remote', enabled: true, revision: 1 },
+  capabilities: [capability], continuation: { kind: 'fresh' }, backend: { kind: 'remote',
+    account: { id: accountId, providerId, revision: 1, subject: 'synthetic-subject', billingScope: 'plan', ownership: 'verified' },
+    profile: { id: profileId, agentId, accountId, revision: 1, generation: 1, namespace: 'isolated',
+      credentialRef: 'opaque-ref', status: 'authorized' },
+    identity: { status: 'verified', providerId, subject: 'synthetic-subject', billingScope: 'plan' },
+    spendAuthorized: true, extraSpendAuthorized: false, observations: [quota],
+    pools: [{ id: poolId, providerId, revision: 1, owner: 'org', externalPoolId: 'weekly', scope: 'all-models',
+      accountIds: [accountId, id<'account'>(99)], window: 'week', status: 'verified' }],
+  },
+} as const satisfies DispatchFacts;
+
+const native = '01900000-0000-7000-8000-000000000001';
+const saved: Session = { id: sessionId, taskId, route, worktree, createdBy: id(23), revision: 2, nativeId: native,
+  namespace: 'isolated', status: 'resumable' };
+const cp: Checkpoint = { id: id(24), attemptId: id(23), revision: 1, status: 'sealed', scope, worktree, diff,
+  remainingWork: ['check'], artifactDigest: 'digest' };
+const capabilities = (['execute', 'native_resume', 'steer', 'cancel'] as const)
+  .map(operation => ({ ...capability, operation }));
+const cwd = '/fixture/worktree';
+const home = '/fixture/' + profileId + '/1';
+const thread = { id: native, cwd, ephemeral: false, modelProvider: 'openai', status: { type: 'idle' } };
+const limits = { accountId: 'plan', ordinaryUsageAllowed: false,
+  rateLimits: { limitId: 'codex', primary: { windowDurationMins: 300, usedPercent: 100, resetsAt: 500 },
+    rateLimitReachedType: null } };
+const responses: Record<string, unknown> = {
+  initialize: { userAgent: 'codex_cli_rs/0.172.0', codexHome: home },
+  'account/read': { account: { type: 'chatgpt' } },
+  'accountSession/list': { activeSessionId: 's', sessions: [{ isActive: true, sessionId: 's',
+    userId: 'synthetic-subject', selectedWorkspaceAccountId: 'plan' }] },
+  'model/list': { data: [{ model: route.model, hidden: false, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }],
+    nextCursor: null },
+  'account/rateLimits/read': limits,
+  'thread/read': { thread },
+  'thread/start': { cwd, thread, modelProvider: 'openai', model: route.model, reasoningEffort: route.effort,
+    sandbox: { type: 'workspaceWrite', networkAccess: false }, approvalPolicy: 'never', serviceTier: null },
+  'turn/start': { turn: { id: 't', status: 'inProgress' } },
+  'turn/interrupt': {}, 'turn/steer': { turnId: 't' },
+};
+responses['thread/resume'] = responses['thread/start'];
+
+function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, unknown> = {},
+  transport: 'exec' | 'app-server' = 'app-server', source?: Session, config: Partial<Profile> = {}, wrongSource = false) {
+  const calls: Invocation[] = [];
+  const requests: { method: string; params: Record<string, unknown> }[] = [];
+  let stdout = new PassThrough();
+  const send = (method: string, params: unknown) => stdout.write(JSON.stringify({ method, params }) + '\n');
+  const host: CodexHost = {
+    now: () => 100, nextQuotaSequence: () => 1,
+    async connect(actual) {
+      calls.push(actual);
+      stdout = new PassThrough();
+      const out = stdout;
+      const stdin = new Writable({ write(chunk, _, done) {
+        if (actual.argv[0] === 'exec') {
+          out.end(readFileSync(new URL('./fixtures/codex-exec.jsonl', import.meta.url)));
+          done();
+          return;
+        }
+        const request = JSON.parse(chunk.toString());
+        requests.push(request);
+        const { method, id } = request;
+        if (method !== 'initialized') {
+          const result = { ...responses, ...overrides }[method];
+          if (result === 'lost') out.end();
+          else {
+            out.write(JSON.stringify({ id, result }) + '\n');
+            if (method === 'turn/start') send('turn/started', { threadId: native, ...result as object });
+          }
+        }
+        done();
+      } });
+      return { actual: wrongSource ? { ...actual, owner: { ...owner, attemptId: id<'attempt'>(99) } } : actual, stdin, stdout };
+    },
+  };
+  const continuation = kind === 'native_resume' ? { kind, session: saved }
+    : kind === 'handoff' ? { kind, checkpoint: cp, authorized: true as const } : { kind };
+  const current: RunSpec = { ...spec, intent: kind === 'native_resume' ? { kind, sessionId }
+    : kind === 'handoff' ? { kind, checkpointId: cp.id } : { kind } };
+  const task = { ...queued, sessionId: kind === 'native_resume' ? sessionId : null,
+    checkpointId: kind === 'handoff' ? cp.id : null };
+  const execution = beginLaunch(reserveTask(task, { ...attempt, spec: current }, reservation, facts),
+    { ...facts, capabilities, continuation });
+  const adapter = new CodexAdapter(host, {
+    home, loginSessionId: 's', account: facts.backend.account, agent: facts.agent, auth: facts.backend.profile,
+    proofTransport: transport, proofs: capabilities,
+    windows: [{ poolId, limitId: 'codex', slot: 'primary', minutes: 300, topologyRevision: 1 }], ...config,
+  }, { execution, cwd, source: source ?? (kind === 'native_resume' ? saved : kind === 'handoff' ? cp : undefined),
+    transport, checkpointId, schemaPath: '/fixture/schema.json' });
+  const prompt = 'private';
+  const input: StartInput = kind === 'native_resume' ? { kind, prompt, nativeId: native }
+    : kind === 'handoff' ? { kind, prompt, checkpoint: cp } : { kind, prompt };
+  return { adapter, execution, requests, calls, send, input, get stdout() { return stdout; },
+    start: () => adapter.start(current, owner, input) };
+}
+
+const target = { threadId: native, turnId: 't' };
+const final = { ...target, item: { type: 'agentMessage', id: 'a', phase: 'final_answer',
+  text: '{"status":"completed","safe_to_open_pr":true}' } };
+const complete = { threadId: native, turn: { id: 't', status: 'completed', error: null } };
+
+for (const mode of ['fresh', 'native_resume', 'handoff'] as const) {
+  test('Codex ' + mode + ' binds Session, replays gaps and feeds the common reducer', async () => {
+    const f = fixture(mode);
+    const run = await f.start();
+    assert.deepEqual(f.calls[0]?.env, { CODEX_HOME: home });
+    const start = f.requests.find(r => r.method === 'turn/start')!.params;
+    assert.equal(start.model, route.model);
+    assert.equal(start.effort, route.effort);
+    assert.equal(JSON.stringify(start.input).includes('check'), mode === 'handoff');
+    f.send('item/agentMessage/delta', { ...target, itemId: 'a', delta: 'secret' });
+    f.send('item/completed', final);
+    f.send('item/completed', final);
+    f.send('turn/completed', complete);
+    const completion = await run.completion;
+    assert.deepEqual(completion?.outcome, { kind: 'candidate', checkpointId });
+    const events: Exclude<AgentEvent, Completion>[] = [];
+    for await (const event of run.events) events.push(event);
+    assert.deepEqual(events.map(e => e.sequence), [1, 2, 3]);
+    assert.equal(JSON.stringify(events).includes('secret'), false);
+    const first = events[0];
+    assert.ok(first?.kind === 'session');
+    assert.equal(first.session.createdBy, mode === 'native_resume' ? saved.createdBy : attemptId);
+    assert.equal(first.session.id === sessionId, mode === 'native_resume');
+    let state = markRunning(f.execution, launch);
+    assert.throws(() => recordAgentEvent(state, events[1]!, 100), /event_gap/);
+    for await (const e of run.replay(1)) state = recordAgentEvent(state, e, 100);
+    assert.equal(recordAgentEvent(state, first, 100), state);
+    assert.notEqual(settleExecution(state, completion, null, 100).reservation.status, 'released');
+  });
+}
+
+test('Codex rejects changed saved origins and owner before I/O', async () => {
+  for (const change of [{ id: id<'session'>(88) }, { nativeId: id(80) }, { createdBy: id<'attempt'>(89) },
+    { worktree: { ...worktree, identity: 'other' } }, { route: { ...route, backend: { ...route.backend,
+      profile: { ...profile, generation: 2 } } } }]) {
+    const f = fixture('native_resume', {}, 'app-server', { ...saved, ...change });
+    await assert.rejects(f.start());
+    assert.equal(f.calls.length, 0);
+  }
+  const f = fixture();
+  await assert.rejects(f.adapter.start(spec, { ...owner, fence: 'wrong' }, f.input));
+  assert.equal(f.calls.length, 0);
+});
+
+test('Codex never retries lost resume / wrong thread / mismatched identity or model', async () => {
+  for (const overrides of [{ 'thread/resume': 'lost' }, { 'turn/start': 'lost' },
+    { 'thread/read': { thread: { ...thread, cwd: '/elsewhere' } } },
+    { 'thread/resume': { ...responses['thread/start'] as object, thread: { ...thread, id: id(90) } } },
+    { 'accountSession/list': { activeSessionId: 'x', sessions: [] } },
+    { 'model/list': { data: [], nextCursor: null } }, { initialize: { codexHome: home, userAgent: 'cli/99' } }]) {
+    const f = fixture('native_resume', overrides);
+    await assert.rejects(f.start());
+    await assert.rejects(f.start());
+    assert.equal(f.calls.length, 1);
+    assert.ok(!f.requests.some(r => r.method === 'thread/start'));
+  }
+});
+
+test('Codex invalid JSON, disconnection and foreign turns do not establish completion', async () => {
+  for (const line of ['{', '', JSON.stringify({ method: 'turn/completed', params: { ...complete, threadId: id(90) } }),
+    JSON.stringify({ method: 'item/completed', params: { ...final, turnId: 'x' } })]) {
+    const f = fixture();
+    const run = await f.start();
+    f.stdout.end(line + (line ? '\n' : ''));
+    assert.equal(await run.completion, null);
+  }
+});
+
+test('Codex controls bind owner and expected turn, interrupt ACK is not termination', async () => {
+  const f = fixture();
+  const run = await f.start();
+  await assert.rejects(f.adapter.cancel({ ...owner, ownerEpoch: 'x' }));
+  await assert.rejects(f.adapter.steer(owner, 'x', 'no'));
+  await f.adapter.steer(owner, f.adapter.currentTurn(owner), 'continue');
+  await f.adapter.cancel(owner);
+  f.send('turn/completed', { threadId: native, turn: { id: 't', status: 'interrupted', error: null } });
+  assert.equal((await run.completion)?.outcome.kind, 'interrupted');
+});
+
+test('Codex discovery needs runtime proofs and quota needs a mapped account/window', async () => {
+  const f = fixture();
+  assert.equal((await f.adapter.discover(route))[0]?.status, 'supported');
+  assert.equal((await fixture('fresh', {}, 'app-server', undefined, { proofs: [] }).adapter.discover(route))[0]?.status, 'unknown');
+  assert.equal((await f.adapter.observeIdentity(route)).status, 'verified');
+  const q = (await f.adapter.observeQuota(route))[0];
+  assert.ok(q?.status === 'limited' && q.resetsAt === 500000);
+  for (const [change, status] of [[{ accountId: 'wrong' }, 'unknown'], [{ rateLimits: null }, 'unknown'],
+    [{ ordinaryUsageAllowed: true, rateLimits: { ...limits.rateLimits, primary: { windowDurationMins: 300,
+      usedPercent: 1 } } }, 'available']] as const) {
+    const g = fixture('fresh', { 'account/rateLimits/read': { ...limits, ...change } });
+    assert.equal((await g.adapter.observeQuota(route))[0]?.status, status);
+  }
+});
+
+test('Codex structured failure only, no diagnostic text or rerouting', async () => {
+  for (const [code, kind] of Object.entries({ unauthorized: 'auth_error', cyberPolicy: 'content_safety',
+    other: 'unknown_agent_error', usageLimitExceeded: 'quota_limited', rateLimitExceeded: 'unknown_agent_error' })) {
+    const f = fixture();
+    const run = await f.start();
+    f.send('turn/completed', { threadId: native, turn: { id: 't', status: 'failed',
+      error: { codexErrorInfo: code, message: 'secret quota exceeded' } } });
+    const outcome = (await run.completion)?.outcome;
+    assert.ok(outcome?.kind === 'failed' && outcome.error.kind === kind);
+    assert.equal(JSON.stringify(outcome).includes('secret'), false);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('Codex exec JSONL fixture with explicit resume ID and stdin prompt', async () => {
+  const f = fixture('native_resume', {}, 'exec');
+  const run = await f.start();
+  assert.deepEqual(f.calls[1]?.argv.slice(-3), ['resume', native, '-']);
+  assert.equal((await run.completion)?.outcome.kind, 'candidate');
+  await assert.rejects(f.adapter.cancel(owner));
+});
+
+test('Codex rejects a substituted supervisor pipe before handshake', async () => {
+  const f = fixture('fresh', {}, 'app-server', undefined, {}, true);
+  await assert.rejects(f.start(), /codex_source/);
+  assert.equal(f.requests.length, 0);
+});
+
+test('Codex rejects profile generation, login subject and billing scope changes', async () => {
+  assert.throws(() => fixture('fresh', {}, 'app-server', undefined,
+    { auth: { ...facts.backend.profile, generation: 2 } }), /codex_home/);
+  for (const change of [{ userId: 'another' }, { selectedWorkspaceAccountId: 'other' }]) {
+    const f = fixture('fresh', { 'accountSession/list': { activeSessionId: 's', sessions: [
+      { isActive: true, sessionId: 's', userId: 'synthetic-subject', selectedWorkspaceAccountId: 'plan', ...change }] } });
+    await assert.rejects(f.start(), /codex_auth/);
+    assert.ok(!f.requests.some(r => r.method === 'thread/start'));
+  }
+});
+
+test('Codex rejects changed model, permissions and conflicting duplicates before candidate', async () => {
+  const settings = { cwd, modelProvider: 'openai', model: route.model, effort: route.effort,
+    approvalPolicy: 'never', serviceTier: null, sandboxPolicy: { type: 'workspaceWrite', networkAccess: false } };
+  for (const change of [{ model: 'other' }, { sandboxPolicy: { type: 'dangerFullAccess' } }, null]) {
+    const f = fixture();
+    const run = await f.start();
+    f.send('item/completed', final);
+    if (change) f.send('thread/settings/updated', { threadId: native, threadSettings: { ...settings, ...change } });
+    else f.send('item/completed', { ...final, item: { ...final.item, text: 'different' } });
+    f.send('turn/completed', complete);
+    assert.equal(await run.completion, null);
+  }
+});
+
+test('Codex no inferred quota recovery or reset, and mixed safety cannot trigger quota wait', async () => {
+  const f = fixture('fresh', { 'account/rateLimits/read': { ...limits,
+    rateLimits: { ...limits.rateLimits, primary: { ...limits.rateLimits.primary, resetsAt: null } } } });
+  const q = (await f.adapter.observeQuota(route))[0];
+  assert.ok(q?.status === 'limited' && q.resetsAt === null);
+  const run = await f.start();
+  f.send('error', { ...target, willRetry: false, error: { codexErrorInfo: 'cyberPolicy' } });
+  f.send('turn/completed', { threadId: native, turn: { id: 't', status: 'failed',
+    error: { codexErrorInfo: 'usageLimitExceeded' } } });
+  const outcome = (await run.completion)?.outcome;
+  assert.ok(outcome?.kind === 'failed' && outcome.error.kind === 'unknown_agent_error');
+});
