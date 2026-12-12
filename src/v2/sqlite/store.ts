@@ -11,8 +11,9 @@ import type { Execution, TaskCommand } from '../lifecycle.ts';
 import { parseId } from '../model.ts';
 import type { Id, Session } from '../model.ts';
 import type { AttemptRelease, AuditEvent, ExecutionSnapshot, ExecutionStore } from '../ports.ts';
+import type { Ownership } from '../execution-ownership/gate.ts';
 import type { ReconciliationEvidence } from '../execution-ownership/coordinator.ts';
-import { compareAndSwap, openDatabase, transaction } from './database.ts';
+import { compareAndSwap, openDatabase, tables, transaction } from './database.ts';
 import { SQLiteLedger } from './ledger.ts';
 import type { GateWrite } from './ledger.ts';
 
@@ -51,7 +52,7 @@ function compact(value: ExecutionSnapshot) {
 type Packed = Omit<Write, 'value'> & { value: ReturnType<typeof compact> };
 type Entry = { change: Exclude<Change, Write> | Packed; append: Append[] };
 type Archive = { version: 1; entries: Entry[] };
-type Prior = { revision: number; execution: Execution; confirmed: boolean };
+type Prior = { head: number; snapshotRevision: number; revision: number; execution: Execution; confirmed: boolean };
 
 function expand(value: Packed['value'], read: (key: Stream, count: number) => unknown[]): ExecutionSnapshot {
   const { journal, events, launchReports, exitReports, ...body } = value.execution;
@@ -74,18 +75,46 @@ export class SQLiteExecutionStore implements ExecutionStore {
 
   constructor(path: string) {
     this.db = openDatabase(path);
-    this.ledger = new SQLiteLedger(this.db, change => {
-      if (change.cleared) {
-        const { intent, launchPermitted } = change.cleared;
-        const prior = this.prior(intent.attemptId);
-        const e = prior?.execution;
-        check(e && !prior.confirmed && !e.evidenceConflict && e.reservation.status === 'released'
-          && equal(e.launchIntent, intent) && equal(e.exitEvidence?.launchIntent, intent)
-          && (launchPermitted || e.exitEvidence?.kind === 'never_started_confirmed'), 'receipt_binding');
+    this.ledger = new SQLiteLedger(this.db, (change, before) => this.recordGate(change, before));
+  }
+
+  private recordGate(change: GateWrite, before: Ownership | null) {
+    const { state, repo, launchRevision } = change;
+    const intent = state.run?.intent;
+    const binding = intent && !before?.run?.intent;
+    const admission = before && ((!before.run && state.run) || (before.paused && !state.paused)
+      || change.receipt || (state.run?.phase === 'released' && before.run?.phase === 'reserved') || binding);
+    if (admission) check(!this.blocked(repo, intent), 'launch_blocked');
+    if (intent && (binding || launchRevision !== undefined)) {
+      const prior = this.prior(intent.attemptId);
+      const current = this.task(intent.taskId, prior);
+      check(current && prior && !prior.confirmed && equal(prior.execution.launchIntent, intent)
+        && matchesExecution(intent, current.execution) && matchesExecution(intent, prior.execution), 'launch_binding');
+      const e = current.execution;
+      if (binding) {
+        check(e.reservation.status === 'reserved' && prior.execution.reservation.status === 'reserved', 'launch_binding');
+      } else {
+        check(current.revision === launchRevision && equal(prior.execution, e) && e.launchClaimed
+          && e.journal?.commands[0]?.kind === 'claim' && e.attempt.status === 'launching'
+          && e.reservation.status === 'launching' && !e.evidenceConflict, 'claim_not_committed');
       }
-      if (change.state.reviewRequired) auditValid(change.state.reviewRequired.audit);
-      this.record(change);
-    });
+    }
+    if (change.cleared) {
+      const { intent, launchPermitted } = change.cleared;
+      const prior = this.prior(intent.attemptId);
+      const e = prior?.execution;
+      check(e && !prior.confirmed && !e.evidenceConflict && e.reservation.status === 'released'
+        && equal(e.launchIntent, intent) && equal(e.exitEvidence?.launchIntent, intent)
+        && (launchPermitted || e.exitEvidence?.kind === 'never_started_confirmed'), 'receipt_binding');
+      // The final exit itself may still be awaiting acknowledgement. Other
+      // Attempts can drain independently during a repository-wide hold.
+      for (const row of this.db.prepare('SELECT payload FROM inbox WHERE repo=? AND NOT processed').iterate(repo)) {
+        const item: Pending = JSON.parse(String(row.payload));
+        if (equal(item.intent, intent)) this.assertRecorded(item, false);
+      }
+    }
+    if (change.state.reviewRequired) auditValid(change.state.reviewRequired.audit);
+    this.record(change);
   }
 
   close() { this.db.close(); }
@@ -107,10 +136,13 @@ export class SQLiteExecutionStore implements ExecutionStore {
     return expand(change.value, (key, n) => this.stream(change.value.execution.attempt.id, key, n));
   }
 
-  private task(id: string) {
+  private task(id: string, prior?: Prior | null) {
     const row = this.db.prepare('SELECT head,revision FROM tasks WHERE id=?').get(id);
     if (!row) return null;
-    const value = this.load(Number(row.head));
+    // Both heads normally point to the same immutable change. Registration and
+    // late reports can diverge, so only share a decoded journal for an exact hit.
+    const value = prior && prior.head === row.head
+      ? { revision: prior.snapshotRevision, execution: prior.execution } : this.load(Number(row.head));
     check(value.execution.task.id === id && row.revision === value.revision);
     return value;
   }
@@ -118,9 +150,9 @@ export class SQLiteExecutionStore implements ExecutionStore {
   private prior(id: string): Prior | null {
     const row = this.db.prepare('SELECT * FROM attempts WHERE id=?').get(id);
     if (!row) return null;
-    const { execution } = this.load(Number(row.head));
+    const { execution, revision: snapshotRevision } = this.load(Number(row.head));
     check(execution.attempt.id === id && execution.task.id === row.task);
-    return { execution, revision: Number(row.revision), confirmed: !!row.confirmed };
+    return { head: Number(row.head), snapshotRevision, execution, revision: Number(row.revision), confirmed: !!row.confirmed };
   }
 
   async read(taskId: Id<'task'>) {
@@ -140,14 +172,18 @@ export class SQLiteExecutionStore implements ExecutionStore {
   }
 
   async launchBlocked(intent: LaunchIntent) {
+    return this.blocked(intent.repositoryId, intent);
+  }
+
+  private blocked(repo: string, intent?: LaunchIntent) {
     const rows = this.db.prepare(`SELECT blocked, payload FROM attempts JOIN changes ON changes.id=attempts.head
       WHERE repo=? AND (blocked OR NOT confirmed)
-      UNION ALL SELECT 1, NULL FROM inbox WHERE repo=? AND NOT processed`).all(intent.repositoryId, intent.repositoryId);
+      UNION ALL SELECT 1, NULL FROM inbox WHERE repo=? AND NOT processed`).all(repo, repo);
     return rows.some(row => {
       if (row.blocked) return true;
       const stored: Packed = JSON.parse(String(row.payload));
       const binding = stored.value.execution.launchIntent;
-      return !binding || !sameLaunchIntent(binding, intent);
+      return !intent || !binding || !sameLaunchIntent(binding, intent);
     });
   }
 
@@ -173,7 +209,8 @@ export class SQLiteExecutionStore implements ExecutionStore {
     if (change.kind === 'receive') {
       const { item } = change;
       const prior = this.prior(item.intent.attemptId);
-      check(item.id && prior && equal(prior.execution.launchIntent, item.intent) && isTimestamp(item.evidence.observedAt));
+      check(typeof item.id === 'string' && item.id && !item.id.includes('\0')
+        && prior && equal(prior.execution.launchIntent, item.intent) && isTimestamp(item.evidence.observedAt));
       const old = this.db.prepare('SELECT payload FROM inbox WHERE id=?').get(item.id);
       if (old) {
         check(equal(JSON.parse(String(old.payload)), item), 'message_reuse');
@@ -181,12 +218,34 @@ export class SQLiteExecutionStore implements ExecutionStore {
       }
       this.db.prepare('INSERT INTO inbox(id,repo,payload) VALUES (?,?,?)').run(item.id, item.intent.repositoryId, encode(item));
     } else {
+      if (change.kind === 'processed') {
+        check(typeof change.id === 'string' && change.id);
+        const row = this.db.prepare('SELECT payload FROM inbox WHERE id=? AND NOT processed').get(change.id);
+        if (!row) return;
+        this.assertRecorded(JSON.parse(String(row.payload)));
+      } else check(Number.isSafeInteger(change.id) && change.id > 0);
       const result = change.kind === 'processed'
         ? this.db.prepare('UPDATE inbox SET processed=1 WHERE id=? AND NOT processed').run(change.id)
         : this.db.prepare('UPDATE outbox SET delivered=1 WHERE id=? AND NOT delivered').run(change.id);
       if (!result.changes) return;
     }
     this.record(change);
+  }
+
+  private assertRecorded({ intent, evidence }: Pending, requireConfirmation = true) {
+    const prior = this.prior(intent.attemptId);
+    const e = prior?.execution;
+    const { launch, exit, completion, events = [], checkpoint } = evidence;
+    check(e && equal(e.launchIntent, intent)
+      && (launch === null || e.launchReports?.some(item => equal(item, launch)))
+      && (exit === null || e.exitReports?.some(item => equal(item, exit)))
+      && (completion === null || e.events?.some(item => equal(item, completion)))
+      && Array.isArray(events) && events.every(event => e.events?.some(item => equal(item, event)))
+      && (!checkpoint || e.journal?.commands.some(cmd => cmd.kind === 'settle' && equal(cmd.checkpoint, checkpoint))),
+    'unrecorded_evidence');
+    if (requireConfirmation && e.reservation.status === 'released' && !e.evidenceConflict) {
+      check(prior.confirmed, 'missing_gate_receipt');
+    }
   }
 
   async registerLaunchIntent(intent: LaunchIntent, expected: number, audit: AuditEvent) {
@@ -213,10 +272,10 @@ export class SQLiteExecutionStore implements ExecutionStore {
 
   private commitSnapshot(expected: number, value: ExecutionSnapshot, audit: AuditEvent) {
     const { execution } = value;
-    const current = this.task(execution.task.id);
+    const prior = this.prior(execution.attempt.id);
+    const current = this.task(execution.task.id, prior);
     check(equal(Object.keys(value).sort(), ['execution', 'revision']) && !value.taskCommands && (current?.revision ?? 0) === expected && value.revision === expected + 1,
       'revision_conflict');
-    const prior = this.prior(execution.attempt.id);
     if (prior) {
       check(current?.execution.attempt.id === execution.attempt.id, 'attempt_reuse');
       if (equal(current.execution, execution)) return;
@@ -256,7 +315,7 @@ export class SQLiteExecutionStore implements ExecutionStore {
     compareAndSwap(this.db, () => this.history(expected, execution, gate === 'confirmed', audit));
   }
 
-  private checkReceipt(intent: LaunchIntent) {
+  protected checkReceipt(intent: LaunchIntent) {
     check(equal(this.ledger.cleared(intent.repositoryId, intent.gateRunId)?.intent, intent), 'missing_gate_receipt');
   }
 
@@ -295,13 +354,42 @@ export class SQLiteExecutionStore implements ExecutionStore {
     });
   }
 
+  // Domain-only executions have no Gate authority. Once an intent is present,
+  // every CAS must match the active reservation or its permanent receipt.
+  protected checkGate(kind: Write['kind'], e: Execution, previous?: Execution) {
+    const intent = e.launchIntent;
+    if (!intent) return;
+    check(kind === 'register' || equal(previous?.launchIntent, intent), 'intent_not_registered');
+    const state = this.ledger.read(intent.repositoryId);
+    const cleared = this.ledger.cleared(intent.repositoryId, intent.gateRunId);
+    check(state, 'missing_gate');
+    if (cleared) {
+      check(equal(cleared.intent, intent) && e.reservation.status === 'released'
+        && (!e.evidenceConflict || state.reviewRequired), 'review_required');
+      return;
+    }
+    const { run, owner } = state;
+    check(run && !run.gateOnly && run.id === intent.gateRunId && owner.engine === intent.engine
+      && owner.epoch === intent.ownerEpoch && (!run.intent || equal(run.intent, intent)), 'launch_binding');
+    if (e.launchClaimed && !previous?.launchClaimed) {
+      check(run.intent && !state.paused && !this.blocked(intent.repositoryId, intent), 'launch_blocked');
+    }
+    if (run.phase === 'reserved' && !e.evidenceConflict) {
+      check(!e.launchReports?.length && !e.events?.length && !e.exitReports?.some(r => r.kind !== 'never_started_confirmed'),
+        'unpermitted_launch');
+    }
+  }
+
   private save(write: Write, prior: Prior | null) {
     const { kind, value, audit, confirmed } = write;
     const { execution: e } = value;
     const { task, attempt, reservation, launchIntent: intent } = e;
     check(isTimestamp(value.revision) && isTimestamp(attempt.revision) && isTimestamp(task.revision)
       && isTimestamp(reservation.revision));
-    if (kind !== 'task') assertExecutionUpdate(e, prior?.execution);
+    if (kind !== 'task') {
+      assertExecutionUpdate(e, prior?.execution);
+      this.checkGate(kind, e, prior?.execution);
+    }
     if (audit) auditValid(audit);
     check(kind === 'fixture' || audit, 'missing_audit');
     const id = this.record({ ...write, value: compact(value) });
@@ -366,7 +454,7 @@ export class SQLiteExecutionStore implements ExecutionStore {
       case 'fixture': throw new Error('fixture_archive');
     }
     const { expected, audit, kind, confirmed } = change;
-    check(audit);
+    check(audit && typeof confirmed === 'boolean');
     const value = expand(change.value, (key, count) => {
       const added = append.filter(row => row.stream === key);
       const items = this.stream(change.value.execution.attempt.id, key, count - added.length);
@@ -385,48 +473,72 @@ export class SQLiteExecutionStore implements ExecutionStore {
     }
   }
 
-  importSnapshot(archive: Archive) {
+  private integrity() {
+    check(this.db.prepare('PRAGMA integrity_check').get()?.integrity_check === 'ok'
+      && !this.db.prepare('PRAGMA foreign_key_check').get(), 'integrity_check');
+  }
+
+  private withReplay<T>(archive: Archive, use: (copy: SQLiteExecutionStore) => T) {
     check(archive.version === 1 && Array.isArray(archive.entries));
-    transaction(this.db, () => {
-      if (this.db.prepare('SELECT 1 FROM changes').get()) {
-        check(equal(this.archive(), archive), 'nonempty_target');
-        return;
+    const copy = new SQLiteExecutionStore(':memory:');
+    try {
+      transaction(copy.db, () => {
+        for (const entry of archive.entries) copy.replay(entry);
+        check(equal(copy.archive(), archive), 'projection_mismatch');
+        copy.integrity();
+      });
+      return use(copy);
+    } finally { copy.close(); }
+  }
+
+  private compare(copy: SQLiteExecutionStore) {
+    this.integrity();
+    for (const table of tables) {
+      const query = 'SELECT * FROM ' + table + ' ORDER BY rowid';
+      check(equal(this.db.prepare(query).all(), copy.db.prepare(query).all()), 'projection_mismatch:' + table);
+    }
+  }
+
+  importSnapshot(archive: Archive) {
+    // Replay once outside the destination lock. Only rows produced by the reducer
+    // are copied. Deferred references allow catalog order, checked before COMMIT.
+    const input: Archive = JSON.parse(encode(archive));
+    this.withReplay(input, copy => transaction(this.db, () => {
+      if (tables.some(table => this.db.prepare('SELECT 1 FROM ' + table + ' LIMIT 1').get())) {
+        check(equal(this.archive(), input), 'nonempty_target');
+      } else {
+        this.db.exec('PRAGMA defer_foreign_keys=ON');
+        for (const table of tables) {
+          const rows = copy.db.prepare('SELECT * FROM ' + table + ' ORDER BY rowid');
+          const insert = this.db.prepare('INSERT INTO ' + table + ' VALUES (' + rows.columns().map(() => '?').join(',') + ')');
+          for (const row of rows.iterate()) insert.run(...Object.values(row));
+        }
       }
-      for (const entry of archive.entries) this.replay(entry);
-      check(equal(this.archive(), archive), 'projection_mismatch');
-    });
+      this.compare(copy);
+    }));
   }
 
   verify() {
-    const copy = new SQLiteExecutionStore(':memory:');
-    try {
-      return transaction(this.db, () => {
-        check(this.db.prepare('PRAGMA integrity_check').get()?.integrity_check === 'ok'
-          && !this.db.prepare('PRAGMA foreign_key_check').get(), 'integrity_check');
-        const archive = this.archive();
-        copy.importSnapshot(archive);
-        for (const table of ['tasks','attempts','reservations','journal','identities','audit','inbox','outbox','ownership','transfers','cleared']) {
-          const query = 'SELECT * FROM ' + table + ' ORDER BY rowid';
-          check(equal(this.db.prepare(query).all(), copy.db.prepare(query).all()), 'projection_mismatch:' + table);
-        }
-        return archive;
-      }, true);
-    } finally { copy.close(); }
+    return transaction(this.db, () => {
+      const archive = this.archive();
+      this.withReplay(archive, copy => this.compare(copy));
+      return archive;
+    }, true);
   }
 
   async backup(path: string) {
     const archive = this.verify();
     const payload = encode(archive);
     const digest = createHash('sha256').update(payload).digest('hex');
-    await writeFile(path, digest + '\n' + payload, { flag: 'wx', mode: 0o600 });
+    await writeFile(path, digest + '\n' + payload, { flag: 'wx', mode: 0o600, flush: true });
     return digest;
   }
 
   async restore(path: string, digest: string) {
-    const data = await readFile(path, 'utf8');
-    const payload = data.slice(65);
-    check(data.startsWith(digest + '\n') && createHash('sha256').update(payload).digest('hex') === digest, 'checksum');
-    this.importSnapshot(JSON.parse(payload));
-    this.verify();
+    const data = await readFile(path);
+    const payload = data.subarray(65);
+    check(data.subarray(0, 65).equals(Buffer.from(digest + '\n'))
+      && createHash('sha256').update(payload).digest('hex') === digest, 'checksum');
+    this.importSnapshot(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload)));
   }
 }

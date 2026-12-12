@@ -31,26 +31,49 @@ PRAGMA application_id=25001;
 PRAGMA user_version=1;
 `;
 
-// Compare the actual constraints and triggers as well as the version marker.
-function schemaDefinition(db: DatabaseSync) {
-  return JSON.stringify(db.prepare(
-    "SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name",
-  ).all());
+// Include implicit UNIQUE indexes. Only ANALYZE metadata produced by this SQLite
+// build may be present in addition to the migration's exact catalog.
+function catalog(db: DatabaseSync) {
+  return db.prepare('SELECT type,name,tbl_name,sql FROM main.sqlite_schema ORDER BY type,name').all();
 }
 
-function expectedDefinition() {
+function reference() {
   const db = new DatabaseSync(':memory:');
   try {
     db.exec(migration1);
-    return schemaDefinition(db);
+    const schema = catalog(db);
+    db.exec('ANALYZE');
+    return { plain: JSON.stringify(schema), analyzed: JSON.stringify(catalog(db)),
+      tables: schema.filter(row => row.type === 'table').map(row => String(row.name)) };
   } finally { db.close(); }
 }
 
-const expected = expectedDefinition();
+const expected = reference();
+export const tables = Object.freeze(expected.tables);
+
+function validateSchema(db: DatabaseSync) {
+  const definition = JSON.stringify(catalog(db));
+  if (definition !== expected.plain && definition !== expected.analyzed
+    || db.prepare('PRAGMA user_version').get()?.user_version !== 1
+    || db.prepare('PRAGMA application_id').get()?.application_id !== 25001
+    || db.prepare('PRAGMA foreign_keys').get()?.foreign_keys !== 1
+    || db.prepare('PRAGMA synchronous').get()?.synchronous !== 2
+    || db.prepare('PRAGMA trusted_schema').get()?.trusted_schema !== 0) {
+    throw new Error('unsupported_database');
+  }
+}
+
+const modes = new WeakMap<DatabaseSync, string>();
 
 export function transaction<T>(db: DatabaseSync, action: () => T, deferred = false): T {
   db.exec(deferred ? 'BEGIN' : 'BEGIN IMMEDIATE');
   try {
+    // Pin the catalog in the same snapshot as the operation, including CAS retries.
+    const mode = modes.get(db);
+    if (mode) {
+      validateSchema(db);
+      if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== mode) throw new Error('wal_unavailable');
+    }
     const result = action();
     if (result instanceof Promise) throw new Error('async_transaction');
     db.exec('COMMIT');
@@ -83,13 +106,12 @@ export function openDatabase(path: string) {
       const version = db.prepare('PRAGMA user_version').get()?.user_version;
       const app = db.prepare('PRAGMA application_id').get()?.application_id;
       if (version === 0 && app === 0 && !db.prepare('SELECT 1 FROM sqlite_schema').get()) db.exec(migration1);
-      else if (version !== 1 || app !== 25001 || schemaDefinition(db) !== expected) {
-        throw new Error('unsupported_database');
-      }
+      validateSchema(db);
     });
     if (db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal' && path !== ':memory:') {
       throw new Error('wal_unavailable');
     }
+    modes.set(db, path === ':memory:' ? 'memory' : 'wal');
     return db;
   } catch (error) {
     db.close();

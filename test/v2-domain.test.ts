@@ -945,6 +945,21 @@ test('SQLite serializes separate processes and recovers only complete WAL commit
   } finally { race.close(); }
 });
 
+// Use the deterministic run ID from the shared store fixture.
+async function claimForStore(store: SQLiteExecutionStore) {
+  const { audit, intent } = conformanceFixture;
+  const repo = intent.repositoryId;
+  const current = { engine: intent.engine, epoch: intent.ownerEpoch };
+  const gate = new OwnershipGate(store.ledger, fixtureChecks().checks);
+  store.ledger.initialize(repo, current);
+  gateValue(gate.resume(repo, current));
+  store.ledger.transaction(repo, entry => entry.write({ ...entry.read()!, run: { id: intent.gateRunId, phase: 'reserved' } }));
+  await store.registerLaunchIntent(intent, 1, audit);
+  gateValue(gate.bindV2Launch(intent));
+  await store.commit(1, { revision: 2, execution: beginLaunch(reserved(), facts, intent) }, audit);
+  gateValue(await gate.releaseV2ForLaunch(intent, store, 2, () => facts, { kind: 'fresh', prompt: 'fixture' }));
+}
+
 test('SQLite rejects legacy and newer schemas, partial imports and changed journals', async t => {
   for (const ddl of ['CREATE TABLE ownership(repo,state)', 'PRAGMA user_version=2',
     'PRAGMA application_id=25001; PRAGMA user_version=1']) {
@@ -959,8 +974,7 @@ test('SQLite rejects legacy and newer schemas, partial imports and changed journ
   try {
     const { audit } = conformanceFixture;
     await store.commit(0, { revision: 1, execution: reserved() }, audit);
-    const claimed = beginLaunch(reserved(), facts, storeIntent);
-    await store.commit(1, { revision: 2, execution: claimed }, audit);
+    await claimForStore(store);
     await store.commit(2, { revision: 3, execution: progressedForStore }, audit);
     const snapshot = store.snapshot();
     const edited = structuredClone(progressedForStore);
@@ -1129,9 +1143,10 @@ test('SQLite appends only new command and event rows per progress CAS', async t 
   const { audit } = conformanceFixture;
   try {
     await store.commit(0, { revision: 1, execution: reserved() }, audit);
-    await store.commit(1, { revision: 2, execution: beginLaunch(reserved(), facts, storeIntent) }, audit);
+    await claimForStore(store);
     let execution = startedForStore;
     await store.commit(2, { revision: 3, execution }, audit);
+    const offset = store.snapshot().archive.entries.length;
     const samples = [];
     for (let i = 1; i <= 200; i++) {
       execution = recordAgentEvent(execution, { ...header, sequence: i, kind: 'progress', messageRef: 'fixture' }, 102);
@@ -1142,7 +1157,7 @@ test('SQLite appends only new command and event rows per progress CAS', async t 
     const start = performance.now();
     const archive = store.verify();
     const elapsed = performance.now() - start;
-    assert.ok(archive.entries.slice(3).every(entry => entry.append.length === 2));
+    assert.ok(archive.entries.slice(offset).every(entry => entry.append.length === 2));
     samples.sort((a, b) => a - b);
     t.diagnostic(JSON.stringify({ n: samples.length, medianMs: samples[99], p95Ms: samples[189],
       verifyMs: elapsed, archiveBytes: Buffer.byteLength(JSON.stringify(archive)) }));
@@ -1187,4 +1202,168 @@ test('SQLite holds Session and Checkpoint identities across Tasks and retains th
       assert.throws(() => store.verify(), /projection_mismatch:outbox/);
     } finally { db.close(); }
   } finally { store.close(); }
+});
+
+test('SQLite checks the entire catalog at open and again inside live transactions', async t => {
+  for (const ddl of [
+    ...['outbox', 'audit', 'journal', 'changes'].map(table =>
+      'CREATE TRIGGER sqliteXskip BEFORE INSERT ON ' + table + ' BEGIN SELECT RAISE(IGNORE); END'),
+    'CREATE VIEW sqliteXview AS SELECT * FROM audit', 'CREATE TABLE sqliteXextra(id)',
+    'CREATE INDEX sqliteXindex ON ownership(state)', 'DROP INDEX outstanding', 'DROP TRIGGER immutable_entry',
+    'DROP TABLE outbox; CREATE TABLE outbox(id INTEGER PRIMARY KEY, delivered INTEGER NOT NULL DEFAULT 0) STRICT',
+    'DROP TABLE reservations; CREATE TABLE reservations(id TEXT PRIMARY KEY, task TEXT, attempt TEXT) STRICT',
+    'PRAGMA application_id=1', 'PRAGMA user_version=2',
+  ]) {
+    const path = temporaryDb(t);
+    const store = new SQLiteExecutionStore(path);
+    const raw = new DatabaseSync(path);
+    try {
+      raw.exec('ANALYZE');
+      store.verify();
+      raw.exec(ddl);
+      assert.throws(() => new SQLiteExecutionStore(path), /unsupported_database/);
+      assert.throws(() => store.verify(), /unsupported_database/);
+      assert.throws(() => store.importSnapshot({ version: 1, entries: [] }), /unsupported_database/);
+      await assert.rejects(store.commit(0, { revision: 1, execution: reserved() }, conformanceFixture.audit),
+        /unsupported_database/);
+      assert.equal(raw.prepare('SELECT count(*) n FROM changes').get()?.n, 0);
+    } finally { raw.close(); store.close(); }
+  }
+});
+
+test('SQLite restore rejects orphan rows, rolls back final verification failure and checks retries', async t => {
+  const path = temporaryDb(t);
+  const source = new SQLiteExecutionStore(temporaryDb(t));
+  const target = new SQLiteExecutionStore(path);
+  const raw = new DatabaseSync(path);
+  try {
+    await source.commit(0, { revision: 1, execution: reserved() }, conformanceFixture.audit);
+    const archive = source.verify();
+    const digest = await source.backup(path + '.archive');
+    raw.prepare('INSERT INTO ownership VALUES (?,?)').run('101', JSON.stringify({ owner: v1, paused: false, run: null, handoff: null }));
+    await assert.rejects(target.restore(path + '.archive', digest), /nonempty_target/);
+    assert.equal(raw.prepare('SELECT count(*) n FROM ownership').get()?.n, 1);
+    assert.deepEqual(target.events, []);
+    assert.deepEqual(target.outbox(), []);
+    assert.equal(await target.read(taskId), null);
+    raw.exec('DELETE FROM ownership');
+    // Fault after rows are copied but before the destination integrity check.
+    const prepare = DatabaseSync.prototype.prepare;
+    let injected = false;
+    DatabaseSync.prototype.prepare = function(sql) {
+      if (sql === 'PRAGMA integrity_check' && prepare.call(this, 'PRAGMA journal_mode').get()?.journal_mode === 'wal') {
+        assert.equal(prepare.call(this, 'SELECT count(*) n FROM outbox').get()?.n, 1);
+        this.exec('DELETE FROM outbox');
+        injected = true;
+      }
+      return prepare.call(this, sql);
+    };
+    try {
+      await assert.rejects(target.restore(path + '.archive', digest), /projection_mismatch:outbox/);
+    } finally { DatabaseSync.prototype.prepare = prepare; }
+    assert.ok(injected);
+    assert.deepEqual(target.verify().entries, []);
+    target.importSnapshot(archive);
+    await target.restore(path + '.archive', digest);
+    raw.exec('DELETE FROM outbox');
+    assert.throws(() => target.importSnapshot(archive), /projection_mismatch:outbox/);
+    assert.deepEqual(target.outbox(), []);
+    await assert.rejects(target.backup(path + '.bad'), /projection_mismatch:outbox/);
+  } finally { raw.close(); target.close(); source.close(); }
+});
+
+test('SQLite validates Gate operations against each committed Domain prefix, including low-level writes', async t => {
+  const path = temporaryDb(t);
+  const store = new SQLiteExecutionStore(path);
+  const target = new SQLiteExecutionStore(temporaryDb(t));
+  const { intent, audit } = conformanceFixture;
+  const repo = intent.repositoryId;
+  const current = { engine: intent.engine, epoch: intent.ownerEpoch };
+  const gate = new OwnershipGate(store.ledger, fixtureChecks().checks);
+  try {
+    await store.commit(0, { revision: 1, execution: reserved() }, audit);
+    store.ledger.initialize(repo, current);
+    gateValue(gate.resume(repo, current));
+    const run = { id: intent.gateRunId, phase: 'reserved' } as const;
+    store.ledger.transaction(repo, entry => entry.write({ ...entry.read()!, run }));
+    assert.equal(gate.bindV2Launch(intent).ok, false);
+    await assert.rejects(store.registerLaunchIntent({ ...intent, gateRunId: 'other' }, 1, audit));
+    await store.registerLaunchIntent(intent, 1, audit);
+    for (const drift of [{ fence: 'other' }, { workerId: id<'worker'>(88) }, { taskId: otherTask.id },
+      { reservationId: id<'reservation'>(88) }, { attemptId: id<'attempt'>(88) }]) {
+      assert.equal(gate.bindV2Launch({ ...intent, ...drift }).ok, false);
+    }
+    gateValue(gate.bindV2Launch(intent));
+    const bound = store.verify();
+    const permit = { ...gateValue(gate.status(repo)), run: { ...run, intent, phase: 'released' as const } };
+    const write = (revision: number) => store.ledger.transaction(repo, entry =>
+      entry.write(permit, undefined, undefined, revision));
+    assert.throws(() => write(1), /claim_not_committed/);
+    const forged = structuredClone(bound);
+    Object.assign(forged.entries.at(-1)!.change, { state: permit });
+    assert.throws(() => target.importSnapshot(forged), /invalid_ownership/);
+    Object.assign(forged.entries.at(-1)!.change, { state: gateValue(gate.status(repo)) });
+    forged.entries.push({ change: { kind: 'gate', repo, state: permit, launchRevision: 1 }, append: [] });
+    assert.throws(() => target.importSnapshot(forged), /claim_not_committed/);
+    assert.deepEqual(store.verify(), bound);
+    await store.commit(1, { revision: 2, execution: beginLaunch(reserved(), facts, intent) }, audit);
+    assert.throws(() => write(1), /claim_not_committed/);
+    await assert.rejects(store.commit(2, { revision: 3, execution: startedForStore }, audit), /unpermitted_launch/);
+    const claimed = store.verify();
+    gateValue(gate.pause(repo, current));
+    assert.throws(() => write(2));
+    assert.throws(() => store.ledger.transaction(repo, entry => entry.write({ ...entry.read()!, paused: false })));
+    target.importSnapshot(claimed);
+    const msg = { id: 'pending', intent, evidence: { launch: { ...launch, launchIntent: intent },
+      completion: null, exit: null, observedAt: 104 } };
+    target.receive(msg);
+    assert.throws(() => target.processed(msg.id), /unrecorded_evidence/);
+    assert.throws(() => target.ledger.transaction(repo, entry => entry.write(permit, undefined, undefined, 2)), /launch_blocked/);
+    assert.deepEqual(target.pending(), [msg]);
+    target.verify();
+    const raw = new DatabaseSync(path);
+    try {
+      raw.prepare('INSERT INTO changes(payload) VALUES (?)').run(JSON.stringify(forged.entries.at(-1)!.change));
+      assert.throws(() => store.verify(), /invalid_ownership/);
+    } finally { raw.close(); }
+  } finally { target.close(); store.close(); }
+});
+
+test('SQLite holds the Gate until pending evidence for the exact run is durably accounted for', async t => {
+  for (const conflict of [false, true]) {
+    const path = temporaryDb(t);
+    const store = new SQLiteExecutionStore(path);
+    try {
+      const { audit, intent } = conformanceFixture;
+      const repo = intent.repositoryId;
+      const current = { engine: intent.engine, epoch: intent.ownerEpoch };
+      const checks = fixtureChecks();
+      const gate = new OwnershipGate(store.ledger, checks.checks);
+      const deps = { store, gate, withAdmission: admissionFor(path), repositoryIdFor: () => repo, dispatchFacts: () => facts };
+      store.ledger.initialize(repo, current);
+      gateValue(gate.resume(repo, current));
+      store.ledger.transaction(repo, entry => entry.write({ ...entry.read()!, run: { id: intent.gateRunId, phase: 'reserved' } }));
+      await store.commit(0, { revision: 1, execution: reserved() }, audit);
+      await store.registerLaunchIntent(intent, 1, audit);
+      const canceled = { ...exit, launchIntent: intent, kind: 'never_started_confirmed' } as const;
+      const evidence = { launch: null, completion: null, exit: canceled, observedAt: 103 };
+      checks.observe({ ...clear, settledRunId: intent.gateRunId });
+      store.receive({ id: 'cancel', intent, evidence });
+      await reconcileOwnedLaunch(deps, intent, evidence, audit);
+      assert.throws(() => store.processed('cancel'), /missing_gate_receipt/);
+      if (conflict) {
+        store.receive({ id: 'started', intent, evidence: { ...evidence, launch: { ...launch, launchIntent: intent }, exit: null } });
+        const before = store.verify();
+        assert.equal((await settleOwnedLaunch(deps, intent, audit)).ok, false);
+        assert.deepEqual(store.verify(), before);
+        assert.equal(store.ledger.cleared(repo, intent.gateRunId), null);
+      } else {
+        gateValue(await settleOwnedLaunch(deps, intent, audit));
+        store.processed('cancel');
+        store.processed('cancel');
+        assert.deepEqual(store.pending(), []);
+        store.verify();
+      }
+    } finally { store.close(); }
+  }
 });

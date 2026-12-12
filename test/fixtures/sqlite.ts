@@ -15,25 +15,10 @@ export class FixtureStore extends SQLiteExecutionStore {
     }
   }
 
-  // The shared suite has no Gate. Supply a matching cleared run before its confirmation CAS.
-  override async commitReleasedAttempt(...args: Parameters<SQLiteExecutionStore['commitReleasedAttempt']>) {
-    const [, execution, status] = args;
-    const intent = execution.launchIntent;
-    if (intent && status === 'confirmed' && !this.ledger.cleared(intent.repositoryId, intent.gateRunId)) {
-      const repo = intent.repositoryId;
-      const owner = { engine: intent.engine, epoch: intent.ownerEpoch };
-      this.ledger.initialize(repo, owner);
-      const base = { owner, paused: false, handoff: null, run: null };
-      this.ledger.transaction(repo, entry => {
-        entry.write(base);
-        entry.write({ ...base, run: { id: intent.gateRunId, phase: 'reserved' } });
-        entry.write({ ...base, run: { id: intent.gateRunId, phase: 'reserved', intent } });
-        entry.write({ ...base, run: { id: intent.gateRunId, phase: 'released', intent } });
-        entry.write(base, undefined, { intent, launchPermitted: true });
-      });
-    }
-    return super.commitReleasedAttempt(...args);
-  }
+  // The conformance baseline starts mid-run without a Gate. Receipt validation
+  // is exercised separately by the real SQLite + Gate integration tests.
+  protected override checkGate() {}
+  protected override checkReceipt() {}
 }
 
 export async function sqliteHarness(initial: readonly ExecutionSnapshot[]) {
