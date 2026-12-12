@@ -107,13 +107,15 @@ function FixtureWorkspace({ data, setData }: {
       attentionCount={data.issues.filter(issue => ['failed', 'blocked', 'approval_required'].includes(issue.state)).length}
       pendingReviewCount={data.reviews.filter(review => review.status === 'pending').length}
       themeMode={themeMode} onChangeThemeMode={setMode}>
-      <Typography component="h1" variant="h5" sx={{ mb: 1.5 }}>{NAV_ITEMS.find(item => item.id === page)?.label}</Typography>
+      <Typography component="h1" variant="h5" sx={{ mb: 2, fontWeight: 700, color: 'text.primary' }}>
+        {NAV_ITEMS.find(item => item.id === page)?.label}
+      </Typography>
       {page !== 'settings' && (
-        <Typography variant="caption" color="text.secondary" sx={{ display: { xs: 'block', sm: 'none' }, mb: 1 }}>
+        <Typography variant="caption" color="text.secondary" sx={{ display: { xs: 'block', sm: 'none' }, mb: 1.5 }}>
           表は横にスクロールできます。
         </Typography>
       )}
-      <Suspense fallback={<Skeleton role="status" aria-label="読み込み中" variant="rounded" height={150} />}>
+      <Suspense fallback={<Skeleton role="status" aria-label="読み込み中" variant="rounded" height={160} sx={{ borderRadius: '20px' }} />}>
         {screens[page]}
       </Suspense>
       <Snackbar key={notice} open={Boolean(notice)} message={notice} autoHideDuration={3500}

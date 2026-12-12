@@ -42,6 +42,9 @@ body {
 .material-symbols-rounded {
   user-select: none;
   flex-shrink: 0;
+  overflow: hidden;
+  max-width: 1em;
+  max-height: 1em;
 }
 
 @media (prefers-reduced-motion: reduce) {

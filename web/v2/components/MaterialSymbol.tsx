@@ -41,6 +41,8 @@ export function MaterialSymbol({
           display: 'inline-flex',
           alignItems: 'center',
           justifyContent: 'center',
+          overflow: 'hidden',
+          whiteSpace: 'nowrap',
           fontVariationSettings: `'FILL' ${filled ? 1 : 0}, 'wght' ${weight}, 'GRAD' ${grade}, 'opsz' ${opticalSize}`,
         },
         ...(Array.isArray(sx) ? sx : sx ? [sx] : []),
