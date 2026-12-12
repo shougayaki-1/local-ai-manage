@@ -592,7 +592,7 @@ test('Gate bindings reject every changed execution identifier and both worktree 
   gateValue(gate.bindV2Launch(intent));
   const committed = beginLaunch(execution, goodFacts, intent);
   const committedStore = new FakeExecutionStore([{ revision: 2, execution: committed }]);
-  assert.deepEqual(await gate.releaseV2ForLaunch(intent, store, 2, () => goodFacts),
+  assert.deepEqual(await gate.releaseV2ForLaunch(intent, store, 2, () => goodFacts, { kind: 'fresh', prompt: 'fixture' }),
     { ok: false, reason: 'domain_denied' });
   for (const patch of [
     { repositoryId: '102' }, { engine: 'v1' as LaunchIntent['engine'] }, { ownerEpoch: 'old' }, { gateRunId: 'other' },
@@ -600,9 +600,9 @@ test('Gate bindings reject every changed execution identifier and both worktree 
     { reservationId: id<'reservation'>(99) }, { workerId: id<'worker'>(99) }, { fence: 'old' },
     { worktree: { ...worktree, identity: 'other' } }, { worktree: { ...worktree, gitCommonDirIdentity: 'other' } },
   ]) {
-    assert.ok(!(await gate.releaseV2ForLaunch({ ...intent, ...patch }, committedStore, 2, () => goodFacts)).ok);
+    assert.ok(!(await gate.releaseV2ForLaunch({ ...intent, ...patch }, committedStore, 2, () => goodFacts, { kind: 'fresh', prompt: 'fixture' })).ok);
   }
-  assert.deepEqual(await gate.releaseV2ForLaunch(intent, committedStore, 2, () => ({ ...goodFacts, globallyPaused: true })),
+  assert.deepEqual(await gate.releaseV2ForLaunch(intent, committedStore, 2, () => ({ ...goodFacts, globallyPaused: true }), { kind: 'fresh', prompt: 'fixture' }),
     { ok: false, reason: 'domain_denied' });
   assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
   assert.equal(adapter.calls.length, 0);

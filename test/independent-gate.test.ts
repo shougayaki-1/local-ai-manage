@@ -11,7 +11,7 @@ import { clear, fixtureChecks, openLedger, v1 } from './fixtures/execution-owner
 import { launchBlock } from '../src/v2/authority.ts';
 import type { DispatchFacts } from '../src/v2/authority.ts';
 import { deferred, FakeAgentAdapter, FakeExecutionStore, fakeRun } from '../src/v2/fakes.ts';
-import { beginLaunch, markRunning, requeueTask, reserveTask } from '../src/v2/lifecycle.ts';
+import { beginLaunch, markRunning, recordAgentEvent, requeueTask, reserveTask } from '../src/v2/lifecycle.ts';
 import type { AgentEventHeader, Completion } from '../src/v2/lifecycle.ts';
 import { parseId } from '../src/v2/model.ts';
 import type {
@@ -245,7 +245,7 @@ test('Domain-only permit cannot spend an unbound Gate run', async t => {
   const f = ownedFixture(t);
   const { intent, execution, goodFacts, gate, store, audit } = f;
   await store.commit(1, { revision: 2, execution: beginLaunch(execution, goodFacts, intent) }, audit);
-  assert.deepEqual(await gate.releaseV2ForLaunch(intent, store, 2, () => goodFacts),
+  assert.deepEqual(await gate.releaseV2ForLaunch(intent, store, 2, () => goodFacts, { kind: 'fresh', prompt: 'fixture' }),
     { ok: false, reason: 'launch_binding' });
   assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
   assert.equal(f.adapter.calls.length, 0);
@@ -815,4 +815,127 @@ test('a second completion holds the Gate before clearance and blocks admission a
     assert.equal(Boolean(state.reviewRequired), cleared);
     assert.equal(state.run?.id, cleared ? undefined : f.intent.gateRunId);
   }
+});
+
+for (const order of ['together', 'exit-first', 'completion-first'] as const) {
+  test(`review5 retains both contradictory reports, ${order}`, async t => {
+    const f = ownedFixture(t);
+    const first = await domainRelease(f);
+    certify(f);
+    gateValue(await settleOwnedLaunch(f.deps, f.intent));
+    const later = complete({ kind: 'candidate', checkpointId }, 2);
+    if (order === 'exit-first') await submit(f, null, f.canceled);
+    if (order === 'completion-first') await submit(f, null, null, later);
+    await submit(f, null, f.canceled, later);
+    await submit(f, null, null, later);
+    const saved = (await f.store.readAttempt(f.intent))?.execution;
+    assert.ok(saved?.evidenceConflict);
+    assert.equal(await f.store.launchBlocked(f.intent), true);
+    assert.deepEqual(saved.exitReports, [f.exited, f.canceled]);
+    assert.deepEqual(saved.attempt.completion, first.attempt.completion);
+    assert.deepEqual(saved.events, [...first.events ?? [], later]);
+  });
+}
+
+test('review5 rejects a foreign session before handoff settlement', async t => {
+  const f = ownedFixture(t);
+  const { handoffFacts, store, input } = handoffFixture(f);
+  const deps = { ...f.deps, store, dispatchFacts: () => handoffFacts };
+  await startOwnedExecution(deps, f.intent, f.adapter, input, f.audit);
+  const initial = await store.read(taskId);
+  assert.ok(initial);
+  const running = markRunning(initial.execution, f.started);
+  const revision = initial.revision + 1;
+  await store.commit(initial.revision, { revision, execution: running }, f.audit);
+  const event = { ...header, kind: 'session', session: { ...savedSession, status: 'active' } } as const;
+  const foreign = { ...event, session: { ...event.session, taskId: id<'task'>(100) } };
+  assert.throws(() => recordAgentEvent(running, foreign, 102), /session_binding/);
+  const execution = { ...recordAgentEvent(running, event, 102), events: [foreign] };
+  const before = await store.readAttempt(f.intent);
+  const audit = store.events;
+  const accepted = await store.commit(revision, { revision: revision + 1, execution }, f.audit)
+    .then(() => true, () => false);
+  if (accepted) {
+    const output = { ...checkpoint, id: id<'checkpoint'>(77) };
+    const result = await reconcileOwnedLaunch(deps, f.intent, {
+      launch: null, completion: complete({ kind: 'candidate', checkpointId: output.id }, 2),
+      exit: f.exited, observedAt: 103, checkpoint: output,
+    }, f.audit);
+    certify(f);
+    const gate = await settleOwnedLaunch(deps, f.intent);
+    assert.fail(`CAS accepted foreign session, task=${result.task.status}, reservation=${result.reservation.status}, gateCleared=${gate.ok}`);
+  }
+  assert.deepEqual(await store.read(taskId), { revision, execution: running });
+  assert.deepEqual(await store.readAttempt(f.intent), before);
+  assert.deepEqual(store.events, audit);
+});
+
+test('the final Gate boundary requires a validated payload even on direct calls', async t => {
+  const f = ownedFixture(t);
+  gateValue(f.gate.bindV2Launch(f.intent));
+  const execution = beginLaunch(f.execution, f.goodFacts, f.intent);
+  await f.store.commit(1, { revision: 2, execution }, f.audit);
+  for (const input of [undefined, { kind: 'fresh', prompt: 1 }, { kind: 'fresh', prompt: 'x'.repeat(201) }]) {
+    assert.deepEqual(await f.gate.releaseV2ForLaunch(f.intent, f.store, 2, () => f.goodFacts, input as StartInput),
+      { ok: false, reason: 'domain_denied' });
+    assert.equal(gateValue(f.gate.launchState(f.intent)).run?.phase, 'reserved');
+  }
+});
+
+test('start and evidence use the intent and payload captured before waiting for admission', async t => {
+  const f = ownedFixture(t);
+  const binding = structuredClone(f.intent);
+  const start = f.start(f.adapter, binding);
+  Object.assign(binding, { fence: 'changed' });
+  Object.assign(binding.worktree, { identity: 'other' });
+  await start;
+  assert.deepEqual(f.adapter.calls[0]?.[1], f.intent);
+  const completion = complete({ kind: 'interrupted' });
+  const result = submit(f, f.started, f.exited, completion);
+  Object.assign(completion, { attemptId: id<'attempt'>(90) });
+  assert.equal((await result).reservation.status, 'released');
+});
+
+test('completion before Gate permission is retained without adoption or start, even before bind', async t => {
+  for (const bound of [false, true]) {
+    const f = ownedFixture(t);
+    await f.store.registerLaunchIntent(f.intent, 1, f.audit);
+    if (bound) gateValue(f.gate.bindV2Launch(f.intent));
+    const completion = complete({ kind: 'interrupted' });
+    const saved = await submit(f, null, null, completion);
+    assert.equal(saved.evidenceConflict, true);
+    assert.deepEqual(saved.events, [completion]);
+    assert.equal(saved.attempt.completion, null);
+    assert.equal(saved.reservation.status, 'reconciling');
+    await assert.rejects(f.start(), /manual_reconciliation/);
+    assert.equal(f.adapter.calls.length, 0);
+  }
+});
+
+test('recovery joins a valid handoff, then retains late progress without reverting the Task', async t => {
+  const f = ownedFixture(t);
+  const { handoffFacts, store, input } = handoffFixture(f);
+  const deps = { ...f.deps, store, dispatchFacts: () => handoffFacts };
+  await startOwnedExecution(deps, f.intent, f.adapter, input, f.audit);
+  const output = { ...checkpoint, id: id<'checkpoint'>(77) };
+  const event = { ...header, kind: 'session', session: { ...savedSession, status: 'active' } } as const;
+  const released = await reconcileOwnedLaunch(deps, f.intent, {
+    launch: f.started, events: [event], completion: complete({ kind: 'candidate', checkpointId: output.id }, 2),
+    exit: f.exited, observedAt: 103, checkpoint: output,
+  }, f.audit);
+  assert.equal(released.task.status, 'verifying');
+  assert.equal(released.task.sessionId, event.session.id);
+  certify(f);
+  gateValue(await settleOwnedLaunch(deps, f.intent));
+  const late = { ...header, kind: 'progress', sequence: 3, messageRef: 'late' } as const;
+  const submitLate = () => reconcileOwnedLaunch(deps, f.intent,
+    { launch: null, events: [late], completion: null, exit: null, observedAt: 104 }, f.audit);
+  await submitLate();
+  const prior = await store.readAttempt(f.intent);
+  await submitLate();
+  assert.deepEqual(await store.readAttempt(f.intent), prior);
+  assert.deepEqual(prior?.execution.events, [...released.events ?? [], late]);
+  assert.deepEqual((await store.read(taskId))?.execution, released);
+  assert.equal(await store.launchBlocked(f.intent), true);
+  assert.ok(gateValue(f.gate.status(f.intent.repositoryId)).reviewRequired);
 });

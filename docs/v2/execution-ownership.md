@@ -53,3 +53,13 @@ Worker Supervisor は、実行意図をキーに一度限りのプロセス起�
 同じ意図の起動証跡と不可逆な取消証跡が揃った場合、先着の証跡は保持したまま矛盾を記録する。Gate の枠が残っていれば矛盾した Attempt の解放を拒否する。枠が解放済みなら Gate receipt で過去の意図を照合し、repo の Pause と手動照合フラグを原因の LaunchIntent・監査とともに永続化する。その後、Attempt の履歴へ矛盾を CAS 保存する。記録途中で停止した場合は、Supervisor の永続 journal から同じ証跡を再提出し、両方の保存が確認できるまで未処理として扱う。
 
 手動照合フラグは現在の所有者・epoch にかかわらず、v1/v2 の新規予約・起動、Resume、移管を止める。既に起動した別 Attempt は通常どおり Drain し、その予約や Task を変更しない。解除前に人が矛盾した Run、実際のプロセスと外部副作用、フェンス、途中で開始済みの Run、両台帳の履歴を照合し、明示的に監査付きで決裁する。自動解除の遷移は設けない。
+
+### 受信と起動の境界
+
+[設計監査](execution-audit.md) の採用案を使う。Coordinator は admission を待つ前に LaunchIntent と入力を複製する。releaseV2ForLaunch は StartInput を必須とし、直接呼び出された場合も保存済み revision、現在の continuation と入力、起動条件を照合する。移管承認や保存済み claim がこの判断に代わることはない。
+
+reconcileOwnedLaunch は起動報告、順序付きの progress・session・quota、完了、終了をまとめて受け取れる。Supervisor は欠番を補ってから再提出する。未許可の実行報告は bind 前でも登録済みの同じ意図なら矛盾として残す。履歴への追加報告は Gate の解放後も同じ admission 内で処理し、先に両世代を保留する。履歴の CAS が失敗した場合も保留は解除せず、同じ証跡を再提出する。Gate と Domain をまたぐ失敗を一つの transaction で巻き戻せるとは仮定しない。
+
+本番の #25・#32 では、低水準の履歴 CAS を Adapter に公開せず、遅延報告もこの経路に限定する。両世代の起動前に未処理の Supervisor 記録と保留を照合する。#36 は解放済み Task の状態だけから起動を判断せず、過去の Attempt の矛盾と Gate 確認も参照する。
+
+2026-12-12 の検証では第5回の再現4件がすべて成功した。分離 HOME、checkout 外の一時領域、loopback・Unix socket の環境でアプリ272件、Engine 163件が成功し、失敗・skip は0件。typecheck、lint、build、git diff --check も成功した。テスト用の Codex コマンドは help だけを許可した。

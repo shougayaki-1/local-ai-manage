@@ -4,7 +4,16 @@ import { matchesExecution, sameLaunchIntent, validLaunchIntent } from "../launch
 import type { LaunchIntent } from "../launch-intent.ts";
 import { authorizeAgentStart } from "../lifecycle.ts";
 import type { Execution } from "../lifecycle.ts";
-import type { AttemptRelease, AuditEvent, ExecutionStore } from "../ports.ts";
+import type { RunSpec } from "../model.ts";
+import { snapshotStartInput, startInputMatches } from "../observations.ts";
+import type { AttemptRelease, AuditEvent, ExecutionStore, StartInput } from "../ports.ts";
+
+export function assertStartInput(spec: RunSpec, input: unknown, facts: DispatchFacts): void {
+  const { continuation } = facts;
+  const source = continuation.kind === "native_resume" ? continuation.session
+    : continuation.kind === "handoff" ? continuation.checkpoint : undefined;
+  if (!startInputMatches(spec, input, source)) throw new Error("domain_denied");
+}
 
 export type Engine = "v1" | "v2";
 export type Owner = Readonly<{ engine: Engine; epoch: string }>;
@@ -178,9 +187,12 @@ export class OwnershipGate {
 
   /** Read the committed Domain revision under the shared admission lane before spending the Gate permit. */
   async releaseV2ForLaunch(
-    intent: LaunchIntent, store: ExecutionStore, revision: number, dispatchFacts: (execution: Execution) => DispatchFacts,
+    intent: LaunchIntent, store: ExecutionStore, revision: number, dispatchFacts: () => DispatchFacts, input: StartInput,
   ): Promise<Result<Execution>> {
     const owner = { engine: intent.engine, epoch: intent.ownerEpoch };
+    const payload = snapshotStartInput(input);
+    if (!payload) return deny("domain_denied");
+    intent = structuredClone(intent);
     const [snapshot, blockedByHistory] = await Promise.all([store.read(intent.taskId), store.launchBlocked(intent)])
       .catch(() => [null, true] as const);
     if (!snapshot || snapshot.revision !== revision || blockedByHistory) return deny("domain_denied");
@@ -192,7 +204,9 @@ export class OwnershipGate {
         return deny("launch_binding");
       }
       try {
-        authorizeAgentStart(execution, dispatchFacts(execution));
+        const facts = dispatchFacts();
+        assertStartInput(execution.attempt.spec, payload, facts);
+        authorizeAgentStart(execution, facts);
       } catch {
         return deny("domain_denied");
       }
@@ -243,6 +257,7 @@ export class OwnershipGate {
     matchesRepository: (record: AttemptRelease) => boolean;
     audit: AuditEvent;
   }): Promise<Result<undefined>> {
+    intent = structuredClone(intent);
     if (!validLaunchIntent(intent)) return deny("launch_binding");
     return options.withAdmission(intent.repositoryId, async () => {
       const record = await options.store.readAttempt(intent).catch(() => null);

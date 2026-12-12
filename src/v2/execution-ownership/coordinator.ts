@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { DispatchFacts } from '../authority.ts';
 import { matchesExecution, sameLaunchIntent, validLaunchIntent } from '../launch-intent.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
-import { beginLaunch, recordUnpermittedLaunch, recoverLaunchReceipt, requireReconciliation, settleExecution } from '../lifecycle.ts';
-import type { Completion, Execution } from '../lifecycle.ts';
+import { beginLaunch, recordAgentEvent, recordUnpermittedLaunch, recoverLaunchReceipt, requireReconciliation, settleExecution } from '../lifecycle.ts';
+import type { AgentEvent, Completion, Execution } from '../lifecycle.ts';
 import { parseId } from '../model.ts';
 import type { Checkpoint, EpochMs, ExitReceipt, Id, LaunchReceipt, RunSpec } from '../model.ts';
-import { snapshotStartInput, startInputMatches } from '../observations.ts';
+import { snapshotStartInput } from '../observations.ts';
 import type { AgentRun, AuditEvent, ExecutionStore, StartInput } from '../ports.ts';
+import { assertStartInput } from './gate.ts';
 import type { OwnershipGate, RepositoryAdmission } from './gate.ts';
 
 export interface LaunchDependencies {
@@ -24,17 +25,11 @@ export interface OwnedAgentStarter {
   start(spec: RunSpec, intent: LaunchIntent, input: StartInput): Promise<AgentRun>;
 }
 
-function assertStartInput(spec: RunSpec, input: unknown, facts: DispatchFacts): void {
-  const { continuation } = facts;
-  const source = continuation.kind === 'native_resume' ? continuation.session
-    : continuation.kind === 'handoff' ? continuation.checkpoint : undefined;
-  if (!startInputMatches(spec, input, source)) throw new Error('domain_denied');
-}
-
 /** A successful Gate commit is a one-shot decision of this invocation. Never replay start on an uncertain response. */
 export async function startOwnedExecution(
   deps: LaunchDependencies, intent: LaunchIntent, adapter: OwnedAgentStarter, input: StartInput, audit: AuditEvent,
 ): Promise<AgentRun> {
+  intent = structuredClone(intent);
   if (!validLaunchIntent(intent)) throw new Error('launch_binding');
   const payload = snapshotStartInput(input);
   if (!payload) throw new Error('domain_denied');
@@ -64,11 +59,7 @@ export async function startOwnedExecution(
     const revision = snapshot.revision + 1;
     await deps.store.commit(snapshot.revision, { revision, execution }, audit);
 
-    const released = await deps.gate.releaseV2ForLaunch(intent, deps.store, revision, committed => {
-      const facts = deps.dispatchFacts(intent);
-      assertStartInput(committed.attempt.spec, payload, facts);
-      return facts;
-    });
+    const released = await deps.gate.releaseV2ForLaunch(intent, deps.store, revision, () => deps.dispatchFacts(intent), payload);
     if (!released.ok) throw new Error(released.reason);
 
     // Invoke before leaving admission. The Supervisor journals this exact intent and handles process acknowledgement.
@@ -81,6 +72,7 @@ export async function startOwnedExecution(
 
 export type ReconciliationEvidence = Readonly<{
   launch: LaunchReceipt | null;
+  events?: readonly Exclude<AgentEvent, Completion>[];
   completion: Completion | null;
   exit: ExitReceipt | null;
   observedAt: EpochMs;
@@ -97,6 +89,8 @@ function matchesReceipt(intent: LaunchIntent, receipt: LaunchReceipt | ExitRecei
 export async function reconcileOwnedLaunch(
   deps: LaunchDependencies, intent: LaunchIntent, evidence: ReconciliationEvidence, audit: AuditEvent,
 ): Promise<Execution> {
+  intent = structuredClone(intent);
+  evidence = structuredClone(evidence);
   if (!validLaunchIntent(intent) || !matchesReceipt(intent, evidence.launch) || !matchesReceipt(intent, evidence.exit)) {
     throw new Error('launch_binding');
   }
@@ -124,7 +118,7 @@ export async function reconcileOwnedLaunch(
     const permitted = cleared?.launchPermitted ?? active?.phase === 'released';
     const bound = current.launchIntent ? current : { ...current, launchIntent: intent };
     let execution = bound.reservation.status === 'released' ? bound : requireReconciliation(bound);
-    if (!permitted && (evidence.launch || evidence.exit?.kind === 'exit_confirmed')) {
+    if (!permitted && (evidence.launch || evidence.events?.length || evidence.completion || evidence.exit?.kind === 'exit_confirmed')) {
       execution = recordUnpermittedLaunch(execution, evidence.launch);
     } else if (evidence.launch) {
       execution = recoverLaunchReceipt(execution, evidence.launch);
@@ -134,6 +128,9 @@ export async function reconcileOwnedLaunch(
       if (evidence.exit?.kind !== 'never_started_confirmed') throw new Error('manual_reconciliation');
       const verified = deps.gate.verifyUnboundCancellation(intent);
       if (!verified.ok) throw new Error(verified.reason);
+    }
+    for (const event of evidence.events ?? []) {
+      execution = recordAgentEvent(execution, event, evidence.observedAt);
     }
     execution = settleExecution(execution, evidence.completion, evidence.exit, evidence.observedAt, evidence.checkpoint);
     if (execution === current) return execution;
@@ -154,6 +151,7 @@ export async function reconcileOwnedLaunch(
 
 /** Clear the Gate slot only after an independently committed Domain release. */
 export async function settleOwnedLaunch(deps: LaunchDependencies, intent: LaunchIntent, audit?: AuditEvent) {
+  intent = structuredClone(intent);
   if (!validLaunchIntent(intent)) throw new Error('launch_binding');
   const now = Date.now();
   return deps.gate.settleV2(intent, {
