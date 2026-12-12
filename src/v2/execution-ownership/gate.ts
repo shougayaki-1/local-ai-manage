@@ -88,7 +88,7 @@ const deny = (reason: Denial): Result<never> => ({ ok: false, reason });
 const opposite = (engine: Engine): Engine => engine === "v1" ? "v2" : "v1";
 const sameOwner = (a: Owner, b: Owner) => a.engine === b.engine && a.epoch === b.epoch;
 
-function valid(state: Ownership | null, repositoryId: string): state is Ownership {
+export function validOwnership(state: Ownership | null, repositoryId: string): state is Ownership {
   return !!state &&
     (state.owner?.engine === "v1" || state.owner?.engine === "v2") &&
     nonempty(state.owner.epoch) &&
@@ -405,7 +405,7 @@ export class OwnershipGate {
     try {
       return this.ledger.transaction(repo, entry => {
         const state = entry.read();
-        if (!valid(state, repo)) return deny("unknown_ownership");
+        if (!validOwnership(state, repo)) return deny("unknown_ownership");
         return action(state, (next, receipt, cleared) => entry.write(next, receipt, cleared), runId => entry.readCleared(runId));
       });
     } catch {
