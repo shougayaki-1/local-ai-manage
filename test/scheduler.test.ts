@@ -170,8 +170,8 @@ test('independent repositories overlap, keep one job per repo and drain all slot
  const pause=f.request('example--b','pause');assert.equal((await f.controller.apply(pause)).application?.status,'draining');
  a.resolve(outcome(10));await waitUntil(()=>{const active=scheduler.view().activeJobs??[];return active.length===1&&active[0]?.repositoryId==='example--b';});
  const saved=JSON.parse(await readFile(join(f.root,'controller/scheduler.json'),'utf8'));assert.deepEqual(saved.active,[{repositoryId:'example--b',issue:10}]);
- let closed=false;const closing=scheduler.close().then(()=>{closed=true;});await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(closed,false);
- b.resolve(outcome(10));await closing;assert.equal(f.controller.ack(pause.requestId)?.application?.status,'applied');assert.deepEqual(scheduler.view().activeJobs,[]);
+ let closed=false;const closing=scheduler.close().then(()=>{closed=true;});assert.equal(scheduler.view().status,'draining');await f.controller.dispatchGate(async()=>{});await new Promise<void>(resolve=>setImmediate(resolve));assert.equal(closed,false);assert.equal(scheduler.view().status,'draining');
+ b.resolve(outcome(10));await closing;assert.equal(closed,true);assert.equal(f.controller.ack(pause.requestId)?.application?.status,'applied');assert.deepEqual(scheduler.view().activeJobs,[]);
 });
 
 test('partial queue permits only individually verified candidates',async t=>{
