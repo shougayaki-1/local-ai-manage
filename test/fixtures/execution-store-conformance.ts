@@ -10,6 +10,7 @@ type Fixture = Readonly<{
   sameReservationOnOtherAttempt: Execution;
   running: Execution;
   released: Execution;
+  releasedWithoutIntent: Execution;
   contradictory: Execution;
   next: Execution;
   intent: LaunchIntent;
@@ -122,6 +123,17 @@ export function executionStoreConformance(
       assert.deepEqual(await store.readAttempt(intent), saved);
       assert.deepEqual(await store.read(taskId), { revision: 5, execution: next });
       assert.equal((await h.audit()).length, 3);
+    });
+
+    test('released unbound IDs remain allocated after the Task advances', async t => {
+      const h = await open([{ revision: 4, execution: fixture.releasedWithoutIntent }]);
+      t.after(() => h.close?.());
+      const { store } = h;
+      await store.commit(4, { revision: 5, execution: next }, audit);
+      await assert.rejects(store.commit(0, { revision: 1, execution: fixture.sameAttemptOnOtherTask }, audit));
+      await assert.rejects(store.commit(0, { revision: 1, execution: fixture.sameReservationOnOtherAttempt }, audit));
+      assert.deepEqual(await store.read(taskId), { revision: 5, execution: next });
+      assert.deepEqual(await h.audit(), [audit]);
     });
 
     test('lost responses expose complete commits and replay adds no audit', async t => {

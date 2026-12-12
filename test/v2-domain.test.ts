@@ -441,8 +441,10 @@ test('startup reconciliation accepts only the claimed reservation, worker, epoch
   assert.throws(() => markRunning(waiting, launch), /launch_receipt/);
   const otherRoute = { ...launch, effectiveRoute: { ...route, model: 'other' } };
   for (const conflict of [recoverLaunchReceipt(waiting, otherRoute), markRunning(beginLaunch(reserved(), facts), otherRoute)]) {
-    assert.strictEqual(recoverLaunchReceipt(conflict, launch), conflict);
-    assert.equal(settleExecution(conflict, candidate, exit, 102, checkpoint).reservation.status, 'reconciling');
+    const recorded = recoverLaunchReceipt(conflict, launch);
+    assert.deepEqual(recorded.launchReports, [otherRoute, launch]);
+    assert.strictEqual(recoverLaunchReceipt(recorded, launch), recorded);
+    assert.equal(settleExecution(recorded, candidate, exit, 102, checkpoint).reservation.status, 'reconciling');
   }
 });
 
@@ -709,6 +711,7 @@ executionStoreConformance('ExecutionStore conformance / Fake', {
   sameReservationOnOtherAttempt: allocateForStore(otherTask, id<'attempt'>(53), reservationId),
   running: progressedForStore,
   released: releasedForStore,
+  releasedWithoutIntent: settleExecution(running(), complete({ kind: 'interrupted' }), exit, 103),
   contradictory: contradictionForStore,
   next: allocateForStore(requeueTask(releasedForStore.task, 'human_recovery'), id<'attempt'>(53), id<'reservation'>(52)),
   intent: storeIntent,
