@@ -108,13 +108,9 @@ export class FakeExecutionStore implements ExecutionStore {
       const bound = { ...execution, launchIntent: intent };
       if (prior?.execution.reservation.status === 'released') {
         // Later evidence is committed against the history revision, independently of Task state.
-        if (!previous || !isDeepStrictEqual(bound.attempt, previous.execution.attempt)
-          || !isDeepStrictEqual(bound.reservation, previous.execution.reservation)
-          || !isDeepStrictEqual(bound.events, previous.execution.events)
-          || !isDeepStrictEqual(bound.launchReports, previous.execution.launchReports)
-          || !isDeepStrictEqual(bound.exitReports, previous.execution.exitReports)
-          || !isDeepStrictEqual(bound.exitEvidence, previous.execution.exitEvidence)
-          || bound.evidenceConflict !== previous.execution.evidenceConflict) throw new Error('attempt_released');
+        if (!previous || !isDeepStrictEqual({ ...bound, task: previous.execution.task }, previous.execution)) {
+          throw new Error('attempt_released');
+        }
       } else {
         if (prior?.execution.evidenceConflict && !execution.evidenceConflict) throw new Error('evidence_conflict');
         this.saveAttempt(bound, 'pending', event);
@@ -139,7 +135,10 @@ export class FakeExecutionStore implements ExecutionStore {
     if (prior.execution.reservation.status !== 'released' || next.reservation.status !== 'released'
       || (prior.gateRelease === 'confirmed' && gateRelease !== 'confirmed')
       || (prior.execution.evidenceConflict && !next.evidenceConflict)
-      || (prior.gateRelease === 'pending' && gateRelease === 'confirmed' && next.evidenceConflict)) {
+      || !isDeepStrictEqual(next.task, prior.execution.task)
+      || !isDeepStrictEqual(next.reservation, prior.execution.reservation)
+      || (prior.gateRelease === 'pending' && gateRelease === 'confirmed'
+        && (next.evidenceConflict || !isDeepStrictEqual(next, prior.execution)))) {
       throw new Error('attempt_release_transition');
     }
     this.saveAttempt({ ...next, launchIntent: intent }, gateRelease, event);

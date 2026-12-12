@@ -57,7 +57,8 @@ export function reserveTask(
 
 export function beginLaunch(execution: Execution, facts: DispatchFacts, launchIntent?: LaunchIntent): Execution {
   const { attempt, reservation } = execution;
-  requireState(attempt.status === 'reserved' && reservation.status === 'reserved', 'launch_already_claimed');
+  requireState(attempt.status === 'reserved' && reservation.status === 'reserved' && !execution.evidenceConflict,
+    'launch_already_claimed');
   requireLaunchFacts(execution, facts);
   if (launchIntent) {
     requireState(validLaunchIntent(launchIntent) && matchesExecution(launchIntent, execution), 'launch_binding');
@@ -76,7 +77,8 @@ function requireLaunchFacts(execution: Execution, facts: DispatchFacts): void {
 
 /** Supervisor invokes on the committed launching snapshot, immediately before the process side effect. */
 export function authorizeAgentStart(execution: Execution, facts: DispatchFacts): void {
-  requireState(execution.attempt.status === 'launching' && execution.reservation.status === 'launching',
+  requireState(execution.attempt.status === 'launching' && execution.reservation.status === 'launching'
+    && !execution.evidenceConflict,
     'launch_not_claimed');
   requireLaunchFacts(execution, facts);
 }
@@ -124,9 +126,11 @@ export function recordUnpermittedLaunch(execution: Execution, receipt: LaunchRec
 export function recoverLaunchReceipt(execution: Execution, receipt: LaunchReceipt): Execution {
   const { task, attempt, reservation } = execution;
   requireState(receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
-  if (execution.evidenceConflict && execution.exitEvidence?.kind !== 'never_started_confirmed') return execution;
+  const canceled = execution.exitEvidence?.kind === 'never_started_confirmed'
+    || execution.exitReports?.some(report => report.kind === 'never_started_confirmed');
+  if (execution.evidenceConflict && !canceled) return execution;
   const recorded = recordLaunchReport(execution, receipt);
-  if (execution.exitEvidence?.kind === 'never_started_confirmed') return conflictingEvidence(recorded);
+  if (canceled) return conflictingEvidence(recorded);
   if (attempt.effectiveRoute && sameRoute(attempt.effectiveRoute, receipt.effectiveRoute)) return recorded;
   requireState((task.status === 'reconcile_required' && attempt.status === 'reconcile_required'
     && reservation.status === 'reconciling' && execution.launchClaimed)
