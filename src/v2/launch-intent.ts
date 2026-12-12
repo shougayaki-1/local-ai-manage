@@ -12,7 +12,7 @@ export type LaunchIntent = ExecutionOwner & Readonly<{
 }>;
 
 export function validLaunchIntent(intent: LaunchIntent): boolean {
-  return intent.engine === 'v2' && /^[1-9][0-9]*$/.test(intent.repositoryId)
+  return !!intent && intent.engine === 'v2' && typeof intent.repositoryId === 'string' && /^[1-9][0-9]*$/.test(intent.repositoryId)
     && [intent.gateRunId, intent.taskId, intent.attemptId, intent.reservationId, intent.workerId,
       intent.ownerEpoch, intent.fence, intent.worktree?.identity, intent.worktree?.gitCommonDirIdentity]
       .every(value => typeof value === 'string' && value.length > 0);
