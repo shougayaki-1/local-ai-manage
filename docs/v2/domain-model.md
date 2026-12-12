@@ -30,9 +30,45 @@
 queued → reserved → running → verifying → approval_required → publishing → review → completed
              ↘ reconcile_required         ↑                   ↘ reconcile_required
 running / verifying → quota_wait / paused / blocked / failed → queued（許可された再試行）
-verifying → running（修復予算内）   verifying → publishing（必須承認が充足）
+verifying → reserved → running（修復予算内）   verifying → publishing（必須承認が充足）
 ```
 
 予約と Attempt 作成を同時に行い、終了証跡と資源解放も同時に記録する。失敗や中断後は新しい Attempt を作り、同一 session を再利用したかを記録する。Pause/Disable は dispatch 意図として保存し、稼働中の Attempt は終了または別操作で中断する。Review は Draft PR の確認済み実体がある場合。Completed はマージやプロジェクトで承認された完了条件の観測後。閉じた Issue だけで実装・検証完了にしない。
 
 API は安定 ID を返す。GUI 用の日本語 catalog で queued/reserved → 待機中、running/verifying/publishing → 実行中、quota_wait → 利用上限、paused → 一時停止、approval_required → 承認待ち、failed → 失敗、review → レビュー待ち、completed → 完了、blocked/reconcile_required → ブロック中、unknown → 不明とする。理由と時刻、予定再開と実復旧、unknown と unavailable は別フィールドにする。content_safety、copyright_filter、unknown_agent_error は利用枠待機に写像せず、要確認の理由と保全参照を返す。 [異常終了](agent-failures.md)
+
+## Issue #23 の TypeScript 契約
+
+公開面は `src/v2/model.ts`（データ）、`authority.ts`（操作の可否）、`lifecycle.ts`（純粋な状態遷移）、`observations.ts`（観測の受入）、`ports.ts`（依存境界）。`fakes.ts` は合成データで同じポートを検証する。既存の v1 entrypoint とファイル形式は維持する。
+
+| 境界 | 契約 |
+| --- | --- |
+| Task / Attempt | UUID は型によって区別し、保存後も同じ値で参照する。generation と Attempt 連番は別。予約で Attempt を新設し、修復は現在の Checkpoint に対する独立検証の失敗と残り予算を要求する |
+| Reservation | Task / Attempt / Worker / owner epoch / fence / Worktree / RunRoute に束縛する。予約時と、起動権取得を commit した後のプロセス開始直前に Pause/Disable と現在の事実を確認する。期限切れや終了不明は照合待ち。予約、状態更新、イベントは保存成功後に投影する |
+| Session / Checkpoint | Native Resume は保存 Session ID、プロファイル世代、namespace、同一 Worktree と実測された対応が必須。Handoff は明示許可、現在の sealed Checkpoint と新しい Attempt / Session を要求する。保存参照や差分の一致を確認する |
+| Approval | 一件ごとに Project / Issue / Task / policy revision、操作、カテゴリと不変の差分または Issue digest を持つ。E2E は現行 Issue digest と scope digest を追加する。actor、出典、有効期限のある付与だけを照合。現在の対象差分を開始・公開の境界で再確認する |
+| Agent / Provider / AuthProfile / Account | 承認済みルート、実測 Capability、Provider、登録主体・課金 scope と実効認証を照合する。機能は対象ルート、版、証拠の有効期限に束縛する |
+| Quota Pool / Machine Capacity | 現行 topology の全共有枠が利用可能であることを要求する。リセット時刻を過ぎても再観測する。ホスト単位のローカル枠の初期値は 1。モデル Digest と実効コンテキスト長、ローカル限定の確認を要求する |
+| AgentError / ExecutionOutcome | 構造化されルート内の Pool を特定できる信号だけが Quota 待機につながる。Safety/Copyright、Unknown、課金、認証、コンテキスト、機械過負荷は個別に保持する。未照合の完了は予約を保持する |
+| 独立検証と公開 | Adapter の明示的な候補結果と Supervisor の実終了により検証へ進む。独立検証の合格結果と現在の Checkpoint・差分・承認を公開直前に照合する。Draft PR / マージは独立した外部証跡を記録する |
+
+ExecutionStore は aggregate revision に対する CAS と監査イベントを一括で commit する境界。Fake Store は commit 中と失敗時に古い状態を返す。SQLite の transaction、outbox、関連エンティティの一意制約は #25。Supervisor は #32 で信頼済み起動・終了証跡の発行と隔離を担い、Scheduler は #36 で原子的な資源予約と起動直前の Pause/Disable 再確認を担う。
+
+Agent Adapter は対象ルートの Capability・認証主体・Quota を観測し、versioned RunSpec と Supervisor の owner 情報で呼び出す。開始前に許可された payload の種類・保存参照・サイズを照合する。Adapter の progress は需要駆動で読み、完了 Promise は明示的に解決する。Adapter のキャンセル応答は要求受理を記録し、Supervisor の終了証跡で枠を解放する。Adapter へ DB writer、公開用認証、別 Account の認証を渡さない。
+
+イベントの sequence は Attempt 内で連続。受信済み sequence の再送は副作用を重複させず、欠落は照合対象。発生時刻と観測時刻を別々に受け取り、明示的な Fake Clock で境界を検証する。Quota も同一 topology の古い sequence を棄却する。再開や安全停止の解除は、信頼済み親経路が現行の policy と必要な人間判断を確認したうえで行う。
+
+## 検証記録（2026-12-12 JST）
+
+PR #22 の最終設計コミット `d4bd0a3` は typecheck / lint / build / diff-check と既存 322 件（アプリ 159、Worker 163）に合格し、`51c9aff` で `develop/v2` に統合した。
+
+Issue #23 の検証はマージ後の専用 worktree で実施。Node 24.12.0、合成データ、分離した HOME を使用。
+
+| チェック | 結果 |
+| --- | --- |
+| `npm run typecheck`、`npm run lint`、`npm run build` | 成功 |
+| `node --experimental-strip-types --test test/v2-domain.test.ts` | 16 / 16。v1 の保存承認との境界比較を含む |
+| `npm test` | アプリ 175 / 175（上記 16 件を含む）、Worker 163 / 163。失敗・skip 0 |
+| `git diff --check` / `git diff --cached --check` | 成功 |
+
+既知の Scheduler・Telemetry の固定待機は #39、Producer バンドル・子プロセステストの負荷依存は #40。本検証で両者の失敗は再現しなかった。両修正の差分はこの実装の範囲外。#41・#42 の実行時課題は [最終設計レビュー](final-design-review.md) と各 Issue の受入条件を参照。
