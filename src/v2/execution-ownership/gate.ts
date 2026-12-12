@@ -181,8 +181,9 @@ export class OwnershipGate {
     intent: LaunchIntent, store: ExecutionStore, revision: number, dispatchFacts: (execution: Execution) => DispatchFacts,
   ): Promise<Result<Execution>> {
     const owner = { engine: intent.engine, epoch: intent.ownerEpoch };
-    const snapshot = await store.read(intent.taskId).catch(() => null);
-    if (!snapshot || snapshot.revision !== revision) return deny("domain_denied");
+    const [snapshot, blockedByHistory] = await Promise.all([store.read(intent.taskId), store.launchBlocked(intent)])
+      .catch(() => [null, true] as const);
+    if (!snapshot || snapshot.revision !== revision || blockedByHistory) return deny("domain_denied");
     const { execution } = snapshot;
     return this.admit(intent.repositoryId, owner, (state, write) => {
       if (state.run?.id !== intent.gateRunId || state.run.phase !== "reserved") return deny("stale_run");
