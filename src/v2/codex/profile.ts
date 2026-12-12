@@ -23,7 +23,7 @@ export function validateProfile(profile: Profile, route: RunRoute) {
   const { agent, account, auth } = profile;
   const { backend } = route;
   check(agent.kind === 'codex' && agent.id === route.agentId && agent.availability === 'available'
-    && agent.adapterVersion === 'codex-v2.1' && agent.protocolVersion === '0.172.0' && agent.binaryIdentity
+    && agent.adapterVersion === 'codex-v2.2' && agent.protocolVersion === '0.172.0' && agent.binaryIdentity
     && account.providerId === route.providerId && account.ownership === 'verified'
     && account.subject && account.billingScope && profile.loginSessionId
     && auth.status === 'authorized' && auth.agentId === agent.id && auth.accountId === account.id

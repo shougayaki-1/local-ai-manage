@@ -51,13 +51,13 @@ const launch: LaunchReceipt = { ...owner, kind: 'started', effectiveRoute: route
 
 const capability: Capability = {
   id: id<'capability'>(14), revision: 2, evidenceRef: 'check', route, status: 'supported', evidence: 'runtime',
-  operation: 'execute', adapterVersion: 'codex-v2.1', protocolVersion: '0.172.0', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
+  operation: 'execute', adapterVersion: 'codex-v2.2', protocolVersion: '0.172.0', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
 };
 const quota: QuotaObservation = { poolId, topologyRevision: 1, sequence: 1, observedAt: 90, validUntil: 150, status: 'available' };
 const facts = { now: 100, globallyPaused: false, projectPaused: false, projectEnabled: true, ownerEpoch: 'boot', workerId, machineId,
   approvedRoute: route, observedDiff: diff, observedWorktree: worktree, requiredApprovals: [], approvals: [],
   agent: { id: agentId, revision: 1, kind: 'codex', availability: 'available',
-    adapterVersion: 'codex-v2.1', protocolVersion: '0.172.0', binaryIdentity: 'binary' },
+    adapterVersion: 'codex-v2.2', protocolVersion: '0.172.0', binaryIdentity: 'binary' },
   provider: { id: providerId, kind: 'remote', enabled: true, revision: 1 },
   capabilities: [capability], continuation: { kind: 'fresh' }, backend: { kind: 'remote',
     account: { id: accountId, providerId, revision: 1, subject: 'synthetic-subject', billingScope: 'plan', ownership: 'verified' },
@@ -79,7 +79,10 @@ const capabilities = (['execute', 'native_resume', 'steer', 'cancel'] as const)
   .map(operation => ({ ...capability, operation }));
 const cwd = '/fixture/worktree';
 const home = '/fixture/' + profileId + '/1';
-const thread = { id: native, cwd, ephemeral: false, modelProvider: 'openai', status: { type: 'idle' } };
+const sandbox = { type: 'workspaceWrite', networkAccess: false, writableRoots: [],
+  excludeTmpdirEnvVar: true, excludeSlashTmp: true };
+const empty = { items: [], itemsView: 'notLoaded', error: null };
+const thread = { id: native, model: route.model, reasoningEffort: route.effort, environments: null, cwd, ephemeral: false, modelProvider: 'openai', status: { type: 'idle' } };
 const limits = { accountId: 'plan', ordinaryUsageAllowed: false,
   rateLimits: { limitId: 'codex', primary: { windowDurationMins: 300, usedPercent: 100, resetsAt: 500 },
     rateLimitReachedType: null } };
@@ -92,9 +95,9 @@ const responses: Record<string, unknown> = {
     nextCursor: null },
   'account/rateLimits/read': limits,
   'thread/read': { thread },
-  'thread/start': { cwd, thread, modelProvider: 'openai', model: route.model, reasoningEffort: route.effort,
-    sandbox: { type: 'workspaceWrite', networkAccess: false }, approvalPolicy: 'never', serviceTier: null },
-  'turn/start': { turn: { id: 't', status: 'inProgress' } },
+  'thread/start': { runtimeWorkspaceRoots: [cwd], activePermissionProfile: null, cwd, thread, modelProvider: 'openai', model: route.model, reasoningEffort: route.effort,
+    sandbox, approvalPolicy: 'never', serviceTier: null },
+  'turn/start': { turn: { ...empty, id: 't', status: 'inProgress' } },
   'turn/interrupt': {}, 'turn/steer': { turnId: 't' },
 };
 responses['thread/resume'] = responses['thread/start'];
@@ -113,7 +116,7 @@ function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, u
       const out = stdout;
       const stdin = new Writable({ write(chunk, _, done) {
         if (actual.argv[0] === 'exec') {
-          out.end(readFileSync(new URL('./fixtures/codex-exec.jsonl', import.meta.url)));
+          out.end(String(overrides.jsonl ?? transcript));
           done();
           return;
         }
@@ -122,8 +125,9 @@ function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, u
         const { method, id } = request;
         if (method !== 'initialized') {
           const result = { ...responses, ...overrides }[method];
-          if (result === 'lost') out.end();
-          else {
+          if (method === 'turn/start' && typeof overrides.wire === 'function') overrides.wire(out, { id, result }, stdin);
+          else if (result === 'lost') out.end();
+          else if (result !== 'silent') {
             out.write(JSON.stringify({ id, result }) + '\n');
             if (method === 'turn/start') send('turn/started', { threadId: native, ...result as object });
           }
@@ -135,7 +139,7 @@ function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, u
   };
   const continuation = kind === 'native_resume' ? { kind, session: saved }
     : kind === 'handoff' ? { kind, checkpoint: cp, authorized: true as const } : { kind };
-  const current: RunSpec = { ...spec, intent: kind === 'native_resume' ? { kind, sessionId }
+  const current: RunSpec = { ...spec, stage: overrides.plan ? 'plan' : spec.stage, intent: kind === 'native_resume' ? { kind, sessionId }
     : kind === 'handoff' ? { kind, checkpointId: cp.id } : { kind } };
   const task = { ...queued, sessionId: kind === 'native_resume' ? sessionId : null,
     checkpointId: kind === 'handoff' ? cp.id : null };
@@ -154,10 +158,11 @@ function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, u
     start: () => adapter.start(current, owner, input) };
 }
 
+const transcript = readFileSync(new URL('./fixtures/codex-exec.jsonl', import.meta.url), 'utf8');
 const target = { threadId: native, turnId: 't' };
-const final = { ...target, item: { type: 'agentMessage', id: 'a', phase: 'final_answer',
+const final = { ...target, item: { type: 'agentMessage', moderation: null, id: 'a', phase: 'final_answer',
   text: '{"status":"completed","safe_to_open_pr":true}' } };
-const complete = { threadId: native, turn: { id: 't', status: 'completed', error: null } };
+const complete = { threadId: native, turn: { ...empty, id: 't', status: 'completed', error: null } };
 
 for (const mode of ['fresh', 'native_resume', 'handoff'] as const) {
   test('Codex ' + mode + ' binds Session, replays gaps and feeds the common reducer', async () => {
@@ -234,7 +239,7 @@ test('Codex controls bind owner and expected turn, interrupt ACK is not terminat
   await assert.rejects(f.adapter.steer(owner, 'x', 'no'));
   await f.adapter.steer(owner, f.adapter.currentTurn(owner), 'continue');
   await f.adapter.cancel(owner);
-  f.send('turn/completed', { threadId: native, turn: { id: 't', status: 'interrupted', error: null } });
+  f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'interrupted', error: null } });
   assert.equal((await run.completion)?.outcome.kind, 'interrupted');
 });
 
@@ -258,7 +263,7 @@ test('Codex structured failure only, no diagnostic text or rerouting', async () 
     other: 'unknown_agent_error', usageLimitExceeded: 'quota_limited', rateLimitExceeded: 'unknown_agent_error' })) {
     const f = fixture();
     const run = await f.start();
-    f.send('turn/completed', { threadId: native, turn: { id: 't', status: 'failed',
+    f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'failed',
       error: { codexErrorInfo: code, message: 'secret quota exceeded' } } });
     const outcome = (await run.completion)?.outcome;
     assert.ok(outcome?.kind === 'failed' && outcome.error.kind === kind);
@@ -294,7 +299,7 @@ test('Codex rejects profile generation, login subject and billing scope changes'
 
 test('Codex rejects changed model, permissions and conflicting duplicates before candidate', async () => {
   const settings = { cwd, modelProvider: 'openai', model: route.model, effort: route.effort,
-    approvalPolicy: 'never', serviceTier: null, sandboxPolicy: { type: 'workspaceWrite', networkAccess: false } };
+    approvalPolicy: 'never', serviceTier: null, sandboxPolicy: sandbox, activePermissionProfile: null, environments: null };
   for (const change of [{ model: 'other' }, { sandboxPolicy: { type: 'dangerFullAccess' } }, null]) {
     const f = fixture();
     const run = await f.start();
@@ -313,8 +318,203 @@ test('Codex no inferred quota recovery or reset, and mixed safety cannot trigger
   assert.ok(q?.status === 'limited' && q.resetsAt === null);
   const run = await f.start();
   f.send('error', { ...target, willRetry: false, error: { codexErrorInfo: 'cyberPolicy' } });
-  f.send('turn/completed', { threadId: native, turn: { id: 't', status: 'failed',
+  f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'failed',
     error: { codexErrorInfo: 'usageLimitExceeded' } } });
   const outcome = (await run.completion)?.outcome;
   assert.ok(outcome?.kind === 'failed' && outcome.error.kind === 'unknown_agent_error');
+});
+
+type Fixture = ReturnType<typeof fixture>;
+type Run = Awaited<ReturnType<Fixture['start']>>;
+
+async function settle(f: Fixture, run: Run, accepted = false) {
+  const completion = await run.completion;
+  let state = markRunning(f.execution, launch);
+  for await (const event of run.events) state = recordAgentEvent(state, event, 100);
+  state = settleExecution(state, completion, { ...owner, kind: 'exit_confirmed' }, 100,
+    { ...cp, id: checkpointId, attemptId });
+  assert.equal(completion?.outcome.kind === 'candidate', accepted);
+  assert.equal(state.task.status, accepted ? 'verifying' : 'reconcile_required');
+  assert.equal(state.reservation.status, accepted ? 'released' : 'reconciling');
+}
+
+const stop = { ...final.item, id: 'b', text: '{"status":"needs_human","safe_to_open_pr":false}' };
+const block = { moderated: true, display: { mode: 'block', version: 1, reason: { kind: 'cyber' } } };
+const invalid = [
+  { phase: 'partial_answer' }, { phase: 'commentary' }, { phase: null }, { phase: 'unknown' },
+  { moderation: block }, { moderation: { moderated: false, display: { mode: 'hide' } } },
+  { text: '{"status":"needs_human","status":"completed","safe_to_open_pr":true}' },
+  { text: '{"status":"completed","safe_to_open_pr":false,"safe_to_open_\\u0070r":true}' },
+  { text: '{"status":"completed","safe_to_open_pr":1}' }, { text: '{"status":"completed"}' },
+  { text: '{"status":"completed","safe_to_open_pr":true,"extra":null}' }, { text: 1 },
+];
+
+test('Codex never settles a partial, ambiguous, moderated or overwritten report as success', async () => {
+  const partial = { ...final.item, phase: 'partial_answer' };
+  for (const items of [...invalid.map(change => [{ ...final.item, ...change }]),
+    [stop, final.item], [stop, partial], [{ ...stop, phase: 'commentary' }, final.item],
+    [{ ...stop, phase: 'partial_answer' }, final.item], [final.item, stop]]) {
+    const f = fixture();
+    const run = await f.start();
+    for (const item of items) f.send('item/completed', { ...target, item });
+    f.send('turn/completed', { ...complete, turn: { ...complete.turn, itemsView: 'full', items } });
+    await settle(f, run);
+  }
+});
+
+test('Codex full snapshots must agree with completed messages including identity and moderation', async () => {
+  for (const items of [[], [stop], [final.item, final.item], [{ ...final.item, moderation: block }],
+    [{ ...final.item, text: stop.text }], [{ ...final.item, phase: 'partial_answer' }], [final.item]]) {
+    const f = fixture();
+    const run = await f.start();
+    f.send('item/completed', final);
+    f.send('turn/completed', { ...complete, turn: { ...complete.turn, itemsView: 'full', items } });
+    await settle(f, run, items.length === 1 && items[0] === final.item);
+  }
+});
+
+test('Codex exec checks reports, item replays, updates and finite transcript boundaries', async () => {
+  const rows = transcript.trim().split('\n');
+  const message = JSON.parse(rows[3]!);
+  for (const change of invalid) {
+    const lines = [...rows];
+    lines[3] = JSON.stringify({ ...message, item: { ...message.item, ...change } });
+    const f = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
+    await settle(f, await f.start());
+    assert.deepEqual(f.calls.map(c => c.purpose), ['preflight', 'execute']);
+  }
+  for (const type of ['item.started', 'item.updated', 'item.completed']) {
+    const lines = [...rows];
+    lines.splice(3, 0, JSON.stringify({ type, item: { ...message.item, text: stop.text } }));
+    const f = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
+    await settle(f, await f.start());
+  }
+  for (const trailing of [true, false]) {
+    const lines = [...rows];
+    lines.splice(trailing ? 5 : 3, 0, rows[3]!);
+    const f = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
+    await settle(f, await f.start(), !trailing);
+  }
+});
+
+test('Codex advisory notifications are not execution evidence, authority changes invalidate the run', async () => {
+  for (const [method, params, ok] of [
+    ['thread/goal/updated', { threadId: native, turnId: null, goal: { threadId: native } }, true],
+    ['future/status', { turnId: null }, true],
+    ['account/updated', { reason: 'workspaceRoutingReady', authMode: 'chatgpt' }, true],
+    ['account/updated', { reason: 'unknown', authMode: 'chatgpt' }, false],
+    ['thread/environment/connected', { threadId: native, environmentId: 'remote' }, false],
+    ['guardianWarning', { threadId: native }, false], ['turn/moderationMetadata', target, false],
+    ['model/rerouted', target, false], ['modelProvider/authRecoveryStarted', {}, false],
+    ['error', { ...target, willRetry: true, error: { codexErrorInfo: 'bioPolicy' } }, false],
+  ] as const) {
+    const f = fixture();
+    const run = await f.start();
+    f.send(method, params);
+    f.send('item/completed', { ...target, item: { ...final.item, id: 'x', phase: 'commentary', text: 'progress' } });
+    f.send('item/completed', final);
+    f.send('turn/completed', complete);
+    await settle(f, run, ok);
+  }
+});
+
+test('Codex checks workspace boundaries on start, resume, settings and plan', async () => {
+  const start = responses['thread/start'] as object;
+  for (const change of [{ writableRoots: [cwd, '/elsewhere'] }, { writableRoots: undefined },
+    { excludeTmpdirEnvVar: false }, { excludeSlashTmp: false }, { networkAccess: true }]) {
+    const unsafe = { ...sandbox, ...change };
+    for (const kind of ['fresh', 'native_resume'] as const) {
+      const f = fixture(kind, { [kind === 'fresh' ? 'thread/start' : 'thread/resume']: { ...start, sandbox: unsafe } });
+      await assert.rejects(f.start());
+      assert.ok(!f.requests.some(r => r.method === 'turn/start'));
+    }
+    const f = fixture();
+    const run = await f.start();
+    f.send('thread/settings/updated', { threadId: native, threadSettings: {
+      ...start, effort: route.effort, environments: null, sandboxPolicy: unsafe } });
+    f.send('item/completed', final);
+    f.send('turn/completed', complete);
+    await settle(f, run);
+  }
+  for (const change of [{ runtimeWorkspaceRoots: ['/other'] }, { activePermissionProfile: { id: ':danger-full-access' } },
+    { thread: { ...thread, model: 'other' } }, { thread: { ...thread, environments: [
+      { environmentId: 'local', cwd, runtimeWorkspaceRoots: ['/other'] }] } }]) {
+    await assert.rejects(fixture('fresh', { 'thread/start': { ...start, ...change } }).start());
+  }
+  await assert.rejects(fixture('fresh', { plan: true }).start());
+  const f = fixture('fresh', { plan: true, 'thread/start': { ...start, sandbox: { type: 'readOnly', networkAccess: false } } });
+  const run = await f.start();
+  f.send('item/completed', final);
+  f.send('turn/completed', complete);
+  await settle(f, run, true);
+});
+
+test('Codex stdin loss around response resolution closes completion and all readers', { timeout: 2000 }, async () => {
+  for (const delay of [1, 2, 3, 4]) {
+    const f = fixture('fresh', { wire(out: PassThrough, response: object, stdin: Writable) {
+      out.write(JSON.stringify(response) + '\n');
+      let n = delay;
+      const cut = () => {
+        if (n-- > 0) queueMicrotask(cut);
+        else { stdin.emit('error', new Error('broken')); out.end(); }
+      };
+      out.once('readable', () => queueMicrotask(cut));
+    } });
+    const run = await f.start().catch((e: Error) => { assert.match(e.message, /response_lost/); });
+    if (run) await settle(f, run);
+    await assert.rejects(f.start());
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('Codex turn notifications on either side of response, duplicates and EOF', async () => {
+  for (const mode of ['before', 'after', 'repeat', 'eof', 'bad', 'wrong']) {
+    const f = fixture('fresh', { wire(out: PassThrough, response: { id: number; result: object }) {
+      const frames = [{ method: 'turn/started', params: { threadId: native, ...response.result } },
+        { method: 'item/completed', params: final }, { method: 'turn/completed', params: complete }];
+      const batch = mode === 'before' ? [...frames, response] : mode === 'eof' ? [response]
+        : mode === 'wrong' ? [{ ...response, id: response.id + 1 }, ...frames]
+        : mode === 'repeat' ? [response, response, ...frames] : [response, ...frames];
+      const lines = batch.map(frame => JSON.stringify(frame));
+      if (mode === 'bad') lines.splice(1, 0, '{"id":0,"id":1}');
+      out.end(lines.join('\n') + '\n');
+    } });
+    if (mode === 'wrong') await assert.rejects(f.start(), /response_lost/);
+    else await settle(f, await f.start(), !['eof', 'bad'].includes(mode));
+  }
+});
+
+test('Codex safety or human stop cannot become quota-only failure', async () => {
+  for (const item of [stop, { ...final.item, moderation: block }]) {
+    const f = fixture();
+    const run = await f.start();
+    f.send('item/completed', { ...target, item });
+    f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'failed',
+      error: { codexErrorInfo: 'usageLimitExceeded' } } });
+    const outcome = (await run.completion)?.outcome;
+    assert.ok(outcome?.kind === 'failed' && outcome.error.kind === 'unknown_agent_error');
+  }
+});
+
+test('Codex RPC timeout during launch or control never permits another launch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const launchLost = fixture('fresh', { wire() { queueMicrotask(() => t.mock.timers.tick(15_000)); } });
+  await assert.rejects(launchLost.start(), /response_lost/);
+  await assert.rejects(launchLost.start());
+  assert.equal(launchLost.calls.length, 1);
+  const f = fixture('fresh', { 'turn/steer': 'silent' });
+  const run = await f.start();
+  const control = f.adapter.steer(owner, 't', 'more');
+  t.mock.timers.tick(15_000);
+  await assert.rejects(control, /response_lost/);
+  await settle(f, run);
+});
+
+test('Codex invalid control ACK invalidates the channel', async () => {
+  for (const steer of [true, false]) {
+    const f = fixture('fresh', { 'turn/steer': { turnId: 'other' }, 'turn/interrupt': { ok: true } });
+    const run = await f.start();
+    await assert.rejects(steer ? f.adapter.steer(owner, 't', 'more') : f.adapter.cancel(owner));
+    await settle(f, run);
+  }
 });

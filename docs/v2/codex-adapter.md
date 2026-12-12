@@ -1,6 +1,6 @@
 # Codex Adapter（#28）
 
-[CodexAdapter](../../src/v2/codex/adapter.ts) は [AgentAdapter](../../src/v2/ports.ts) を実装する。対象は codex-cli 0.172.0、Adapter 版は `codex-v2.1`。v1 Worker と運用設定には接続していない。
+[CodexAdapter](../../src/v2/codex/adapter.ts) は [AgentAdapter](../../src/v2/ports.ts) を実装する。対象は codex-cli 0.172.0、Adapter 版は `codex-v2.2`。v1 Worker と運用設定には接続していない。
 
 ## 対応表
 
@@ -38,3 +38,38 @@ QuotaObservation は Pool 単位で、連番は Host が供給する。観測の
 ## 合成試験
 
 `node --test test/v2-codex.test.ts` でインメモリの双方向 stdio と [固定 JSONL](../../test/fixtures/codex-exec.jsonl) を使用する。実アカウントの記録は含まない。通常実行、継続、所有者・認証・実効設定の変更、エラー、切断、欠番と重複を [共通 Reducer](../../src/v2/lifecycle.ts) の受理条件に照らして検証する。
+
+## 0.172.0 再監査と採用した設計
+
+基準は PR #47 の fd052d8。通常版と experimental 版の生成型で ServerNotification、Turn、ThreadItem、MessagePhase、SandboxPolicy、ThreadStartResponse、ThreadResumeResponse、ThreadSettings を照合した。空の一時 HOME で実 CLI の initialize と thread/start までを確認した。ローカル環境の ID は local、指定した runtimeWorkspaceRoots は cwd 1件、writableRoots は空、両方の一時領域の除外は true だった。turn/start は合成専用。CLI 更新時は両生成型、非対話 JSONL、設定と通知の差分を再評価し、新しい Adapter 版で実測する。旧版の Capability は流用しない。
+
+| 境界 | 採用条件と理由 | 回帰試験の観点 |
+| --- | --- | --- |
+| stdio / RPC | UTF-8 の改行フレームと内側の結果 JSON の双方で、エスケープを復号した同名キーを拒否。RPC は保留中の ID と応答を対応付け、同一応答の再送のみ許す。切断は一度だけ解決する Promise に保存する。後から購読しても EOF、stdin エラー、タイムアウトを取りこぼさない。 | 応答前後の通知、一括受信、同一応答、誤 ID、壊れたフレーム、マイクロタスク境界での切断、起動と操作のタイムアウト |
+| Thread | 通信元を専用 pipe に限定。保存した ID、cwd、provider、永続性、判明したモデルと強度、ローカル環境を照合。実行直前に主体を再確認する。 | 別 Session、作成者、Worktree、認証世代、課金先、実効モデル、無効な操作 ACK |
+| 権限 | start / resume と settings 更新を同じ関数で検査。plan は readOnly、実装と repair は workspaceWrite。ネットワーク禁止、後者では TMPDIR と /tmp を両方除外する。追加 root、環境別 root、runtimeWorkspaceRoots の各要素は照合済み cwd だけ。独自の権限プロファイルは許可しない。 | 起動前と実行中の別 root、必須値欠落、一時領域、ネットワーク、別環境、plan の正負対照 |
+| 通知 | turn は threadId と turn.id、item と error は threadId と turnId、delta はさらに itemId を照合。goal、hook などの補助通知や未知の通知からは証跡を作らない。認証変更、reroute、環境切断、Guardian、解釈できない turn/moderationMetadata では停止。workspaceRoutingReady は同じ ChatGPT 主体の経路準備に限定。 | nullable turnId、別 turn、変更通知、再試行付き Safety と quota の混在 |
+| Item | 最後の文字列で上書きすると停止報告を失う。ID ごとの開始・完了のダイジェスト、回答順、最終回答の ID・phase・本文・moderation と停止の有無を保持。full は時刻を除き全件を照合し、summary でも提示された回答の矛盾を拒否。notLoaded は空配列を要求する。 | 同一再送、ID 衝突、欠落・余分な回答、本文・phase・moderation の変更 |
+| App Server 完了 | 一意の final_answer と turn/completed が必要。commentary、partial_answer、null phase、delta は単独で完了できない。moderation は null または moderated=false かつ display=null に限定。非同期配信や質問付き回答、構造化された停止報告から成功に戻さない。 | 変形した最終回答を exit_confirmed と sealed Checkpoint 付きで Reducer に投入 |
+| exec 完了 | 同じ Item・結果判定を使う。phase のない agent_message は末尾の構造化回答だけを採用する。turn.completed の後に正常な EOF を要求し、後続フレームを拒否する。phase や moderation の欠落時に元の状態を JSONL から復元することはできない。これらの保証が必要な経路は App Server を使う。 | 同一 ID の異なる完了、更新中の停止、明示的な partial、重複キー、終端後の追記 |
+
+### 独立試験の再現
+
+原本と既存ログを変更せず、コピーで修正前の両ログと同一の結果を確認した。修正後はコピーの Adapter 版と合成の正常応答に生成型の必須項目を補った。旧 fixture のままでは権限確認で停止し、回答処理まで到達しない。攻撃入力とイベント順序は維持した。再実行可能な試験は test/v2-codex.test.ts にある。
+
+| 入力 | fd052d8 | 修正後 |
+| --- | --- | --- |
+| partial のみ、不正 phase、moderation block、停止後の成功・部分回答、重複 status、full 矛盾、exec 同一 ID 衝突 | 全て verifying、予約解放 | 全て reconcile_required、予約維持 |
+| 正常回答、応答の前後に通知、同一 RPC 応答の再送 | verifying | verifying |
+| goal 更新で turnId が null | reconcile_required | verifying |
+| 起動応答と切断の間隔を 3 通りに変更 | 2 番目で両読者が 16 秒後も未終端 | 応答喪失または completion=null と events 終端。再起動なし |
+| 別 writableRoot | verifying | turn/start 前に拒否 |
+
+### PR #49 との統合受入条件
+
+[ProcessHost と SupervisorJournal の契約](https://github.com/shougayaki-1/local-ai-manage/blob/80a92792e0dc02d742fdba0a313e1a4f93e3d3b6/src/v2/supervisor/ports.ts) を参照。今回の CodexHost は統合用の境界であり、実 Worker の実装は含まない。
+
+1. ProcessHost.spawn は admission 内で一度だけ spent を確定した Supervisor から呼ぶ。PID 等の commit 後に activate する。CodexHost.connect の purpose=execute はこの Worker の既存の専用 pipe を一度だけ取得する。owner、spec とプロセスの実測値が一致し、実効 Route を照合した AgentRun を WorkerHandle.acknowledged で返す。再接続や応答喪失時の再 spawn は禁止する。
+2. observe は予約を持たない観測、preflight は exec と同じ owner に束縛した補助観測。いずれにも実行用 pipe、起動権、プロンプトを渡さない。補助プロセスを inventory と回収対象に含める。exec は主体、課金先、included_only、実効モデルと sandbox を確認から実行まで固定し、実測できない場合は無効にする。親の環境、Keychain、Git や設定経由の逸脱、ファイルシステムとネットワークの実際の隔離は Host 側で独立検証する。
+3. consume と watch を並行して開始する。RPC 応答待ち以外の無通信期限とプロセス回収は Host が管理し、停止時は必ず pipe の EOF またはエラーを届ける。Agent の完了と WorkerHandle.exited、子孫停止・外部副作用の照合は個別に記録する。切断、取消 ACK、Agent 完了のいずれでも予約を解放しない。
+4. session、progress、complete、起動と終了の各証跡を一意な delivery ID で journal に追記する。反映と Gate 確認後だけ ACK し、未反映は pending から個別に再送する。complete の先着、欠番、ACK 喪失、owner 移管、journal 書込失敗と再起動を障害注入で検証する。Adapter の replay は同じ実行のメモリ内に限る。再起動後は履歴と認証済みの復旧元で照合し、永続化前に失った証跡は推測せず unresolved のまま保留する。

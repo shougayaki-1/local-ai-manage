@@ -1,3 +1,4 @@
+import { effective, validateThread } from './permissions.ts';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { isAbsolute, resolve, basename, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -25,6 +26,7 @@ type Binding = {
 };
 
 export type Invocation = {
+  purpose: 'observe' | 'preflight' | 'execute';
   argv: string[];
   env: { CODEX_HOME: string };
   binaryIdentity: string;
@@ -51,6 +53,8 @@ export type CodexHost = Clock & {
 
 const policy = ['-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"',
   '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=false',
+  '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
+  '-c', 'sandbox_workspace_write.writable_roots=[]',
   '-c', 'shell_environment_policy.inherit="none"'];
 const operations = ['execute', 'native_resume', 'steer', 'cancel'] as const;
 const inputText = (text: string) => [{ type: 'text', text, text_elements: [] }];
@@ -73,7 +77,8 @@ export class CodexAdapter implements AgentAdapter {
   private async pipes(route: RunRoute, owner: ExecutionOwner | null, argv: string[], schema?: typeof outputSchema) {
     const { agent, home } = this.profile;
     const { loginSessionId, account } = this.profile;
-    const request: Invocation = { argv,
+    const purpose = !owner ? 'observe' : this.binding!.transport === 'exec' && !schema ? 'preflight' : 'execute';
+    const request: Invocation = { purpose, argv,
       isolation: { loginSessionId, subject: account.subject, billingScope: account.billingScope, includedOnly: true }, env: { CODEX_HOME: home }, binaryIdentity: agent.binaryIdentity,
       version: agent.protocolVersion, route, owner, spec: owner ? this.binding!.execution.attempt.spec : null,
       cwd: owner ? this.binding!.cwd : home, ...(schema && { schema }) };
@@ -91,7 +96,7 @@ export class CodexAdapter implements AgentAdapter {
         clientInfo: { name: 'local_ai_manage', version: '0.1.0' }, capabilities: { experimentalApi: true },
       });
       check(hello.codexHome === this.profile.home && typeof hello.userAgent === 'string'
-        && /\/0\.172\.0(?:\s|$)/.test(hello.userAgent), 'codex_version');
+        && /^[^\s/]+\/0\.172\.0(?:\s|$)/.test(hello.userAgent), 'codex_version');
       rpc.send({ method: 'initialized' });
       const verified = await identity(rpc, this.profile);
       return { rpc, verified };
@@ -218,7 +223,8 @@ export class CodexAdapter implements AgentAdapter {
       check(effort && (await catalog(rpc)).get(model)?.includes(effort), 'codex_model');
       if (session.nativeId) {
         const saved = object((await rpc.request('thread/read', { threadId: session.nativeId, includeTurns: false })).thread);
-        check(['notLoaded', 'idle'].includes(String(object(saved.status).type)) && saved.id === session.nativeId && saved.cwd === cwd && saved.modelProvider === 'openai', 'codex_session');
+        validateThread(saved, spec, cwd);
+        check(['notLoaded', 'idle'].includes(token(object(saved.status).type)) && saved.id === session.nativeId, 'codex_session');
       }
       await identity(rpc, this.profile);
       this.ready(spec);
@@ -226,7 +232,7 @@ export class CodexAdapter implements AgentAdapter {
       if (transport === 'exec') {
         rpc.close();
         const path = this.binding.schemaPath;
-        check(path && isAbsolute(path) && resolve(path) === path && !path.startsWith(cwd + '/'));
+        check(path && isAbsolute(path) && resolve(path) === path && path !== cwd && !path.startsWith(cwd + '/'));
         const args = ['exec', '--json', '--output-schema', path, ...policy,
           '-c', 'sandbox_mode=' + JSON.stringify(sandbox), '-c', 'model=' + JSON.stringify(model),
           '-c', 'model_reasoning_effort=' + JSON.stringify(effort),
@@ -235,10 +241,10 @@ export class CodexAdapter implements AgentAdapter {
         this.ready(spec);
         const controller = new AbortController();
         const lost = () => turn.evidence.finish();
-        pipes.stdin.once('error', lost);
-        void readLines(pipes, frame => turn.exec(frame), controller.signal).then(lost, lost);
-        void run.completion.then(() => { controller.abort(); pipes.stdin.off('error', lost); });
-        pipes.stdin.end(prompt);
+        pipes.stdin.on('error', lost);
+        void readLines(pipes, frame => turn.exec(frame), controller.signal).then(() => turn.execEof()).catch(lost);
+        void run.completion.then(() => { controller.abort(); });
+        try { pipes.stdin.end(prompt); } catch { lost(); }
         return run;
       }
       // Notifications may precede the matching response. Do not accept a turn before requesting one.
@@ -249,14 +255,13 @@ export class CodexAdapter implements AgentAdapter {
         early.push([method, params]);
       };
       const result = await rpc.request(session.nativeId ? 'thread/resume' : 'thread/start', {
-        ...(session.nativeId && { threadId: session.nativeId }), cwd, model, modelProvider: 'openai',
+        ...(session.nativeId && { threadId: session.nativeId }), cwd, runtimeWorkspaceRoots: [cwd], model, modelProvider: 'openai',
         approvalPolicy: 'never', sandbox, config: { model_reasoning_effort: effort },
       });
       const thread = object(result.thread);
-      check(result.cwd === cwd && thread.cwd === cwd && thread.modelProvider === 'openai' && result.model === model && result.modelProvider === 'openai'
-        && result.reasoningEffort === effort && result.approvalPolicy === 'never' && result.serviceTier === null
-        && object(result.sandbox).type === (spec.stage === 'plan' ? 'readOnly' : 'workspaceWrite')
-        && object(result.sandbox).networkAccess === false && thread.ephemeral === false, 'codex_effective_route');
+      effective(result, spec, cwd, true);
+      validateThread(thread, spec, cwd);
+      check(object(thread.status).type === 'idle', 'codex_session');
       turn.bind(thread.id);
       const threadId = token(thread.id);
       for (const [method, params] of early.splice(0)) turn.receive(method, params);
@@ -266,13 +271,16 @@ export class CodexAdapter implements AgentAdapter {
       requestedTurn = true;
       const reply = await rpc.request('turn/start', { threadId, input: inputText(prompt), model, effort, outputSchema });
       const started = object(reply.turn);
-      check(started.status === 'inProgress');
+      check(started.status === 'inProgress' && started.error === null && Array.isArray(started.items)
+        && !started.items.length && ['full', 'notLoaded', 'summary'].includes(token(started.itemsView)));
       turn.turnId = token(started.id);
       this.active = { rpc, owner, threadId, turn };
-      rpc.disconnected = () => turn.evidence.finish();
+      void rpc.closed.then(() => turn.evidence.finish());
       void run.completion.then(() => { this.active = undefined; rpc.close(); });
       rpc.notification = (method, params) => turn.receive(method, params);
-      for (const [method, params] of early) turn.receive(method, params);
+      try {
+        for (const [method, params] of early) turn.receive(method, params);
+      } catch { rpc.close(); }
       return run;
     } catch (error) { rpc.close(); throw error; }
   }
@@ -288,7 +296,10 @@ export class CodexAdapter implements AgentAdapter {
       && typeof input === 'string' && Buffer.byteLength(input) <= this.binding!.execution.attempt.spec.maxInputBytes);
     this.requireProof(this.binding!.execution.attempt.spec, 'steer');
     const reply = await active.rpc.request('turn/steer', { threadId: active.threadId, expectedTurnId, input: inputText(input) });
-    check(reply.turnId === expectedTurnId);
+    if (reply.turnId !== expectedTurnId) {
+      active.rpc.close();
+      throw new Error('codex_steer');
+    }
   }
 
   async cancel(owner: ExecutionOwner) {
@@ -296,6 +307,9 @@ export class CodexAdapter implements AgentAdapter {
     check(active && equal(active.owner, owner));
     this.requireProof(this.binding!.execution.attempt.spec, 'cancel');
     const ack = await active.rpc.request('turn/interrupt', { threadId: active.threadId, turnId: active.turn.turnId });
-    check(Object.keys(ack).length === 0);
+    if (Object.keys(ack).length) {
+      active.rpc.close();
+      throw new Error('codex_interrupt');
+    }
   }
 }

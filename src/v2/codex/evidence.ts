@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { Items } from './items.ts';
+import { effective, validateThread } from './permissions.ts';
 import type { AgentEvent, Completion } from '../lifecycle.ts';
 import type { AgentError, ExecutionOutcome, Id, RunSpec, Session } from '../model.ts';
 import { parseId } from '../model.ts';
@@ -73,6 +74,11 @@ export const outputSchema = {
     safe_to_open_pr: { type: 'boolean' } },
 };
 
+function diagnostic(value: unknown) {
+  const error = object(value);
+  return error.misalignment == null ? error.codexErrorInfo : 'misalignmentPolicyViolation';
+}
+
 function signal(info: unknown, spec: RunSpec): AgentSignal | undefined {
   const evidence = 'structured';
   switch (info) {
@@ -107,10 +113,10 @@ export class Turn {
   private checkpoint: Id<'checkpoint'>;
   private clock: Clock;
   private errors: unknown[] = [];
-  private result: unknown;
+  private items = new Items();
+  private execEnd?: string;
   private started = false;
   private thread = '';
-  private seen = new Map<string, string>();
   readonly evidence: Evidence;
   turnId = '';
 
@@ -135,7 +141,7 @@ export class Turn {
   }
 
   private failure(): AgentError {
-    const signals = this.errors.map(info => signal(info, this.spec));
+    const signals = this.items.hasStop ? [] : this.errors.map(info => signal(info, this.spec));
     return classifyAgentError(signals.every(s => s !== undefined) ? signals : [],
       'codex/turn-failed', this.spec, this.clock.now());
   }
@@ -144,70 +150,61 @@ export class Turn {
     check(this.started);
     if (status === 'failed') return this.evidence.finish({ kind: 'failed', error: this.failure() });
     if (status === 'interrupted') return this.evidence.finish({ kind: 'interrupted' });
-    check(status === 'completed' && !this.errors.length && typeof this.result === 'string');
-    let result: Obj;
-    try { result = object(JSON.parse(this.result)); } catch { throw new Error('codex_result'); }
-    check(Object.keys(result).length === 2 && typeof result.safe_to_open_pr === 'boolean');
-    this.evidence.finish(result.status === 'completed' && result.safe_to_open_pr
+    check(status === 'completed' && !this.errors.length);
+    this.evidence.finish(this.items.candidate()
       ? { kind: 'candidate', checkpointId: this.checkpoint } : { kind: 'unknown' });
   }
 
   receive(method: string, params: Obj) {
-    if ('threadId' in params) check(params.threadId === this.thread);
-    if ('turnId' in params) check(params.turnId === this.turnId);
     if (method === 'thread/started') {
       const thread = object(params.thread);
-      check(thread.id === this.thread && thread.cwd === this.cwd && thread.modelProvider === 'openai');
+      check(thread.id === this.thread);
+      validateThread(thread, this.spec, this.cwd);
+      return;
+    }
+    if (method === 'thread/environment/connected') {
+      check(params.threadId === this.thread && params.environmentId === 'local');
       return;
     }
     if (method === 'thread/settings/updated') {
-      const settings = object(params.threadSettings);
-      const sandbox = object(settings.sandboxPolicy);
-      check(params.threadId === this.thread && settings.cwd === this.cwd && settings.modelProvider === 'openai'
-        && settings.model === this.spec.route.model && settings.effort === this.spec.route.effort
-        && settings.serviceTier === null && settings.approvalPolicy === 'never'
-        && sandbox.type === (this.spec.stage === 'plan' ? 'readOnly' : 'workspaceWrite')
-        && sandbox.networkAccess === false);
+      check(params.threadId === this.thread);
+      effective(object(params.threadSettings), this.spec, this.cwd, false);
       return;
     }
-    if (!['turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta', 'error'].includes(method)) return;
     check(this.thread && params.threadId === this.thread && this.turnId);
     if (method.startsWith('turn/')) {
       const turn = object(params.turn);
-      check(turn.id === this.turnId);
+      check(turn.id === this.turnId && (!('turnId' in params) || params.turnId === this.turnId));
+      this.items.reconcile(turn);
       if (method === 'turn/started') {
-        check(turn.status === 'inProgress');
+        check(turn.status === 'inProgress' && turn.error === null);
         this.started = true;
         return;
       }
-      if (turn.status === 'failed') this.errors.push(object(turn.error).codexErrorInfo);
+      if (turn.status === 'failed') this.errors.push(diagnostic(turn.error));
       else check(turn.error === null);
       return this.complete(turn.status);
     }
     check(this.started && params.turnId === this.turnId);
     if (method === 'error') {
-      if (params.willRetry !== true) this.errors.push(object(params.error).codexErrorInfo);
+      const info = diagnostic(params.error);
+      check(typeof params.willRetry === 'boolean');
+      if (!params.willRetry || signal(info, this.spec)?.kind !== 'network_error') this.errors.push(info);
       check(this.errors.length < 32);
-    } else if (method !== 'item/agentMessage/delta') {
-      const item = object(params.item);
-      const key = method + '/' + token(item.id);
-      const digest = createHash('sha256').update(JSON.stringify(item)).digest('hex');
-      if (this.seen.get(key) === digest) return;
-      check(!this.seen.has(key));
-      this.seen.set(key, digest);
-      if (method === 'item/completed' && item.type === 'agentMessage' && item.phase !== 'commentary') this.result = item.text;
-    } else {
+    } else if (method === 'item/agentMessage/delta') {
       check(typeof params.delta === 'string');
-      const key = method + '/' + token(params.itemId);
-      if (this.seen.has(key)) return;
-      this.seen.set(key, '');
+      if (!this.items.delta(token(params.itemId))) return;
+    } else {
+      check(method === 'item/started' || method === 'item/completed');
+      if (!this.items.record(object(params.item), method === 'item/started' ? 'start' : 'end')) return;
     }
     this.progress(method);
   }
 
   exec(frame: Obj) {
-    check(!('attemptId' in frame || 'sequence' in frame));
+    check(!this.execEnd && !('attemptId' in frame || 'sequence' in frame || 'turnId' in frame || 'turn_id' in frame));
     const type = token(frame.type);
+    check(!('threadId' in frame) && (type === 'turn.failed' || frame.error == null));
     if (type === 'thread.started') return this.bind(frame.thread_id);
     check(this.thread && (!('thread_id' in frame) || frame.thread_id === this.thread));
     if (type === 'turn.started') {
@@ -216,14 +213,21 @@ export class Turn {
       return;
     }
     check(this.started);
-    if (type === 'turn.failed') return this.complete('failed');
-    if (type === 'turn.completed') return this.complete('completed');
+    if (type === 'turn.failed' || type === 'turn.completed') {
+      this.execEnd = type === 'turn.failed' ? 'failed' : 'completed';
+      return;
+    }
     if (type === 'error') this.errors.push(null);
     else {
       check(['item.started', 'item.updated', 'item.completed'].includes(type));
-      const item = object(frame.item);
-      if (type === 'item.completed' && item.type === 'agent_message') this.result = item.text;
+      const stage = type === 'item.started' ? 'start' : type === 'item.updated' ? 'update' : 'end';
+      if (!this.items.record(object(frame.item), stage, true)) return;
     }
     this.progress(type);
+  }
+
+  // Single-turn exec has a finite transcript. Reject trailing data before committing.
+  execEof() {
+    this.complete(this.execEnd);
   }
 }

@@ -1,3 +1,4 @@
+import { uniqueJson } from './json.ts';
 import type { Readable, Writable } from 'node:stream';
 import { createHash } from 'node:crypto';
 
@@ -19,10 +20,11 @@ export function token(value: unknown) {
 }
 
 // A pipe is dedicated to one supervisor binding. Never destroy or end its process streams.
-const consumed = new WeakSet<Readable>();
-export function claimPipes({ stdout }: Pipes) {
-  check(!consumed.has(stdout) && !stdout.destroyed && !stdout.readableEncoding, 'codex_pipe_reused');
+const consumed = new WeakSet<Readable | Writable>();
+export function claimPipes({ stdin, stdout }: Pipes) {
+  check(!consumed.has(stdin) && stdin.writable && !consumed.has(stdout) && stdout.readable && !stdout.readableEncoding, 'codex_pipe_reused');
   consumed.add(stdout);
+  consumed.add(stdin);
 }
 
 export async function readLines({ stdout }: Pipes, receive: (frame: Obj) => void, signal: AbortSignal) {
@@ -39,7 +41,7 @@ export async function readLines({ stdout }: Pipes, receive: (frame: Obj) => void
       for (const part of parts) {
         if (signal.aborted) return;
         check(part.length <= 4_194_304);
-        receive(object(JSON.parse(part)));
+        receive(object(uniqueJson(part)));
         // Let the request continuation bind IDs before the next notification.
         await Promise.resolve();
       }
@@ -50,44 +52,56 @@ export async function readLines({ stdout }: Pipes, receive: (frame: Obj) => void
   }
 }
 
+// Only these notifications carry evidence or authority for this dedicated connection.
+// Ignore advisory traffic before it can consume the early-notification buffer.
+const tracked = new Set(['thread/started', 'thread/settings/updated', 'thread/environment/connected',
+  'turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta', 'error']);
+
+const invalidating = new Set(['model/rerouted', 'account/login/completed', 'account/gatewayOAuth/changed',
+  'modelProvider/authRecoveryStarted', 'modelProvider/authRecoveryCompleted', 'thread/reverted', 'thread/deleted',
+  'thread/closed', 'thread/archived', 'guardianWarning', 'autoApprovalReview/strictReviewRequired',
+  'item/autoApprovalReview/started', 'item/autoApprovalReview/completed', 'thread/environment/disconnected',
+  'turn/moderationMetadata']);
+
 export class Rpc {
   private pipes: Pipes;
   private next = 0;
   private pending = new Map<number, { resolve: (value: Obj) => void; reject: (error: Error) => void }>();
   private seen = new Map<number, string>();
   private controller = new AbortController();
-  notification: (method: string, params: Obj) => void = method => {
-    check(!/^(thread|turn|item)\//.test(method) && method !== 'error');
-  };
-  disconnected = () => {};
+  notification: (method: string, params: Obj) => void = () => { throw new Error('codex_unbound'); };
+  private end!: () => void;
+  readonly closed = new Promise<void>(resolve => { this.end = resolve; });
 
   constructor(pipes: Pipes) {
     this.pipes = pipes;
     pipes.stdin.on('error', this.close);
+    pipes.stdin.once('close', this.close);
     void readLines(pipes, frame => this.receive(frame), this.controller.signal).then(this.close, this.close);
   }
 
   close = () => {
     if (this.controller.signal.aborted) return;
     this.controller.abort();
-    this.pipes.stdin.off('error', this.close);
+    // Leave the idempotent error handler installed for late EPIPE on these dedicated pipes.
     for (const request of this.pending.values()) request.reject(new Error('codex_response_lost'));
     this.pending.clear();
-    this.disconnected();
+    this.end();
   };
 
   private receive(frame: Obj) {
     check(!('attemptId' in frame) && !('sequence' in frame) && !('jsonrpc' in frame));
     if ('method' in frame) {
       check(typeof frame.method === 'string' && !('id' in frame || 'result' in frame || 'error' in frame));
-      check(frame.method !== 'model/rerouted');
+      check(!invalidating.has(frame.method));
       const params = object(frame.params);
       check(!('attemptId' in params) && !('sequence' in params));
       if (frame.method === 'account/updated') {
         check(params.reason === 'workspaceRoutingReady' && params.authMode === 'chatgpt');
         return;
       }
-      this.notification(frame.method, params);
+      if (frame.method === 'thread/status/changed') check(object(params.status).type !== 'systemError');
+      if (tracked.has(frame.method)) this.notification(frame.method, params);
       return;
     }
     const id = frame.id;
