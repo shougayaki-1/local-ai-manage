@@ -57,6 +57,9 @@ export class Items {
       check(!entry[stage] && !entry.end);
       entry[stage] = hash;
     } else check(!entry.end);
+    // A new action after the report could change the work it describes.
+    // Only identical replays (handled above) may follow the final message.
+    check(!this.answer);
     if (!message) return true;
 
     const { text, moderation } = item;
@@ -68,7 +71,7 @@ export class Items {
       if (info.moderated !== false || info.display !== null) this.blocked = true;
     }
     if (item.delivery != null || item.questions != null) this.blocked = true;
-    check(typeof text === 'string' && !this.answer);
+    check(typeof text === 'string');
     const structured = text.trimStart().startsWith('{');
     if (stage === 'end') {
       this.messages.push(id);

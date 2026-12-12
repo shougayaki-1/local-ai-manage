@@ -518,3 +518,16 @@ test('Codex invalid control ACK invalidates the channel', async () => {
     await settle(f, run);
   }
 });
+
+test('Codex a tool action after the final report invalidates both transports', async () => {
+  const f = fixture();
+  const run = await f.start();
+  f.send('item/completed', final);
+  f.send('item/started', { ...target, item: { id: 'late', type: 'fileChange' } });
+  f.send('turn/completed', complete);
+  await settle(f, run);
+  const lines = transcript.trim().split('\n');
+  lines.splice(4, 0, JSON.stringify({ type: 'item.started', item: { id: 'late', type: 'command_execution' } }));
+  const exec = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
+  await settle(exec, await exec.start());
+});
