@@ -1,7 +1,10 @@
+import { isDeepStrictEqual } from 'node:util';
 import { isTimestamp } from './authority.ts';
-import type { AgentEvent, Completion } from './lifecycle.ts';
+import { matchesExecution, sameLaunchIntent, validLaunchIntent } from './launch-intent.ts';
+import type { LaunchIntent } from './launch-intent.ts';
+import type { AgentEvent, Completion, Execution } from './lifecycle.ts';
 import type { AccountIdentity, Capability, Checkpoint, EpochMs, Id, QuotaObservation, Revision, Verification } from './model.ts';
-import type { AgentAdapter, AgentRun, AuditEvent, Clock, ExecutionSnapshot, ExecutionStore, Verifier } from './ports.ts';
+import type { AgentAdapter, AgentRun, AttemptRelease, AuditEvent, Clock, ExecutionSnapshot, ExecutionStore, Verifier } from './ports.ts';
 
 export class FakeClock implements Clock {
   private time: EpochMs;
@@ -29,32 +32,139 @@ export function deferred<Value>() {
 
 export class FakeExecutionStore implements ExecutionStore {
   private readonly snapshots = new Map<Id<'task'>, ExecutionSnapshot>();
+  private readonly attempts = new Map<Id<'attempt'>, AttemptRelease>();
   private readonly audit: AuditEvent[] = [];
   beforeCommit?: () => Promise<void>;
   afterCommit?: () => Promise<void>;
+  beforeAttemptCommit?: () => Promise<void>;
+  afterAttemptCommit?: () => Promise<void>;
 
   constructor(initial: readonly ExecutionSnapshot[] = []) {
-    for (const snapshot of initial) this.snapshots.set(snapshot.execution.task.id, structuredClone(snapshot));
+    for (const snapshot of structuredClone(initial)) {
+      const { execution } = snapshot;
+      this.snapshots.set(execution.task.id, snapshot);
+      if (execution.launchIntent) {
+        const intent = execution.launchIntent;
+        this.assertIntent(intent, execution);
+        this.attempts.set(intent.attemptId, { intent, execution, revision: 0, gateRelease: 'pending', audit: [] });
+      }
+    }
   }
 
   async read(taskId: Id<'task'>): Promise<ExecutionSnapshot | null> {
     return structuredClone(this.snapshots.get(taskId) ?? null);
   }
 
+  async readAttempt(intent: LaunchIntent): Promise<AttemptRelease | null> {
+    const record = this.attempts.get(intent.attemptId);
+    return record && sameLaunchIntent(record.intent, intent) ? structuredClone(record) : null;
+  }
+
+  async launchBlocked(intent: LaunchIntent): Promise<boolean> {
+    return [...this.attempts.values()].some(record => record.intent.repositoryId === intent.repositoryId
+      && (record.execution.evidenceConflict || record.gateRelease === 'pending'
+        && (record.execution.reservation.status === 'released' || !sameLaunchIntent(record.intent, intent))));
+  }
+
   get events(): readonly AuditEvent[] {
     return structuredClone(this.audit);
   }
 
+  async registerLaunchIntent(intent: LaunchIntent, expectedTaskRevision: Revision, audit: AuditEvent): Promise<void> {
+    const binding = structuredClone(intent);
+    const event = structuredClone(audit);
+    await this.beforeAttemptCommit?.();
+    const snapshot = this.snapshots.get(binding.taskId);
+    if (!snapshot || snapshot.revision !== expectedTaskRevision) throw new Error('revision_conflict');
+    this.assertIntent(binding, snapshot.execution);
+    const prior = this.attempts.get(binding.attemptId);
+    if (prior) return;
+    if (snapshot.execution.reservation.status !== 'reserved') throw new Error('launch_binding');
+    this.saveAttempt({ ...snapshot.execution, launchIntent: binding }, 'pending', event);
+    this.audit.push(event);
+    await this.afterAttemptCommit?.();
+  }
+
   async commit(expectedRevision: Revision, value: ExecutionSnapshot, audit: AuditEvent): Promise<void> {
     const proposed = structuredClone(value);
-    const record = structuredClone(audit);
+    const event = structuredClone(audit);
     await this.beforeCommit?.();
-    const taskId = proposed.execution.task.id;
-    const current = this.snapshots.get(taskId)?.revision ?? 0;
+    const { execution } = proposed;
+    const taskId = execution.task.id;
+    const previous = this.snapshots.get(taskId);
+    const current = previous?.revision ?? 0;
     if (current !== expectedRevision || proposed.revision !== current + 1) throw new Error('revision_conflict');
+
+    const prior = this.attempts.get(execution.attempt.id);
+    const previousId = previous?.execution.attempt.id;
+    if (previousId && previousId !== execution.attempt.id && this.attempts.has(previousId)
+      && previous?.execution.reservation.status !== 'released') throw new Error('attempt_reserved');
+    if (prior && previousId !== execution.attempt.id) throw new Error('attempt_reuse');
+
+    const intent = execution.launchIntent ?? prior?.intent;
+    if (intent) {
+      this.assertIntent(intent, execution);
+      if (!execution.launchIntent && execution.reservation.status !== 'reserved') throw new Error('launch_binding');
+      const bound = { ...execution, launchIntent: intent };
+      if (prior?.execution.reservation.status === 'released') {
+        // Later evidence is committed against the history revision, independently of Task state.
+        if (!previous || !isDeepStrictEqual(bound.attempt, previous.execution.attempt)
+          || !isDeepStrictEqual(bound.reservation, previous.execution.reservation)
+          || !isDeepStrictEqual(bound.events, previous.execution.events)
+          || !isDeepStrictEqual(bound.launchReports, previous.execution.launchReports)
+          || !isDeepStrictEqual(bound.exitReports, previous.execution.exitReports)
+          || !isDeepStrictEqual(bound.exitEvidence, previous.execution.exitEvidence)
+          || bound.evidenceConflict !== previous.execution.evidenceConflict) throw new Error('attempt_released');
+      } else {
+        if (prior?.execution.evidenceConflict && !execution.evidenceConflict) throw new Error('evidence_conflict');
+        this.saveAttempt(bound, 'pending', event);
+      }
+    }
     this.snapshots.set(taskId, proposed);
-    this.audit.push(record);
+    this.audit.push(event);
     await this.afterCommit?.();
+  }
+
+  async commitReleasedAttempt(
+    expectedRevision: Revision, execution: Execution, gateRelease: AttemptRelease['gateRelease'], audit: AuditEvent,
+  ): Promise<void> {
+    const next = structuredClone(execution);
+    const event = structuredClone(audit);
+    await this.beforeAttemptCommit?.();
+    const intent = next.launchIntent;
+    const prior = this.attempts.get(next.attempt.id);
+    if (!prior || prior.revision !== expectedRevision) throw new Error('revision_conflict');
+    if (!intent) throw new Error('launch_binding');
+    this.assertIntent(intent, next);
+    if (prior.execution.reservation.status !== 'released' || next.reservation.status !== 'released'
+      || (prior.gateRelease === 'confirmed' && gateRelease !== 'confirmed')
+      || (prior.execution.evidenceConflict && !next.evidenceConflict)
+      || (prior.gateRelease === 'pending' && gateRelease === 'confirmed' && next.evidenceConflict)) {
+      throw new Error('attempt_release_transition');
+    }
+    this.saveAttempt({ ...next, launchIntent: intent }, gateRelease, event);
+    this.audit.push(event);
+    await this.afterAttemptCommit?.();
+  }
+
+  private assertIntent(intent: LaunchIntent, execution: Execution): void {
+    const prior = this.attempts.get(intent.attemptId);
+    if (!validLaunchIntent(intent) || !matchesExecution(intent, execution)
+      || (prior && !sameLaunchIntent(prior.intent, intent))
+      || (execution.launchIntent && !sameLaunchIntent(execution.launchIntent, intent))
+      || [...this.attempts.values()].some(record => record.intent.repositoryId === intent.repositoryId
+        && record.intent.gateRunId === intent.gateRunId && record.intent.attemptId !== intent.attemptId)) {
+      throw new Error('launch_binding');
+    }
+  }
+
+  private saveAttempt(execution: Execution & { launchIntent: LaunchIntent }, gateRelease: AttemptRelease['gateRelease'], event: AuditEvent) {
+    const prior = this.attempts.get(execution.attempt.id);
+    const revision = (prior?.revision ?? 0) + 1;
+    this.attempts.set(execution.attempt.id, {
+      intent: execution.launchIntent, execution, gateRelease, revision,
+      audit: [...prior?.audit ?? [], { revision, event }],
+    });
   }
 }
 
