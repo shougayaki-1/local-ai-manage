@@ -1,13 +1,16 @@
 import { useState } from 'react';
-import { Alert, Button, LinearProgress, MenuItem, Stack, TableCell, TableRow, TextField, Typography } from '@mui/material';
+import { Box, Button, Chip, LinearProgress, MenuItem, Paper, Stack, TextField, Typography } from '@mui/material';
 import { DetailDialog } from '../components/DetailDialog.tsx';
-import { WorkTable } from '../components/WorkTable.tsx';
+import { QuotaSummary } from '../components/QuotaSummary.tsx';
+import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
+import { ollamaShowcase } from '../data/fixtures.ts';
 import { AGENT_AUTH_LABELS, AGENT_RUNTIME_LABELS, formatDateTimeJst } from '../i18n/ja.ts';
 import type { AgentItem } from '../types/v2.ts';
 
-export function Agents({ agents, connected, onUpdate }: {
+export function Agents({ agents, connected, runningByAgent, onUpdate }: {
   agents: AgentItem[];
   connected: boolean;
+  runningByAgent: Partial<Record<AgentItem['id'], number>>;
   onUpdate: (agent: AgentItem, notice: string) => void;
 }) {
   const [selectedId, setSelectedId] = useState<string>();
@@ -31,31 +34,57 @@ export function Agents({ agents, connected, onUpdate }: {
         </Typography>
       </Stack>
       {updating && <LinearProgress aria-label="エージェントの状態を読み込み中" />}
-      <WorkTable label="エージェント一覧" columns={['エージェント', '状態', 'プロバイダー', 'アカウント', '認証', 'Worker', '利用枠', 'リセット', '観測日時']}>
+      <Box component="section" aria-label="エージェント一覧" sx={{
+        display: 'grid', gap: 1.5,
+        gridTemplateColumns: { xs: 'minmax(0, 1fr)', sm: 'repeat(2, minmax(0, 1fr))', lg: 'repeat(3, minmax(0, 1fr))', xl: 'repeat(5, minmax(0, 1fr))' },
+      }}>
         {agents.map(agent => (
-          <TableRow hover key={agent.id}>
-            <TableCell><Button onClick={() => setSelectedId(agent.id)}>{agent.name}</Button></TableCell>
-            <TableCell>{AGENT_RUNTIME_LABELS[agent.runtimeStatus]}</TableCell>
-            <TableCell>{agent.providerLabel}</TableCell><TableCell>{agent.accountAlias}</TableCell>
-            <TableCell>{AGENT_AUTH_LABELS[agent.authStatus]}</TableCell>
-            <TableCell>{agent.activeWorkers} / {agent.maxConcurrency}</TableCell>
-            <TableCell>{(agent.quota.stale || !connected) && <Typography color="warning.main" variant="caption" component="div">古い情報</Typography>}{agent.quota.remainingLabel}</TableCell>
-            <TableCell>{formatDateTimeJst(agent.quota.resetAt)}</TableCell>
-            <TableCell>{formatDateTimeJst(agent.quota.observedAt)}</TableCell>
-          </TableRow>
+          <Paper key={agent.id} variant="outlined" sx={{ p: 2, minWidth: 0, borderRadius: '24px' }}>
+            <Stack spacing={1.25}>
+              <Typography component="h2" variant="h6">{agent.name}</Typography>
+              <Stack direction="row" useFlexGap sx={{ flexWrap: 'wrap', gap: 0.5 }}>
+                <Chip label={AGENT_RUNTIME_LABELS[agent.runtimeStatus]} color={agent.runtimeStatus === 'running' ? 'success' : 'default'} />
+                <Chip label={AGENT_AUTH_LABELS[agent.authStatus]} variant="outlined" />
+              </Stack>
+              <Box>
+                <Typography variant="body2">{agent.providerLabel}</Typography>
+                <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>{agent.accountAlias}</Typography>
+              </Box>
+              <Typography variant="body2">同時実行 {runningByAgent[agent.id] ?? 0} / {agent.maxConcurrency}件</Typography>
+              <QuotaSummary quota={agent.quota} connected={connected} agentName={agent.name} />
+              <Box><Button variant="outlined" aria-label={agent.name + 'の設定'} onClick={() => setSelectedId(agent.id)}>詳細・設定</Button></Box>
+            </Stack>
+          </Paper>
         ))}
-      </WorkTable>
+      </Box>
+      {agents.some(agent => agent.id === 'opencode') && agents.some(agent => agent.id === 'ollama') && (
+        <Paper component="section" aria-labelledby="ollama-heading" variant="outlined" sx={{ p: { xs: 1.75, sm: 2.5 }, borderRadius: '24px' }}>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center', mb: 1.5 }}>
+            <MaterialSymbol name="memory" size={24} />
+            <Typography id="ollama-heading" component="h2" variant="h6">OpenCode + Ollama</Typography>
+            <Chip label="構成例" size="small" />
+          </Stack>
+          <Box component="dl" sx={{
+            display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))', lg: 'repeat(4, minmax(0, 1fr))' },
+            m: 0, gap: 1.5,
+          }}>
+            {ollamaShowcase.map(({ label, value }) => (
+              <Box key={label} sx={{ p: 1.5, bgcolor: 'm3.surfaceContainerLow', borderRadius: '16px' }}>
+                <Typography component="dt" variant="caption" color="text.secondary">{label}</Typography>
+                <Typography component="dd" variant="body2" sx={{ m: 0, overflowWrap: 'anywhere' }}>{value}</Typography>
+              </Box>
+            ))}
+          </Box>
+        </Paper>
+      )}
       {selected && (
         <DetailDialog title={selected.name} onClose={() => setSelectedId(undefined)}>
           <Stack spacing={1.5}>
             <Typography variant="body2">{selected.authDetail}</Typography>
-            <Typography variant="body2">利用できるモデル　{selected.availableModels.join(' / ')}</Typography>
+            <Typography variant="body2">利用できるモデル　{selected.authStatus === 'unauthenticated' ? '未接続' : selected.availableModels.join(' / ')}</Typography>
             <Typography variant="body2">推論強度　{selected.supportedEfforts.join(' / ') || '非対応'}</Typography>
             <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>利用枠プール　{selected.quota.poolKey}</Typography>
-            {selected.quota.usedPercent !== null && (
-              <LinearProgress variant="determinate" value={selected.quota.usedPercent} aria-label="観測時の利用率" />
-            )}
-            {(selected.quota.stale || !connected) && <Alert severity="warning">利用枠の情報が古くなっています。</Alert>}
+            <QuotaSummary quota={selected.quota} connected={connected} agentName={selected.name} />
             <Typography variant="body2">{selected.quota.note}</Typography>
             <Typography variant="body2">{selected.capabilityNote}</Typography>
             <TextField select fullWidth size="small" label="同時実行上限" value={selected.maxConcurrency}

@@ -27,10 +27,10 @@ export function Reviews({ initialId, reviews, onUpdate }: {
       <WorkTable label="レビュー一覧" columns={['PR', 'リポジトリ', 'Issue', '状態', '承認範囲', '更新日時']}>
         {reviews.map(review => (
           <TableRow key={review.id} hover>
-            <TableCell><Button onClick={() => { setSelectedId(review.id); setScope([]); setValidationNote(''); }}>#{review.prNumber} {review.prTitle}</Button></TableCell>
+            <TableCell sx={{ whiteSpace: 'normal !important', minWidth: 190 }}><Button sx={{ textAlign: 'left' }} onClick={() => { setSelectedId(review.id); setScope([]); setValidationNote(''); }}>#{review.prNumber} {review.prTitle}</Button></TableCell>
             <TableCell>{review.repo}</TableCell><TableCell>#{review.issueNumber}</TableCell>
             <TableCell><ReviewStatusChip status={review.status} />{review.diffStale && <Typography variant="caption" component="div" color="warning.main">差分が古い</Typography>}</TableCell>
-            <TableCell><Stack direction="row" sx={{ gap: 0.5 }}>
+            <TableCell><Stack direction="row" useFlexGap sx={{ gap: 0.5, flexWrap: "wrap", minWidth: 116 }}>
               {review.approvalCategories.map(category => <ApprovalCategoryChip key={category} category={category} />)}
             </Stack></TableCell>
             <TableCell>{formatDateTimeJst(review.updatedAt)}</TableCell>
@@ -38,7 +38,7 @@ export function Reviews({ initialId, reviews, onUpdate }: {
         ))}
       </WorkTable>
       {selected && (
-        <DetailDialog title={`PR #${selected.prNumber} ${selected.prTitle}`} onClose={() => setSelectedId(undefined)}>
+        <DetailDialog wide title={`PR #${selected.prNumber} ${selected.prTitle}`} onClose={() => setSelectedId(undefined)}>
           <Stack spacing={1.5}>
             <Stack direction="row" sx={{ gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
               <ReviewStatusChip status={selected.status} />
@@ -56,7 +56,7 @@ export function Reviews({ initialId, reviews, onUpdate }: {
                 <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>{file.path}　+{file.additions} / −{file.deletions}</Typography>
                 <Box component="pre" tabIndex={0} aria-label={`${file.path} の差分`} sx={{
                   overflowX: 'auto', bgcolor: 'action.hover', border: 1, borderColor: 'divider',
-                  p: 1, m: 0, fontFamily: MONOSPACE_FONT, fontSize: 12,
+                  p: { xs: 1, sm: 2 }, m: 0, fontFamily: MONOSPACE_FONT, fontSize: 13, lineHeight: 1.65,
                 }}>{file.hunks.join('\n')}</Box>
               </Box>
             ))}

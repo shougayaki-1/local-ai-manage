@@ -16,14 +16,16 @@ export function Projects({ projects, runningByProject, onUpdate }: {
   const selected = projects.find(project => project.id === selectedId);
   return (
     <>
-      <WorkTable label="プロジェクト一覧" columns={['リポジトリ', '状態', '既定ブランチ', 'エージェント', 'モデル', '推論強度', '同時実行', '検証方針']}>
+      <WorkTable label="プロジェクト一覧" columns={['リポジトリ', '登録状態', '実行状態', '既定ブランチ', 'エージェント', 'モデル', '推論強度', '同時実行', '検証方針']}>
         {projects.map(project => (
           <TableRow key={project.id} hover>
             <TableCell><Button onClick={() => { setSelectedId(project.id); setValidated(false); }}>{project.repo}</Button></TableCell>
+            <TableCell><Chip label={project.registryValid ? '検証済み' : '要確認'}
+              color={project.registryValid ? 'success' : 'warning'} variant="outlined" /></TableCell>
             <TableCell><Chip label={!project.enabled ? '無効' : project.paused ? '一時停止' : '有効'} variant="outlined" /></TableCell>
             <TableCell>{project.defaultBranch}</TableCell><TableCell>{agentNames[project.defaultAgent]}</TableCell>
             <TableCell>{project.defaultModel}</TableCell><TableCell>{project.defaultEffort}</TableCell>
-            <TableCell>{runningByProject[project.id] ?? 0} / {project.maxConcurrency}</TableCell>
+            <TableCell>{runningByProject[project.id] ?? 0} / {project.maxConcurrency}件</TableCell>
             <TableCell>{VERIFICATION_POLICY_LABELS[project.verificationPolicy]}</TableCell>
           </TableRow>
         ))}

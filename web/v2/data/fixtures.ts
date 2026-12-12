@@ -1117,3 +1117,11 @@ export function createInitialFixtureState(): AppFixtureState {
     },
   };
 }
+
+// Presentation-only example for the mock GUI. These fields are independent of the daemon contract.
+export const ollamaShowcase = [
+  { label: 'ローカルモデル', value: 'qwen2.5-coder:32b' },
+  { label: '実効コンテキスト', value: '16,384トークン（起動時の設定例）' },
+  { label: 'ホスト資源', value: 'Apple Silicon / ユニファイドメモリ 64 GB' },
+  { label: 'ローカル推論枠', value: '同時に1件まで · 待機0件' },
+];

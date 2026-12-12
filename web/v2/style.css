@@ -4,7 +4,7 @@
 /* Self-hosted Google Sans Flex (Latin / Latin-Ext) paired with Noto Sans JP for Japanese glyphs. */
 @font-face {
   font-family: 'Google Sans Flex Variable';
-  font-style: oblique 0deg 10deg;
+  font-style: normal;
   font-display: swap;
   font-weight: 1 1000;
   font-stretch: 25% 151%;
@@ -17,7 +17,7 @@
 
 @font-face {
   font-family: 'Google Sans Flex Variable';
-  font-style: oblique 0deg 10deg;
+  font-style: normal;
   font-display: swap;
   font-weight: 1 1000;
   font-stretch: 25% 151%;

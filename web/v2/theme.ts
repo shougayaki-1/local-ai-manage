@@ -1,5 +1,12 @@
+import { createElement } from 'react';
+import { MaterialSymbol } from './components/MaterialSymbol.tsx';
 import { createTheme } from '@mui/material/styles';
 import { jaJP } from '@mui/material/locale';
+
+function SelectChevron({ className }: { className?: string }) {
+  return createElement('span', { className, 'aria-hidden': true },
+    createElement(MaterialSymbol, { name: 'arrow_drop_down', size: 24 }));
+}
 
 export interface M3ColorRoles {
   primaryContainer: string;
@@ -427,7 +434,25 @@ export function createAppTheme(density: 'compact' | 'standard' = 'compact') {
             }),
           },
         },
+        MuiSelect: {
+          defaultProps: { IconComponent: SelectChevron },
+        },
+        MuiCheckbox: {
+          defaultProps: {
+            icon: createElement(MaterialSymbol, { name: 'check_box_outline_blank' }),
+            checkedIcon: createElement(MaterialSymbol, { name: 'check_box', filled: true }),
+            indeterminateIcon: createElement(MaterialSymbol, { name: 'indeterminate_check_box' }),
+          },
+        },
         MuiAlert: {
+          defaultProps: {
+            iconMapping: {
+              success: createElement(MaterialSymbol, { name: 'check_circle' }),
+              info: createElement(MaterialSymbol, { name: 'info' }),
+              warning: createElement(MaterialSymbol, { name: 'warning' }),
+              error: createElement(MaterialSymbol, { name: 'error' }),
+            },
+          },
           styleOverrides: {
             root: {
               borderRadius: M3_SHAPE.medium,
@@ -436,8 +461,8 @@ export function createAppTheme(density: 'compact' | 'standard' = 'compact') {
         },
         MuiDialog: {
           styleOverrides: {
-            paper: ({ theme }) => ({
-              borderRadius: M3_SHAPE.extraLarge,
+            paper: ({ theme, ownerState }) => ({
+              borderRadius: ownerState.fullScreen ? 0 : M3_SHAPE.extraLarge,
               backgroundColor: theme.vars.palette.m3.surfaceContainerLowest,
               border: `1px solid ${theme.vars.palette.m3.outlineVariant}`,
             }),

@@ -86,7 +86,8 @@ function FixtureWorkspace({ data, setData }: {
     issues: <Issues initialId={detailId} issues={data.issues} agents={data.agents} projects={data.projects}
       dispatchPaused={data.globalPaused} connected={data.daemonConnected} onUpdate={(issue, message) => updateItem('issues', issue, message)} />,
     sessions: <Sessions initialId={detailId} sessions={data.sessions} canResume={resumeReason} onUpdate={updateSession} />,
-    agents: <Agents agents={data.agents} connected={data.daemonConnected} onUpdate={(agent, message) => updateItem('agents', agent, message)} />,
+    agents: <Agents agents={data.agents} connected={data.daemonConnected}
+      runningByAgent={Object.fromEntries(data.agents.map(agent => [agent.id, running.filter(session => session.agent === agent.id).length]))} onUpdate={(agent, message) => updateItem('agents', agent, message)} />,
     reviews: <Reviews initialId={detailId} reviews={data.reviews} onUpdate={(review, message) => updateItem('reviews', review, message)} />,
     settings: <Settings settings={data.settings} themeMode={themeMode} onTheme={setMode}
       connected={data.daemonConnected} onConnected={daemonConnected => setData(current => ({ ...current, daemonConnected }))}
@@ -107,10 +108,10 @@ function FixtureWorkspace({ data, setData }: {
       attentionCount={data.issues.filter(issue => ['failed', 'blocked', 'approval_required'].includes(issue.state)).length}
       pendingReviewCount={data.reviews.filter(review => review.status === 'pending').length}
       themeMode={themeMode} onChangeThemeMode={setMode}>
-      <Typography component="h1" variant="h5" sx={{ mb: 2, fontWeight: 700, color: 'text.primary' }}>
+      <Typography component="h1" variant="h4" sx={{ mb: 2, fontSize: { xs: "1.5rem", sm: "2rem" }, fontWeight: 700, color: 'text.primary' }}>
         {NAV_ITEMS.find(item => item.id === page)?.label}
       </Typography>
-      {page !== 'settings' && (
+      {(['issues', 'projects', 'reviews'] as const).some(section => section === page) && (
         <Typography variant="caption" color="text.secondary" sx={{ display: { xs: 'block', sm: 'none' }, mb: 1.5 }}>
           表は横にスクロールできます。
         </Typography>

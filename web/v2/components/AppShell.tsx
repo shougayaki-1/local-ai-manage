@@ -485,7 +485,7 @@ export function AppShell({
       <AppBar
         position="fixed"
         sx={{
-          zIndex: (t) => t.zIndex.drawer + 1,
+          zIndex: (t) => isDesktop ? t.zIndex.drawer + 1 : t.zIndex.appBar,
           width: { md: `calc(100% - ${currentSidebarWidth}px)` },
           ml: { md: `${currentSidebarWidth}px` },
           transition: 'width 180ms ease, margin-left 180ms ease',
@@ -716,7 +716,7 @@ export function AppShell({
           transition: 'width 180ms ease',
         }}
       >
-        <Box sx={{ p: { xs: 1.5, sm: 2.5, md: 3 }, maxWidth: 1440, width: '100%', mx: 'auto' }}>
+        <Box sx={{ px: { xs: 1.5, sm: 2.5, lg: 3.5, xl: 4 }, py: { xs: 1.5, sm: 2.5 }, width: '100%', minWidth: 0 }}>
           <Box
             role="status"
             sx={{
