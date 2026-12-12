@@ -3,8 +3,10 @@ import {
   approvalCovers, dispatchEnabled, isTimestamp, launchBlock, sameDiff, sameRoute, sameScope, sameWorktree, taskScope,
 } from './authority.ts';
 import type { DispatchControls, DispatchFacts } from './authority.ts';
+import { matchesExecution, sameLaunchIntent, validLaunchIntent } from './launch-intent.ts';
+import type { LaunchIntent } from './launch-intent.ts';
 import type {
-  Approval, ApprovalTarget, Attempt, Checkpoint, Diff, EpochMs, ExecutionOutcome, ExecutionOwner,
+  Approval, ApprovalTarget, Attempt, Checkpoint, Diff, EpochMs, ExecutionOutcome,
   ExitReceipt, Id, LaunchReceipt, QuotaObservation, Reservation, Revision, Session, Task, Verification,
 } from './model.ts';
 
@@ -13,6 +15,7 @@ export type Execution = Readonly<{
   attempt: Attempt;
   reservation: Reservation;
   launchClaimed?: true;
+  launchIntent?: LaunchIntent;
   events?: readonly AgentEvent[];
   exitEvidence?: ExitReceipt;
   evidenceConflict?: true;
@@ -50,12 +53,15 @@ export function reserveTask(
   };
 }
 
-export function beginLaunch(execution: Execution, facts: DispatchFacts): Execution {
+export function beginLaunch(execution: Execution, facts: DispatchFacts, launchIntent?: LaunchIntent): Execution {
   const { attempt, reservation } = execution;
   requireState(attempt.status === 'reserved' && reservation.status === 'reserved', 'launch_already_claimed');
   requireLaunchFacts(execution, facts);
+  if (launchIntent) {
+    requireState(validLaunchIntent(launchIntent) && matchesExecution(launchIntent, execution), 'launch_binding');
+  }
   return {
-    ...execution, launchClaimed: true,
+    ...execution, launchClaimed: true, ...(launchIntent && { launchIntent }),
     attempt: { ...attempt, status: 'launching', revision: attempt.revision + 1 },
     reservation: { ...reservation, status: 'launching', revision: reservation.revision + 1 },
   };
@@ -73,7 +79,10 @@ export function authorizeAgentStart(execution: Execution, facts: DispatchFacts):
   requireLaunchFacts(execution, facts);
 }
 
-function owns(reservation: Reservation, receipt: ExecutionOwner): boolean {
+function owns(execution: Execution, receipt: LaunchReceipt | ExitReceipt): boolean {
+  const { reservation, launchIntent } = execution;
+  if (launchIntent && (!receipt.launchIntent || !sameLaunchIntent(launchIntent, receipt.launchIntent))) return false;
+  if (receipt.launchIntent && !matchesExecution(receipt.launchIntent, execution)) return false;
   return receipt.reservationId === reservation.id && receipt.attemptId === reservation.attemptId
     && receipt.workerId === reservation.workerId && receipt.ownerEpoch === reservation.ownerEpoch
     && receipt.fence === reservation.fence;
@@ -82,7 +91,7 @@ function owns(reservation: Reservation, receipt: ExecutionOwner): boolean {
 export function markRunning(execution: Execution, receipt: LaunchReceipt): Execution {
   const { task, attempt, reservation } = execution;
   requireState(task.status === 'reserved' && attempt.status === 'launching' && reservation.status === 'launching'
-    && receipt.kind === 'started' && owns(reservation, receipt), 'launch_receipt');
+    && receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
   const observed = { ...attempt, effectiveRoute: receipt.effectiveRoute };
   if (!sameRoute(attempt.spec.route, receipt.effectiveRoute)) {
     return conflictingEvidence({ ...execution, attempt: observed });
@@ -99,7 +108,7 @@ export function markRunning(execution: Execution, receipt: LaunchReceipt): Execu
 /** Record trusted supervisor evidence for a previously committed launch. This grants no start authority. */
 export function recoverLaunchReceipt(execution: Execution, receipt: LaunchReceipt): Execution {
   const { task, attempt, reservation } = execution;
-  requireState(receipt.kind === 'started' && owns(reservation, receipt), 'launch_receipt');
+  requireState(receipt.kind === 'started' && owns(execution, receipt), 'launch_receipt');
   if (attempt.effectiveRoute && sameRoute(attempt.effectiveRoute, receipt.effectiveRoute)) return execution;
   requireState(task.status === 'reconcile_required' && attempt.status === 'reconcile_required'
     && reservation.status === 'reconciling' && execution.launchClaimed, 'launch_not_recoverable');
@@ -232,7 +241,7 @@ export function settleExecution(
       pending = { ...execution, attempt, events: [...execution.events ?? [], completion] };
     }
   }
-  if (exit && owns(reservation, exit)
+  if (exit && owns(execution, exit)
     && (exit.kind === 'exit_confirmed' || exit.kind === 'never_started_confirmed')) {
     if (pending.exitEvidence && pending.exitEvidence.kind !== exit.kind) return conflictingEvidence(pending);
     if (!pending.exitEvidence) {

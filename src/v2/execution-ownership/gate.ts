@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
+import type { DispatchFacts } from "../authority.ts";
+import { matchesExecution, sameLaunchIntent, validLaunchIntent } from "../launch-intent.ts";
+import type { LaunchIntent } from "../launch-intent.ts";
+import { authorizeAgentStart } from "../lifecycle.ts";
+import type { Execution } from "../lifecycle.ts";
+import type { ExecutionStore } from "../ports.ts";
 
 export type Engine = "v1" | "v2";
 export type Owner = Readonly<{ engine: Engine; epoch: string }>;
 
-type Run = Readonly<{ id: string; phase: "reserved" | "released" }>;
+type Run = Readonly<{ id: string; phase: "reserved" | "released"; intent?: LaunchIntent }>;
 type Handoff = Readonly<{ id: string; witness: string | null }>;
 
 export type Ownership = Readonly<{
@@ -58,7 +64,7 @@ export interface OwnershipChecks {
 
 type Denial =
   | "unknown_ownership" | "unavailable" | "stale_owner" | "paused" | "not_paused"
-  | "busy" | "stale_run" | "handoff_pending" | "stale_handoff"
+  | "busy" | "stale_run" | "launch_binding" | "domain_denied" | "handoff_pending" | "stale_handoff"
   | "orphan" | "running" | "unreconciled" | "unfenced" | "approval_required";
 
 type Result<T> = { ok: true; value: T } | { ok: false; reason: Denial };
@@ -68,13 +74,18 @@ const deny = (reason: Denial): Result<never> => ({ ok: false, reason });
 const opposite = (engine: Engine): Engine => engine === "v1" ? "v2" : "v1";
 const sameOwner = (a: Owner, b: Owner) => a.engine === b.engine && a.epoch === b.epoch;
 
-function valid(state: Ownership | null): state is Ownership {
+function valid(state: Ownership | null, repositoryId: string): state is Ownership {
   return !!state &&
     (state.owner?.engine === "v1" || state.owner?.engine === "v2") &&
     nonempty(state.owner.epoch) &&
     typeof state.paused === "boolean" &&
     (state.run === null || (nonempty(state.run?.id) &&
-      (state.run.phase === "reserved" || state.run.phase === "released"))) &&
+      (state.run.phase === "reserved" || state.run.phase === "released") &&
+      (state.run.intent === undefined
+        ? state.owner.engine === "v1" || state.run.phase === "reserved"
+        : validLaunchIntent(state.run.intent) && state.run.intent.repositoryId === repositoryId
+          && state.run.intent.engine === state.owner.engine && state.run.intent.ownerEpoch === state.owner.epoch
+          && state.run.intent.gateRunId === state.run.id))) &&
     (state.handoff === null || (state.paused && nonempty(state.handoff?.id) &&
       (state.handoff.witness === null || nonempty(state.handoff.witness))));
 }
@@ -130,6 +141,7 @@ export class OwnershipGate {
   releaseForLaunch(repo: string, owner: Owner, runId: string): Result<undefined> {
     return this.admit(repo, owner, (state, write) => {
       if (state.run?.id !== runId || state.run.phase !== "reserved") return deny("stale_run");
+      if (owner.engine !== "v1") return deny("launch_binding");
       const blocked = this.verify(this.checks.observe(repo, state), [opposite(owner.engine)]);
       if (blocked) return blocked;
       write({ ...state, run: { id: runId, phase: "released" } });
@@ -137,9 +149,67 @@ export class OwnershipGate {
     });
   }
 
+  bindV2Launch(intent: LaunchIntent): Result<undefined> {
+    const owner = { engine: intent.engine, epoch: intent.ownerEpoch };
+    return this.admit(intent.repositoryId, owner, (state, write) => {
+      if (!validLaunchIntent(intent)) return deny("launch_binding");
+      if (state.run?.id !== intent.gateRunId || state.run.phase !== "reserved") return deny("stale_run");
+      if (state.run.intent) {
+        return sameLaunchIntent(state.run.intent, intent) ? allow(undefined) : deny("launch_binding");
+      }
+      write({ ...state, run: { ...state.run, intent } });
+      return allow(undefined);
+    });
+  }
+
+  /** Read the committed Domain revision under the shared admission lane before spending the Gate permit. */
+  async releaseV2ForLaunch(
+    intent: LaunchIntent, store: ExecutionStore, revision: number, dispatchFacts: (execution: Execution) => DispatchFacts,
+  ): Promise<Result<Execution>> {
+    const owner = { engine: intent.engine, epoch: intent.ownerEpoch };
+    const snapshot = await store.read(intent.taskId).catch(() => null);
+    if (!snapshot || snapshot.revision !== revision) return deny("domain_denied");
+    const { execution } = snapshot;
+    return this.admit(intent.repositoryId, owner, (state, write) => {
+      if (state.run?.id !== intent.gateRunId || state.run.phase !== "reserved") return deny("stale_run");
+      if (!state.run.intent || !execution.launchIntent || !sameLaunchIntent(state.run.intent, intent)
+        || !sameLaunchIntent(execution.launchIntent, intent) || !matchesExecution(intent, execution)) {
+        return deny("launch_binding");
+      }
+      try {
+        authorizeAgentStart(execution, dispatchFacts(execution));
+      } catch {
+        return deny("domain_denied");
+      }
+      const blocked = this.verify(this.checks.observe(intent.repositoryId, state), ["v1"]);
+      if (blocked) return blocked;
+      write({ ...state, run: { ...state.run, phase: "released" } });
+      return allow(execution);
+    });
+  }
+
   settle(repo: string, runId: string): Result<undefined> {
+    return this.settleRun(repo, runId, run => !run.intent);
+  }
+
+  /** Domain release is read from its durable store before the Gate slot can be cleared. */
+  async settleV2(intent: LaunchIntent, store: ExecutionStore): Promise<Result<undefined>> {
+    const snapshot = await store.read(intent.taskId).catch(() => null);
+    if (!snapshot) return deny("domain_denied");
+    const { execution } = snapshot;
+    return this.settleRun(intent.repositoryId, intent.gateRunId, run => {
+      const { launchIntent, exitEvidence, reservation } = execution;
+      return !!run.intent && sameLaunchIntent(run.intent, intent) && matchesExecution(intent, execution)
+        && reservation.status === "released" && !!exitEvidence?.launchIntent
+        && sameLaunchIntent(exitEvidence.launchIntent, intent)
+        && (launchIntent ? sameLaunchIntent(launchIntent, intent) : exitEvidence.kind === "never_started_confirmed");
+    });
+  }
+
+  private settleRun(repo: string, runId: string, canSettle: (run: Run) => boolean): Result<undefined> {
     return this.update(repo, (state, write) => {
       if (state.run?.id !== runId) return deny("stale_run");
+      if (!canSettle(state.run)) return deny("launch_binding");
       const evidence = this.checks.observe(repo, state);
       const blocked = this.verify(evidence, [opposite(state.owner.engine)]);
       if (blocked) return blocked;
@@ -230,7 +300,7 @@ export class OwnershipGate {
     try {
       return this.ledger.transaction(repo, entry => {
         const state = entry.read();
-        if (!valid(state)) return deny("unknown_ownership");
+        if (!valid(state, repo)) return deny("unknown_ownership");
         return action(state, (next, receipt) => entry.write(next, receipt));
       });
     } catch {

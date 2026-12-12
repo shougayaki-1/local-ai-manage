@@ -1,3 +1,5 @@
+import type { LaunchIntent } from './launch-intent.ts';
+
 declare const idBrand: unique symbol;
 
 export type Id<Entity extends string> = string & { readonly [idBrand]: Entity };
@@ -273,10 +275,10 @@ export type ExecutionOwner = Readonly<{
   fence: string;
 }>;
 
-export type LaunchReceipt = ExecutionOwner & Readonly<{ kind: 'started'; effectiveRoute: RunRoute }>;
+export type LaunchReceipt = ExecutionOwner & Readonly<{ kind: 'started'; effectiveRoute: RunRoute; launchIntent?: LaunchIntent }>;
 
 /** Supervisor evidence of a quiescent process tree and reconciled execution effects. */
-export type ExitReceipt = ExecutionOwner & Readonly<{ kind: 'exit_confirmed' | 'never_started_confirmed' }>;
+export type ExitReceipt = ExecutionOwner & Readonly<{ kind: 'exit_confirmed' | 'never_started_confirmed'; launchIntent?: LaunchIntent }>;
 
 export type ApprovalTarget =
   | Readonly<{ operation: 'implement' | 'publish'; category: 'db' | 'auth' | 'permission'

@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { approvalStatus, parseGrant } from '../src/approval-policy.ts';
+import {
+  reconcileOwnedLaunch, settleOwnedLaunch, startOwnedExecution,
+} from '../src/v2/execution-ownership/coordinator.ts';
+import type { LaunchDependencies } from '../src/v2/execution-ownership/coordinator.ts';
+import { OwnershipGate } from '../src/v2/execution-ownership/gate.ts';
+import type { Owner } from '../src/v2/execution-ownership/gate.ts';
+import type { LaunchIntent } from '../src/v2/launch-intent.ts';
+import { clear, fixtureChecks, openLedger, v1 } from './fixtures/execution-ownership.ts';
 import { approvalCovers, launchBlock } from '../src/v2/authority.ts';
 import type { DispatchFacts } from '../src/v2/authority.ts';
 import { deferred, FakeAgentAdapter, FakeClock, FakeExecutionStore, FakeVerifier, fakeRun } from '../src/v2/fakes.ts';
@@ -480,4 +488,191 @@ test('gaps, contradictory events and conflicting supervisor evidence retain the 
   assert.equal(canceled.reservation.status, 'released');
   assert.equal(canceled.attempt.status, 'interrupted');
   assert.strictEqual(settleExecution(canceled, null, never, 104), canceled);
+});
+
+function gateValue<T>(result: { ok: true; value: T } | { ok: false; reason: string }): T {
+  assert.ok(result.ok, result.ok ? undefined : result.reason);
+  return result.value;
+}
+
+function ownedFixture(t: { after: (cleanup: () => void) => void }) {
+  const repositoryId = '101';
+  const db = openLedger(':memory:');
+  t.after(() => db.close());
+  const checks = fixtureChecks();
+  const gate = new OwnershipGate(db.ledger, checks.checks);
+  db.seed(repositoryId);
+  function transfer(from: Owner) {
+    gateValue(gate.pause(repositoryId, from));
+    const handoff = gateValue(gate.beginHandoff(repositoryId, from));
+    const approval = gateValue(gate.reconcile(repositoryId, handoff));
+    checks.approve(handoff, approval);
+    return gateValue(gate.commitHandoff(repositoryId, handoff, handoff));
+  }
+  const currentOwner = transfer(v1);
+  gateValue(gate.resume(repositoryId, currentOwner));
+  const gateRunId = gateValue(gate.reserve(repositoryId, currentOwner));
+  const intent: LaunchIntent = { ...owner, ownerEpoch: currentOwner.epoch, repositoryId, engine: 'v2', gateRunId,
+    taskId, worktree };
+  const execution = reserveTask(queued, attempt, { ...reservation, ownerEpoch: intent.ownerEpoch }, facts);
+  const store = new FakeExecutionStore([{ revision: 1, execution }]);
+  const goodFacts = { ...facts, ownerEpoch: intent.ownerEpoch };
+  const audit: AuditEvent = { requestId: id<'request'>(36), actorId: 'supervisor', reason: 'ownership-integration',
+    eventAt: 100, observedAt: 100 };
+  let currentFacts: DispatchFacts = goodFacts;
+  let admission = Promise.resolve();
+  const deps: LaunchDependencies = {
+    gate, store, repositoryIdFor: project => project === projectId ? repositoryId : null,
+    dispatchFacts: () => currentFacts,
+    withAdmission: async (_repo, action) => {
+      const previous = admission;
+      const release = deferred<void>();
+      admission = release.promise;
+      await previous;
+      try {
+        return await action();
+      } finally {
+        release.resolve();
+      }
+    },
+  };
+  const adapter = new FakeAgentAdapter(async () => fakeRun().run);
+  const start = (using = adapter, binding = intent) => startOwnedExecution(deps, binding, using,
+    { kind: 'fresh', prompt: 'fixture' }, audit);
+  const started = { ...launch, ownerEpoch: intent.ownerEpoch, launchIntent: intent };
+  const exited = { ...exit, ownerEpoch: intent.ownerEpoch, launchIntent: intent };
+  const canceled = { ...exited, kind: 'never_started_confirmed' } as const;
+  return { execution, intent, currentOwner, gate, store, deps, start, adapter, db, checks, goodFacts, audit, transfer,
+    started, exited, canceled, updateFacts: (value: DispatchFacts) => { currentFacts = value; } };
+}
+
+test('Gate and Domain must both approve the same bound launch', async t => {
+  const f = ownedFixture(t);
+  const { gate, intent, store, adapter, currentOwner, goodFacts } = f;
+  assert.deepEqual(gate.releaseForLaunch(intent.repositoryId, currentOwner, intent.gateRunId),
+    { ok: false, reason: 'launch_binding' });
+  f.updateFacts({ ...goodFacts, projectEnabled: false });
+  await assert.rejects(f.start(), /dispatch_paused/);
+  assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
+  assert.equal((await store.read(taskId))?.execution.reservation.status, 'reserved');
+  f.updateFacts(goodFacts);
+  store.afterCommit = async () => { gateValue(gate.pause(intent.repositoryId, currentOwner)); };
+  await assert.rejects(f.start(), /paused/);
+  assert.equal((await store.read(taskId))?.execution.reservation.status, 'launching');
+  assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
+  assert.equal(adapter.calls.length, 0);
+});
+
+test('normal launch admits exactly one of two competing start requests', async t => {
+  const { start, gate, intent, store, adapter } = ownedFixture(t);
+  const results = await Promise.allSettled([start(), start()]);
+  assert.deepEqual(results.map(result => result.status), ['fulfilled', 'rejected']);
+  assert.equal(adapter.calls.length, 1);
+  assert.deepEqual(adapter.calls[0]?.[1], intent);
+  assert.deepEqual(gateValue(gate.status(intent.repositoryId)).run,
+    { id: intent.gateRunId, intent, phase: 'released' });
+  assert.deepEqual((await store.read(taskId))?.execution.launchIntent, intent);
+});
+
+test('Gate bindings reject every changed execution identifier and both worktree identities', async t => {
+  const { gate, intent, execution, goodFacts, start, adapter, store } = ownedFixture(t);
+  await assert.rejects(start(adapter, { ...intent, repositoryId: '102' }), /launch_binding/);
+  gateValue(gate.bindV2Launch(intent));
+  const committed = beginLaunch(execution, goodFacts, intent);
+  const committedStore = new FakeExecutionStore([{ revision: 2, execution: committed }]);
+  assert.deepEqual(await gate.releaseV2ForLaunch(intent, store, 2, () => goodFacts),
+    { ok: false, reason: 'domain_denied' });
+  for (const patch of [
+    { repositoryId: '102' }, { engine: 'v1' as LaunchIntent['engine'] }, { ownerEpoch: 'old' }, { gateRunId: 'other' },
+    { taskId: id<'task'>(99) }, { attemptId: id<'attempt'>(99) },
+    { reservationId: id<'reservation'>(99) }, { workerId: id<'worker'>(99) }, { fence: 'old' },
+    { worktree: { ...worktree, identity: 'other' } }, { worktree: { ...worktree, gitCommonDirIdentity: 'other' } },
+  ]) {
+    assert.ok(!(await gate.releaseV2ForLaunch({ ...intent, ...patch }, committedStore, 2, () => goodFacts)).ok);
+  }
+  assert.deepEqual(await gate.releaseV2ForLaunch(intent, committedStore, 2, () => ({ ...goodFacts, globallyPaused: true })),
+    { ok: false, reason: 'domain_denied' });
+  assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'reserved');
+  assert.equal(adapter.calls.length, 0);
+});
+
+test('lost startup response reconciles both ledgers; an orphan and a duplicate release cannot clear a slot', async t => {
+  const f = ownedFixture(t);
+  const { gate, intent, deps, audit, started, exited } = f;
+  const lost = new FakeAgentAdapter(async () => { throw new Error('spawn_ack_lost'); });
+  await assert.rejects(f.start(lost), /spawn_ack_lost/);
+  assert.equal(lost.calls.length, 1);
+  assert.deepEqual(gate.settle(intent.repositoryId, intent.gateRunId), { ok: false, reason: 'launch_binding' });
+  const pending = await reconcileOwnedLaunch(deps, intent,
+    { launch: null, completion: null, exit: null, observedAt: 102 }, audit);
+  assert.equal(pending.reservation.status, 'reconciling');
+  await assert.rejects(reconcileOwnedLaunch(deps, intent,
+    { launch: { ...started, launchIntent: undefined }, completion: null, exit: null, observedAt: 102 }, audit),
+  /launch_binding/);
+  const complete = await reconcileOwnedLaunch(deps, intent,
+    { launch: started, completion: candidate, exit: exited, observedAt: 103, checkpoint }, audit);
+  assert.equal(complete.reservation.status, 'released');
+  assert.equal(complete.task.status, 'verifying');
+  const settled = { ...clear, settledRunId: intent.gateRunId };
+  f.checks.observe({ ...settled, processes: [{ supervisor: 'absent' }] });
+  assert.deepEqual(await settleOwnedLaunch(deps, intent), { ok: false, reason: 'orphan' });
+  assert.equal(gateValue(gate.status(intent.repositoryId)).run?.phase, 'released');
+  f.checks.observe(settled);
+  gateValue(await settleOwnedLaunch(deps, intent));
+  const next = gateValue(gate.reserve(intent.repositoryId, f.currentOwner));
+  assert.deepEqual(await settleOwnedLaunch(deps, intent), { ok: false, reason: 'stale_run' });
+  assert.equal(gateValue(gate.status(intent.repositoryId)).run?.id, next);
+  assert.equal(lost.calls.length, 1);
+});
+
+test('store errors and lost commit responses require read-side reconciliation without spawn', async t => {
+  for (const phase of ['binding_lost', 'domain_failed', 'domain_lost', 'gate_failed', 'gate_lost'] as const) {
+    const f = ownedFixture(t);
+    const { db, store, adapter, deps, gate, intent, audit, canceled } = f;
+    if (phase === 'binding_lost') db.faults.afterCommit = () => { throw new Error('lost'); };
+    if (phase === 'domain_failed') store.beforeCommit = async () => { throw new Error('failed'); };
+    if (phase === 'domain_lost') store.afterCommit = async () => { throw new Error('lost'); };
+    if (phase === 'gate_failed' || phase === 'gate_lost') {
+      store.afterCommit = async () => {
+        db.faults[phase === 'gate_failed' ? 'beforeCommit' : 'afterCommit'] = () => { throw new Error(phase); };
+      };
+    }
+    await assert.rejects(f.start(), /failed|lost|unavailable/);
+    store.beforeCommit = store.afterCommit = undefined;
+    db.faults.beforeCommit = db.faults.afterCommit = undefined;
+    assert.equal(adapter.calls.length, 0);
+    const state = gateValue(gate.status(intent.repositoryId));
+    assert.equal(state.run?.phase, phase === 'gate_lost' ? 'released' : 'reserved');
+    assert.deepEqual(state.run?.intent, intent);
+    assert.equal((await store.read(taskId))?.execution.reservation.status,
+      phase === 'domain_failed' || phase === 'binding_lost' ? 'reserved' : 'launching');
+
+    f.checks.observe({ ...clear, settledRunId: intent.gateRunId });
+    assert.deepEqual(await settleOwnedLaunch(deps, intent), { ok: false, reason: 'launch_binding' });
+    const interrupted = await reconcileOwnedLaunch(deps, intent,
+      { launch: null, completion: null, exit: canceled, observedAt: 103 }, audit);
+    assert.equal(interrupted.attempt.status, 'interrupted');
+    gateValue(await settleOwnedLaunch(deps, intent));
+    assert.equal(adapter.calls.length, 0);
+  }
+});
+
+test('handoff and rollback fence every previously persisted launch epoch', async t => {
+  const f = ownedFixture(t);
+  const { gate, intent, deps, audit, canceled, adapter } = f;
+  gateValue(gate.bindV2Launch(intent));
+  await reconcileOwnedLaunch(deps, intent, { launch: null, completion: null, exit: canceled, observedAt: 103 }, audit);
+  f.checks.observe({ ...clear, settledRunId: intent.gateRunId });
+  gateValue(await settleOwnedLaunch(deps, intent));
+  f.checks.observe(clear);
+  const returned = f.transfer(f.currentOwner);
+  assert.equal(returned.engine, 'v1');
+  assert.notEqual(returned.epoch, v1.epoch);
+  gateValue(gate.resume(intent.repositoryId, returned));
+  assert.deepEqual(gate.reserve(intent.repositoryId, v1), { ok: false, reason: 'stale_owner' });
+  await assert.rejects(f.start(), /stale_owner/);
+  const next = f.transfer(returned);
+  gateValue(gate.resume(intent.repositoryId, next));
+  await assert.rejects(f.start(), /stale_owner/);
+  assert.equal(adapter.calls.length, 0);
 });
