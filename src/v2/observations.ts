@@ -65,7 +65,8 @@ function matchesCheckpoint(value: unknown, source: Checkpoint): boolean {
     || value.worktree.identity !== source.worktree.identity || value.worktree.gitCommonDirIdentity !== source.worktree.gitCommonDirIdentity
     || !hasShape(value.diff, ['base', 'head', 'digest']) || value.diff.base !== source.diff.base
     || value.diff.head !== source.diff.head || value.diff.digest !== source.diff.digest
-    || !Array.isArray(value.remainingWork) || value.remainingWork.length !== source.remainingWork.length) return false;
+    || !Array.isArray(value.remainingWork) || value.remainingWork.length !== source.remainingWork.length
+    || Reflect.ownKeys(value.remainingWork).length !== value.remainingWork.length + 1) return false;
 
   for (const [index, item] of value.remainingWork.entries()) {
     if (typeof item !== 'string' || item !== source.remainingWork[index]) return false;

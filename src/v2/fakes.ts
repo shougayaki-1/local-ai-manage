@@ -118,6 +118,7 @@ export class FakeExecutionStore implements ExecutionStore {
       if (!previous || !isDeepStrictEqual({ ...execution, task: previous.execution.task }, previous.execution)) {
         throw new Error('attempt_released');
       }
+      assertExecutionUpdate(execution, previous.execution);
     } else {
       this.assertWrite(bound, prior?.execution);
     }
@@ -144,6 +145,7 @@ export class FakeExecutionStore implements ExecutionStore {
       || (prior.gateRelease === 'confirmed' && gateRelease !== 'confirmed')
       || !isDeepStrictEqual(next.task, prior.execution.task)
       || !isDeepStrictEqual(next.reservation, prior.execution.reservation)
+      || !isDeepStrictEqual(next.attempt, { ...prior.execution.attempt, revision: next.attempt.revision })
       || (prior.gateRelease === 'pending' && gateRelease === 'confirmed'
         && (next.evidenceConflict || !isDeepStrictEqual(next, prior.execution)))) {
       throw new Error('attempt_release_transition');

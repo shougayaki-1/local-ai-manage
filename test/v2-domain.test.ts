@@ -551,6 +551,7 @@ test('runtime start payloads require the correct shape and UTF-8 size for each c
   }
   for (const changes of [
     { remainingWork: [17] }, { remainingWork: new Array(1) }, { remainingWork: 'wrong' },
+    { remainingWork: Object.assign([...checkpoint.remainingWork], { extra: 'unexpected' }) },
     { scope: null }, { diff: [] }, { worktree: {} }, { revision: '1' }, { artifactDigest: [] },
   ]) {
     assert.equal(startInputMatches(handoffSpec, { ...handoff, checkpoint: { ...checkpoint, ...changes } }, checkpoint), false);

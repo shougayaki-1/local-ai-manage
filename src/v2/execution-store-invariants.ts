@@ -86,6 +86,7 @@ export function assertExecutionUpdate(next: Execution, previous?: Execution): vo
   if (!isPrefix(priorEvents, events) || !isPrefix(priorLaunchReports, launchReports) || !isPrefix(priorExitReports, exitReports)
     || hasDuplicates(events, priorEvents.length) || hasDuplicates(launchReports, priorLaunchReports.length)
     || hasDuplicates(exitReports, priorExitReports.length)
+    || (previous?.exitReports && !next.exitReports)
     || !isDeepStrictEqual(next.exitEvidence, exitReports[0])
     || launchReports.some(report => report.kind !== 'started' || !ownedReceipt(next, report))
     || exitReports.some(report => (report.kind !== 'exit_confirmed' && report.kind !== 'never_started_confirmed')
