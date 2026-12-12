@@ -25,3 +25,5 @@ e2e/run-local.mjsとe2e/local-environment.mjsはユーザー所有CareRecordのs
 2026-10-05、Issue #7 制約解消: 元の未commit local-automatic 実装から信頼済み opt-in policy と使い捨て DB/E2E runner の必要部分を確認して移植。元worktree は無変更。並列実行・credential probe・deployment gate解除・追加repair/timeout増加は移植せず、既定manual/#5・manager protected path・固定検証境界を維持。
 
 2026-10-05、Issue #8 制約解消: 信頼済みregistryの固定Markdown canonical sourceをGitHubのimmutable tree/blobへ束縛。取得/モード/hash/UTF-8/boundsを検証、本文不変でも新しいsource digestと新reactionで一回だけ再評価。#5 grantは拡張せず、private capabilityとworkerの独立再取得でstaleを拒否。
+
+2026-12-12、Issue #40で開発snapshot向けと専用clone向けのProducerバンドルを更新。Telemetryのテストにタイマーを注入し、子プロセスとのローカルソケットでheartbeat検証の開始と終了を同期する。両manifestに更新後のファイルとパッチのSHA-256を記録した。2026-10-04のbaselineとbeforeハッシュは取得時の証跡。適用確認の対象は合成clone。

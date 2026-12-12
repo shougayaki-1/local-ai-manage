@@ -2,7 +2,7 @@
   "version": 1,
   "id": "care-record-dedicated-producer-v1",
   "capturedAt": "2026-10-04",
-  "patchSha256": "4534935d791a5451f717e7529b943cd3dc3e0a47e4f772000bbe349931811868",
+  "patchSha256": "aef79168d8a4f92edc36ca2110fb59ff4e0e2875a5a0d3b01cde50cb8ff24321",
   "files": [
     {
       "path": "scripts/codex/continuous-worker.mjs",
@@ -57,7 +57,7 @@
     {
       "path": "scripts/codex/lib/telemetry.mjs",
       "before": null,
-      "after": "6b78fe0c5df86265a7159439c6444a7a134028952342c5122d7c98e0b52ca9c8"
+      "after": "a95230c4c177055407c2c7724bd1abb3a81346b93d60cb2660c1ebe851b845e5"
     },
     {
       "path": "scripts/codex/lib/verification.mjs",
@@ -77,7 +77,7 @@
     {
       "path": "scripts/codex/telemetry.test.mjs",
       "before": null,
-      "after": "d72be01ffa306e878b16c0d4a0471ba9b33d240a5128d3cc4166559c86651ad3"
+      "after": "585f2209d68b0f54684caad58778ff4e1e31010e046480341fa4381ec528ad2d"
     },
     {
       "path": "scripts/codex/worktree-verification.test.mjs",
