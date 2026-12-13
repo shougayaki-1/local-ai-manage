@@ -26,13 +26,11 @@ import { MaterialSymbol } from './MaterialSymbol.tsx';
 export const DRAWER_WIDTH = 256;
 export const RAIL_WIDTH = 84;
 
-interface AppShellProps {
+interface ShellLayout {
   activeNav: NavSection;
   onSelectNav: (nav: NavSection) => void;
   globalPaused: boolean;
-  onToggleGlobalPause: () => void;
   daemonConnected: boolean;
-  globalConcurrency: number;
   runningCount: number;
   attentionCount: number;
   pendingReviewCount: number;
@@ -40,6 +38,11 @@ interface AppShellProps {
   onChangeThemeMode: (mode: ThemeModeSetting) => void;
   children: ReactNode;
 }
+
+type AppShellProps = ShellLayout & (
+  | { runtime?: never; onToggleGlobalPause: () => void; globalConcurrency: number }
+  | { runtime: { action: ReactNode; status: string }; onToggleGlobalPause?: never; globalConcurrency: number | null }
+);
 
 const NAV_ICON_NAMES: Record<NavSection, string> = {
   dashboard: 'space_dashboard',
@@ -77,6 +80,7 @@ export function AppShell({
   onSelectNav,
   globalPaused,
   onToggleGlobalPause,
+  runtime,
   daemonConnected,
   globalConcurrency,
   runningCount,
@@ -116,6 +120,7 @@ export function AppShell({
 
   const currentSidebarWidth = isDesktop ? (desktopOpen ? DRAWER_WIDTH : RAIL_WIDTH) : 0;
 
+  const activeCount = globalConcurrency === null ? runningCount + '件' : runningCount + ' / ' + globalConcurrency + '件';
   const expandedDrawerContent = (
     <Box
       sx={{
@@ -145,7 +150,7 @@ export function AppShell({
               {UI_TEXT.appName}
             </Typography>
             <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block', lineHeight: 1.2 }}>
-              v2 Workspace
+              {runtime ? 'v2 · 合成環境' : 'v2 Workspace'}
             </Typography>
           </Box>
         </Box>
@@ -268,7 +273,7 @@ export function AppShell({
         >
           <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
             <Typography variant="caption" sx={{ fontWeight: 700, color: 'text.primary' }}>
-              デモ環境
+              {runtime ? '合成環境' : 'デモ環境'}
             </Typography>
             <Box
               component="span"
@@ -303,7 +308,7 @@ export function AppShell({
               variant="caption"
               sx={{ fontWeight: 600, color: 'text.primary', fontVariantNumeric: 'tabular-nums' }}
             >
-              {runningCount} / {globalConcurrency}件
+              {activeCount}
             </Typography>
           </Box>
         </Box>
@@ -440,7 +445,7 @@ export function AppShell({
       </List>
 
       <Divider flexItem sx={{ mx: 1.5, my: 1 }} />
-      <Tooltip title={`接続状態: ${daemonConnected ? '接続済み' : '未接続'} / 同時実行 ${runningCount} / ${globalConcurrency}件`} placement="right">
+      <Tooltip title={`接続状態: ${daemonConnected ? '接続済み' : '未接続'} / 同時実行 ${activeCount}`} placement="right">
         <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 0.25, py: 0.5 }}>
           <Box
             aria-hidden="true"
@@ -452,7 +457,7 @@ export function AppShell({
             }}
           />
           <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.68rem', fontVariantNumeric: 'tabular-nums' }}>
-            {runningCount}/{globalConcurrency}件
+            {activeCount}
           </Typography>
         </Box>
       </Tooltip>
@@ -535,7 +540,8 @@ export function AppShell({
                 sx={{ color: 'inherit !important', ml: '6px !important' }}
               />
             }
-            label={statusChipConfig.label}
+            color={runtime ? (!daemonConnected || globalPaused ? 'warning' : 'primary') : 'default'}
+            label={runtime?.status ?? statusChipConfig.label}
             size="small"
             sx={{
               display: { xs: 'none', sm: 'inline-flex' },
@@ -550,7 +556,7 @@ export function AppShell({
 
           <Box sx={{ flexGrow: 1 }} />
 
-          <Tooltip
+          {runtime ? runtime.action : <Tooltip
             title={
               globalPaused
                 ? '新規実行を再開します'
@@ -591,7 +597,7 @@ export function AppShell({
               </Box>
               {globalPaused ? '再開' : '一時停止'}
             </Button>
-          </Tooltip>
+          </Tooltip>}
 
           <Tooltip title="テーマを切り替える">
             <IconButton
@@ -717,7 +723,7 @@ export function AppShell({
         }}
       >
         <Box sx={{ px: { xs: 1.5, sm: 2.5, lg: 3.5, xl: 4 }, py: { xs: 1.5, sm: 2.5 }, width: '100%', minWidth: 0 }}>
-          <Box
+          {!runtime && <Box
             role="status"
             sx={{
               mb: 2,
@@ -736,8 +742,8 @@ export function AppShell({
             <Typography variant="caption" color="text.secondary" sx={{ fontSize: '0.8rem', lineHeight: 1.45 }}>
               {UI_TEXT.demoBanner}
             </Typography>
-          </Box>
-          {!daemonConnected && (
+          </Box>}
+          {!runtime && !daemonConnected && (
             <Alert
               severity="error"
               variant="filled"

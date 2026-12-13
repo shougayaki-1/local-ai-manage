@@ -1,0 +1,163 @@
+// End-to-end, loopback only. The synthetic preview is a child process. Its
+// one-use URL is never written to the report or passed in command arguments.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { chromium } from 'playwright';
+
+const output = process.env.RUNTIME_GUI_SCREENSHOTS;
+if (output) await mkdir(output, { recursive: true });
+const preview = spawn(process.execPath, ['scripts/v2-status-preview.mjs', '--web', 'dist/runtime'], {
+  stdio: ['ignore', 'pipe', 'ignore'],
+});
+const lines = createInterface({ input: preview.stdout });
+const problems = new Set();
+const sections = [
+  ['dashboard', 'ダッシュボード'], ['projects', 'プロジェクト'], ['issues', 'Issue'], ['sessions', 'セッション'],
+  ['agents', 'エージェント'], ['reviews', 'レビュー'], ['settings', '設定'],
+];
+let browser;
+async function launchUrl() {
+  let timeout;
+  try {
+    const first = await Promise.race([
+      once(lines, 'line'), once(preview, 'exit').then(() => { throw Error('Synthetic preview stopped before bootstrap'); }),
+      new Promise((_, reject) => { timeout = setTimeout(() => reject(Error('Preview launch timed out')), 30000); }),
+    ]);
+    const url = new URL(first[0]);
+    if (url.hostname !== '127.0.0.1' || url.protocol !== 'http:' || !url.hash || !url.port || url.search || url.username || url.password)
+      throw Error('Expected a loopback-only, one-use preview');
+    return url;
+  } finally { clearTimeout(timeout); }
+}
+try {
+  const entry = await launchUrl();
+  browser = await chromium.launch({ executablePath: process.env.RUNTIME_GUI_CHROMIUM });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce', locale: 'ja-JP' });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  page.on('pageerror', () => problems.add('pageerror'));
+  let expectExpiry = false;
+  page.on('console', message => {
+    if (message.type() === 'error' && !(expectExpiry && message.text().includes('401'))) problems.add('console error');
+  });
+  await context.route('**/*', route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.origin !== entry.origin || url.search || url.username || url.password) {
+      problems.add('foreign origin or query data'); return route.abort();
+    }
+    return route.continue();
+  });
+  try { await page.goto(entry.href, { waitUntil: 'domcontentloaded' }); }
+  catch { throw Error('Local bootstrap could not be opened'); }
+  await page.locator('[data-feed="live"]').waitFor();
+  assert.equal(page.url() === entry.origin + '/', true, 'Fragment is removed by bootstrap');
+  const revision = async () => Number(await page.locator('[data-revision]').getAttribute('data-revision'));
+  const observedAt = async () => Number(await page.locator('[data-observed-at]').getAttribute('data-observed-at'));
+  const first = await revision();
+  const firstObserved = await observedAt();
+  await page.waitForFunction(previous => Number(document.querySelector('[data-observed-at]')?.dataset.observedAt) > previous, firstObserved);
+  await page.waitForFunction(previous => Number(document.querySelector('[data-revision]')?.dataset.revision) > previous, first);
+  assert.ok(await revision() > first, 'A committed synthetic Scheduler observation must reach the page');
+  assert.ok(await observedAt() > firstObserved);
+  await page.getByRole('region', { name: '実行中のタスク' }).waitFor();
+  await page.getByRole('region', { name: '利用枠', exact: true }).waitFor();
+  const modes = { light: 'ライト', dark: 'ダーク', system: 'システムに合わせる' };
+  async function mode(target) {
+    await page.getByRole('button', { name: 'テーマを切り替える' }).click();
+    await page.getByRole('menuitem', { name: modes[target] }).click();
+    if (target !== 'system') await page.locator('html[data-' + target + ']').waitFor({ state: 'attached' });
+  }
+  async function open(label, width) {
+    if (width < 900) await page.getByRole('button', { name: 'ナビゲーションを開く' }).click();
+    await page.getByRole('navigation').getByRole('button', { name: new RegExp('^' + label + '(?: |$)') }).click();
+    await page.getByRole('heading', { level: 1, name: label, exact: true }).waitFor();
+    await page.evaluate(async () => { await document.fonts.ready; });
+  }
+  async function fits() {
+    const result = await page.evaluate(() => ({
+      overflow: document.documentElement.scrollWidth - innerWidth,
+      unnamed: [...document.querySelectorAll('button:not([aria-label])')].filter(b => !b.textContent.trim()).length,
+      headings: document.querySelectorAll('main h1').length,
+      fixture: !!document.body.textContent.includes('この画面でのみ反映'),
+      external: [...document.querySelectorAll('img,link[href],script[src]')].some(e => new URL(e.src || e.href, location.href).origin !== location.origin),
+    }));
+    assert.ok(result.overflow <= 1 && !result.unnamed && result.headings === 1 && !result.fixture && !result.external, JSON.stringify(result));
+  }
+  async function capture(name) {
+    if (output) await page.screenshot({ path: join(output, name + '.png'), animations: 'disabled' });
+  }
+  await open('Issue', 1440);
+  assert.ok(await page.evaluate(() => [
+    ['Google Sans Flex Variable', 'Local AI Manage'],
+    ['Noto Sans JP Variable', '設定'],
+    ['Material Symbols Rounded', 'dashboard'],
+  ].every(([family, text]) => document.fonts.check('16px "' + family + '"', text) &&
+      [...document.fonts].some(face => face.family.replaceAll('"', '') === family && face.status === 'loaded'))),
+  'Local fonts and icon glyphs must load');
+  for (const title of ['共有枠で実行中', '共有枠の空き待ち', 'レビュー待ち', '独立枠で実行中', '再認証待ち']) {
+    await page.getByRole('region', { name: 'Issue一覧' }).locator('small').filter({ hasText: title }).first().waitFor();
+  }
+  const search = page.getByRole('searchbox', { name: 'Issueを検索' });
+  await search.fill('独立枠で実行中');
+  assert.equal(await page.getByRole('region', { name: 'Issue一覧' }).getByRole('button').count(), 1);
+  await search.clear();
+  await open('セッション', 1440);
+  const sessions = page.getByRole('region', { name: 'セッション一覧' }).getByRole('button');
+  assert.ok(await sessions.count() >= 2);
+  await sessions.first().click();
+  await page.getByRole('dialog').getByText('Attempt ID', { exact: true }).waitFor();
+  await page.getByRole('dialog').getByText('Session ID', { exact: true }).waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  for (const width of [1440, 390, 844, 320, 1024]) {
+    await page.setViewportSize({ width, height: width === 844 ? 390 : width > 600 ? 900 : width === 320 ? 568 : 844 });
+    for (const scheme of ['light', 'dark']) {
+      await mode(scheme);
+      for (const [key, label] of sections) {
+        await open(label, width); await fits();
+        if (width === 1440 || width === 390) await capture([key, width, scheme].join('-'));
+      }
+      await open('プロジェクト', width);
+      const row = page.getByRole('region', { name: 'プロジェクト一覧' }).getByRole('button').first();
+      await row.focus(); await page.keyboard.press('Enter');
+      const dialog = page.getByRole('dialog');
+      await dialog.getByText('Project ID', { exact: true }).waitFor();
+      await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' });
+      assert.ok(await row.evaluate(node => node === document.activeElement), 'Escape restores keyboard focus');
+      await open('ダッシュボード', width);
+      await page.getByRole('region', { name: '利用枠', exact: true }).getByRole('button').first().click();
+      await dialog.getByText('Pool ID', { exact: true }).waitFor();
+      await dialog.getByRole('button', { name: '閉じる', exact: true }).click();
+    }
+    await page.emulateMedia({ colorScheme: 'light' });
+    await mode('system');
+    await page.locator('html[data-light]').waitFor({ state: 'attached' });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.locator('html[data-dark]').waitFor({ state: 'attached' });
+    console.log(width + 'px: seven runtime screens, light/dark/system, keyboard navigation, focus restoration, no page overflow.');
+  }
+  const previous = await revision();
+  await page.getByRole('button', { name: '最新の状態を取得' }).click();
+  await page.locator('[data-feed="live"]').waitFor();
+  assert.ok(await revision() >= previous, 'Manual refresh cannot cause rollback');
+  // A synthetic failed re-authorization must clear the current view, not
+  // silently substitute the #38 fixture or redisplay the last privileged data.
+  expectExpiry = true;
+  await page.route('**/api/v2/snapshot', route => route.fulfill({ status: 401, body: '' }));
+  await page.getByRole('button', { name: '最新の状態を取得' }).click();
+  await page.getByText(/認証が切れました/).waitFor();
+  assert.equal(await page.locator('[data-revision]').count(), 0);
+  assert.equal(await page.getByRole('navigation').count(), 0);
+  await context.close();
+  assert.deepEqual([...problems], []);
+  console.log('PASS: local authenticated launch, live snapshot and SSE, no fixture fallback or external requests.');
+} finally {
+  if (browser) await browser.close();
+  lines.close();
+  if (preview.exitCode === null) preview.kill();
+}

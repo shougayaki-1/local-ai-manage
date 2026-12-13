@@ -1,0 +1,404 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
+import {
+  Alert, Box, Button, ButtonBase, Chip, Divider, FormControlLabel, IconButton,
+  Radio, RadioGroup, Stack, TextField, Tooltip, Typography,
+} from '@mui/material';
+import { useColorScheme } from '@mui/material/styles';
+import type {
+  AccountStatus, AgentStatus, Freshness, IssueStatus, Observation, ProjectStatus, QuotaStatus,
+  ReviewStatus, RouteStatus, RuntimeSnapshot, TaskStatus,
+} from '../../../src/v2/runtime-status/contract.ts';
+import { AppShell } from '../components/AppShell.tsx';
+import { DetailDialog } from '../components/DetailDialog.tsx';
+import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
+import { NAV_ITEMS } from '../i18n/ja.ts';
+import type { NavSection, ThemeModeSetting } from '../types/v2.ts';
+import { freshness, identity, instant, poolWindow, quotaWait, reason, reconciling, state } from './presentation.ts';
+import type { View } from './feed.ts';
+
+type Detail = { kind: 'task' | 'agent' | 'account' | 'quota' | 'issue' | 'project' | 'review'; id: string };
+type Select = (item: Detail) => void;
+type Tone = 'primary' | 'warning' | 'success' | 'error' | 'neutral';
+const projectState = { enabled: '有効', paused: '一時停止', disabled: '無効' };
+const gateState = { idle: '空き', reserved: '予約中', released: '解放済み', reconciling: '照合待ち' };
+const authState = { authorized: '認証済み', expired: '認証期限切れ', denied: '認証拒否', unknown: '不明', unavailable: '利用不能' };
+const agentName = { codex: 'Codex', claude_code: 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode', unknown: '不明' };
+const verification = { passed: '合格', failed: '失敗', blocked: '検証不可', unmeasured: '未計測', stale: '古い情報' };
+const approval = { pending: '承認待ち', granted: '承認済み', rejected: '却下', revoked: '承認取消', stale: '承認の再確認が必要', unmeasured: '未計測' };
+const poolState = { available: '利用可能', limited: '利用制限中', unknown: '不明', unavailable: '利用不能' };
+const recovery = { none: '不要', review: '要確認', blocked: '復旧不可', reconciling: '照合待ち' };
+const attemptState = { reserved: '予約済み', launching: '起動中', running: '実行中', succeeded: '成功', failed: '失敗', interrupted: '中断', reconcile_required: '照合待ち' };
+const sessionState = { active: '実行中', resumable: '再開可能', invalid: '無効', unknown: '不明' };
+const reserveState = { reserved: '予約済み', launching: '起動中', active: '使用中', reconciling: '照合待ち', released: '解放済み' };
+const statusLabel = { live: '接続済み', loading: '読み込み中', connecting: '接続中', refreshing: '再取得中', expired: '認証期限切れ', offline: '切断', invalid: '再照合中' };
+const short = (id: string) => id.slice(0, 4) + '…' + id.slice(-8);
+const projectName = (project: ProjectStatus) => project.repository ?? 'Repository ' + project.repositoryId;
+const attention = (t: TaskStatus) => ['failed', 'blocked', 'approval_required'].includes(t.status)
+  || t.waitReason === 'auth_error' || t.recovery === 'review' || reconciling(t);
+const taskTone = (t: TaskStatus): Tone => {
+  if (t.status === 'running' || t.status === 'verifying') return 'primary';
+  if (t.status === 'failed' || t.status === 'blocked' || t.waitReason === 'auth_error') return 'error';
+  if (t.status === 'completed') return 'success';
+  return quotaWait(t) || attention(t) ? 'warning' : 'neutral';
+};
+function Tag({ text, tone = 'neutral' }: { text: string; tone?: Tone }) {
+  return <Chip component="span" size="small" color={tone === 'neutral' ? 'default' : tone} label={text}
+    sx={{ fontWeight: 620, height: 25, fontSize: '.76rem', maxWidth: '100%' }} />;
+}
+function Age({ value }: { value: Freshness }) {
+  return <Tag text={freshness[value]} tone={value === 'current' ? 'success' : value === 'stale' || value === 'reconciling' ? 'warning' : 'neutral'} />;
+}
+function Facts({ rows }: { rows: [string, ReactNode][] }) {
+  return <dl className="runtime-data">{rows.flatMap(([title, value]) => [
+    <dt key={title + ':key'}>{title}</dt>, <dd key={title + ':value'}>{value ?? '不明'}</dd>,
+  ])}</dl>;
+}
+function Observed({ fact }: { fact: Observation }) {
+  return <Facts rows={[
+    ['鮮度', <Age value={fact.freshness} />], ['観測日時', instant(fact.observedAt)],
+    ['有効期限', instant(fact.validUntil, '未設定')],
+  ]} />;
+}
+function Route({ s, route, title }: { s: RuntimeSnapshot; route: RouteStatus | null; title: string }) {
+  const account = s.accounts.find(a => a.id === route?.accountId);
+  const agent = s.agents.find(a => a.id === route?.agentId);
+  return <Stack spacing={1}>
+    <Typography component="h3">{title}</Typography>
+    {route ? <Facts rows={[
+      ['エージェント', agent ? agentName[agent.kind] + ' · ' + route.agentId : route.agentId],
+      ['Provider ID', route.providerId],
+      ['アカウント', account?.alias ? account.alias + ' · ' + account.id : route.accountId ?? '未指定'],
+      ['モデル', route.model ?? '未計測'], ['推論強度', route.effort ?? '未計測'],
+      ['Quota Pool', route.poolIds.join('\n') || '未設定'],
+    ]} /> : <Typography variant="body2" color="text.secondary">未計測</Typography>}
+  </Stack>;
+}
+function Group({ name, action, children }: { name: string; action?: ReactNode; children: ReactNode }) {
+  return <section aria-label={name}>
+    <div className="section-heading"><Typography component="h2">{name}</Typography>{action}</div>
+    {children}
+  </section>;
+}
+function Rows({ count, children, empty = '該当する項目はありません' }: { count: number; children: ReactNode; empty?: string }) {
+  return count ? <ul className="list">{children}</ul> : <div className="empty">{empty}</div>;
+}
+function Entry({ title, tags, info, sub, onClick }: { title: ReactNode; tags?: ReactNode; info?: ReactNode; sub?: ReactNode; onClick: () => void }) {
+  return <li><ButtonBase onClick={onClick}>
+    <span className="entry">
+      <span className="line"><strong>{title}</strong>{tags}</span>
+      {info && <small>{info}</small>}
+      {sub && <small>{sub}</small>}
+    </span>
+    <MaterialSymbol name="chevron_right" sx={{ color: 'text.secondary' }} />
+  </ButtonBase></li>;
+}
+function TaskRows({ s, tasks, select, sessions = false }: { s: RuntimeSnapshot; tasks: TaskStatus[]; select: Select; sessions?: boolean }) {
+  return <Rows count={tasks.length} empty={sessions ? '記録されたセッションはありません' : '該当するタスクはありません'}>
+    {tasks.map(t => {
+      const { issue, label } = identity(s, t);
+      const attempt = t.attempt, session = attempt?.session;
+      const route = attempt?.effectiveRoute;
+      const info = t.stopReason ?? t.waitReason;
+      return <Entry key={t.id} title={label} tags={<Tag text={state[t.status]} tone={taskTone(t)} />}
+        info={info ? [issue?.title, reason(info)].filter(Boolean).join(' · ') : issue?.title}
+        sub={<>{session && <>{sessions && <code>{session.id} · </code>}進捗 {session.progressEvents}件 · </>}
+          {route ? <>{route.model ?? 'モデル未計測'} · {route.effort ?? '推論強度未計測'}</>
+            : attempt ? '実行モデル未計測' : '起動前'}</>}
+        onClick={() => select({ kind: 'task', id: t.id })} />;
+    })}
+  </Rows>;
+}
+function Pools({ s, select }: { s: RuntimeSnapshot; select: Select }) {
+  return <Group name="利用枠">
+    <Rows count={s.quota.length} empty="利用枠は未計測です">
+      {s.quota.map(q => <Entry key={q.id} title={poolWindow(q.window)} tags={<Age value={q.freshness} />}
+        info={<><b>{q.remaining === null ? '残量不明' : '残り ' + q.remaining + '枠'}</b> · 予約中 {q.held}枠 · {poolState[q.status]}</>}
+        sub={<>Pool <code>{short(q.id)}</code> · リセット {instant(q.resetsAt, '不明')}</>}
+        onClick={() => select({ kind: 'quota', id: q.id })} />)}
+    </Rows>
+  </Group>;
+}
+function Accounts({ s, select, onlyAlerts = false }: { s: RuntimeSnapshot; select: Select; onlyAlerts?: boolean }) {
+  const accounts = onlyAlerts ? s.accounts.filter(a => a.auth !== 'authorized' || a.freshness !== 'current') : s.accounts;
+  if (onlyAlerts && !accounts.length) return null;
+  return <Group name={onlyAlerts ? '確認が必要なアカウント' : 'アカウント'}>
+    <Rows count={accounts.length}>
+      {accounts.map(a => <Entry key={a.id} title={a.alias ?? short(a.id)}
+        tags={<Tag text={authState[a.auth]} tone={a.auth === 'expired' || a.auth === 'denied' ? 'error' : 'neutral'} />}
+        info={<>認証状態の鮮度：{freshness[a.freshness]} · 観測 {instant(a.observedAt)}</>}
+        onClick={() => select({ kind: 'account', id: a.id })} />)}
+    </Rows>
+  </Group>;
+}
+
+function Dashboard({ s, select }: { s: RuntimeSnapshot; select: Select }) {
+  const running = s.tasks.filter(t => t.status === 'running');
+  const waiting = s.tasks.filter(quotaWait);
+  const important = s.tasks.filter(t => attention(t) || ['paused', 'queued', 'review', 'quota_wait'].includes(t.status));
+  const counters = [
+    ['play_circle', '実行中', running.length], ['schedule', '利用枠待ち', waiting.length],
+    ['manage_search', '照合待ち', s.tasks.filter(reconciling).length],
+    ['rate_review', 'レビュー対象', s.reviews.length],
+  ] as const;
+  return <>
+    <div className="totals" role="group" aria-label="実行状況">
+      {counters.map(([icon, title, count]) => <div className="metric" key={icon}>
+        <span className="symbol"><MaterialSymbol name={icon} size={22} filled /></span>
+        <div className="number"><small>{title}</small><b>{count}</b></div>
+      </div>)}
+    </div>
+    <div className="overview">
+      <Stack spacing={2.5} sx={{ minWidth: 0 }}>
+        <Group name="実行中のタスク"><TaskRows s={s} tasks={running} select={select} /></Group>
+        <Group name="待機・要確認"><TaskRows s={s} tasks={important} select={select} /></Group>
+      </Stack>
+      <Stack spacing={2.5} sx={{ minWidth: 0 }}>
+        <Pools s={s} select={select} />
+        <Accounts s={s} select={select} onlyAlerts />
+      </Stack>
+    </div>
+  </>;
+}
+function Issues({ s, select }: { s: RuntimeSnapshot; select: Select }) {
+  const [query, setQuery] = useState('');
+  const needle = query.trim().toLocaleLowerCase('ja-JP');
+  const rows = s.projects.flatMap(p => p.issues.map(i => ({ p, i })))
+    .filter(({ p, i }) => [projectName(p), '#' + i.number, i.title ?? '', i.id].join(' ').toLocaleLowerCase('ja-JP').includes(needle));
+  return <>
+    <TextField size="small" label="Issueを検索" placeholder="リポジトリ名・番号・件名" type="search" value={query}
+      sx={{ width: '100%', maxWidth: 520 }} onChange={e => setQuery(e.target.value)} />
+    <Group name="Issue一覧">
+      <Rows count={rows.length}>{rows.map(({ p, i }) => {
+        const tasks = s.tasks.filter(t => t.projectId === p.id && t.issueId === i.id);
+        return <Entry key={i.id} title={projectName(p) + (i.number ? ' #' + i.number : '')}
+          tags={tasks.length ? tasks.map(t => <Tag key={t.id} text={state[t.status]} tone={taskTone(t)} />) : <Tag text="未投入" />}
+          info={i.title} sub={i.waitReason && reason(i.waitReason)}
+          onClick={() => select({ kind: 'issue', id: i.id })} />;
+      })}</Rows>
+    </Group>
+  </>;
+}
+function Projects({ s, select }: { s: RuntimeSnapshot; select: Select }) {
+  return <Group name="プロジェクト一覧"><Rows count={s.projects.length}>
+    {s.projects.map(p => <Entry key={p.id} title={projectName(p)}
+      tags={<Tag text={projectState[p.status]} tone={p.status === 'enabled' ? 'primary' : 'warning'} />}
+      info={<>Gate：{gateState[p.gate]} · Issue {p.issues.length}件 · ポリシー {p.policyRevision ?? '未計測'}</>}
+      onClick={() => select({ kind: 'project', id: p.id })} />)}
+  </Rows></Group>;
+}
+function Agents({ s, select }: { s: RuntimeSnapshot; select: Select }) {
+  return <div className="overview">
+    <Stack spacing={2.5} sx={{ minWidth: 0 }}>
+      <Group name="エージェント一覧"><Rows count={s.agents.length}>
+        {s.agents.map(a => <Entry key={a.id} title={agentName[a.kind]}
+          tags={<Age value={a.freshness} />}
+          info={availability(a) + ' · ' + short(a.id) + ' · 観測 ' + instant(a.observedAt)}
+          onClick={() => select({ kind: 'agent', id: a.id })} />)}
+      </Rows></Group>
+      <Accounts s={s} select={select} />
+    </Stack>
+    <Pools s={s} select={select} />
+  </div>;
+}
+function availability(a: AgentStatus) {
+  return { available: '利用可能', unavailable: '利用不能', unknown: '不明' }[a.availability];
+}
+function Reviews({ s, select }: { s: RuntimeSnapshot; select: Select }) {
+  return <Group name="レビュー一覧"><Rows count={s.reviews.length}>
+    {s.reviews.map(r => {
+      const task = s.tasks.find(t => t.id === r.taskId)!;
+      return <Entry key={r.taskId} title={identity(s, task).label}
+        tags={<Tag text={approval[r.approval]} tone={r.approval === 'granted' ? 'success' : 'warning'} />}
+        info={'検証：' + verification[r.verification] + ' · ' + (r.draftPrId ? '合成Draft PR作成済み' : '未公開')}
+        sub={r.diff && <code>{r.diff.base.slice(0, 12)} → {r.diff.head.slice(0, 12)}</code>}
+        onClick={() => select({ kind: 'review', id: r.taskId })} />;
+    })}
+  </Rows></Group>;
+}
+function Settings({ s, themeMode, onTheme }: { s: RuntimeSnapshot; themeMode: ThemeModeSetting; onTheme: (mode: ThemeModeSetting) => void }) {
+  return <>
+    <Group name="外観">
+      <RadioGroup row aria-label="表示テーマ" value={themeMode} onChange={(_, v) => onTheme(v as ThemeModeSetting)}>
+        <FormControlLabel value="system" control={<Radio size="small" />} label="システムに合わせる" />
+        <FormControlLabel value="light" control={<Radio size="small" />} label="ライト" />
+        <FormControlLabel value="dark" control={<Radio size="small" />} label="ダーク" />
+      </RadioGroup>
+    </Group>
+    <Divider />
+    <Group name="接続先と観測時刻"><Facts rows={[
+      ['環境', '合成環境（ローカル）'], ['権限', '読み取り専用'], ['新規実行', s.paused ? '一時停止中' : '有効'],
+      ['世代', s.generation], ['revision', s.revision], ['観測時刻', instant(s.observedAt) + ' JST'], ['cursor', s.cursor],
+      ['本番接続', '利用不能'], ['実アカウント', '利用不能'], ['GitHubへの公開', '利用不能'],
+    ]} /></Group>
+  </>;
+}
+
+function ProjectDetail({ p }: { p: ProjectStatus }) {
+  return <Facts rows={[
+    ['Project ID', p.id], ['リポジトリ', p.repository], ['Repository ID', p.repositoryId],
+    ['ポリシー', p.policyRevision], ['実行設定', projectState[p.status]], ['Gate', gateState[p.gate]], ['Issue', p.issues.length + '件'],
+  ]} />;
+}
+function IssueDetail({ s, issue, select }: { s: RuntimeSnapshot; issue: IssueStatus; select: Select }) {
+  return <>
+    <Facts rows={[
+      ['件名', issue.title], ['Issue ID', issue.id], ['待機理由', reason(issue.waitReason)],
+      ['次回試行', instant(issue.retryAt, '未定')],
+    ]} />
+    <Route s={s} route={issue.route} title="Issueの実行設定" />
+    <Stack sx={{ alignItems: 'flex-start' }}>{s.tasks.filter(t => t.issueId === issue.id).map(t =>
+      <Button key={t.id} onClick={() => select({ kind: 'task', id: t.id })}>タスク {short(t.id)} · {state[t.status]}</Button>)}</Stack>
+  </>;
+}
+function TaskDetail({ s, task: t, select }: { s: RuntimeSnapshot; task: TaskStatus; select: Select }) {
+  const { issue, project } = identity(s, t), a = t.attempt, session = a?.session;
+  return <>
+    <Facts rows={[
+      ['件名', issue?.title], ['Task ID', t.id], ['タスク状態', state[t.status]], ['タスクのrevision', t.revision],
+      ['待機理由', reason(t.waitReason)], ['停止理由', reason(t.stopReason)], ['復旧', recovery[t.recovery]],
+      ['Checkpoint', t.checkpointId ?? 'なし'], ['現在のGate', project ? gateState[project.gate] : null],
+    ]} />
+    {a ? <>
+      <Typography component="h3">Attempt {a.number}</Typography>
+      <Facts rows={[
+        ['Attempt ID', a.id], ['工程', { plan: '計画', implement: '実装', repair: '修正' }[a.stage]], ['実行状態', attemptState[a.status]],
+        ['予約', reserveState[a.reservation]], ['Gate確認', a.gateConfirmed ? '確認済み' : '未確認'],
+        ['最新の連番', a.lastSequence], ['未処理の報告', a.pendingReports + '件'],
+      ]} />
+      <Typography component="h3">セッション</Typography>
+      {session ? <Facts rows={[
+        ['Session ID', session.id], ['状態', sessionState[session.status]], ['進捗報告', session.progressEvents + '件'],
+        ['最終応答', instant(t.telemetry.heartbeatAt)],
+      ]} /> : <Typography variant="body2">セッションは未確認です</Typography>}
+      <Observed fact={t.telemetry} />
+      <Route s={s} route={a.effectiveRoute} title="実行時の確認値" />
+      <Route s={s} route={a.route} title="予約時の設定値" />
+    </> : <Typography variant="body2">まだ実行予約がありません。</Typography>}
+    {s.reviews.some(r => r.taskId === t.id) &&
+      <Button onClick={() => select({ kind: 'review', id: t.id })}>検証結果と差分を確認</Button>}
+  </>;
+}
+function AccountDetail({ s, a }: { s: RuntimeSnapshot; a: AccountStatus }) {
+  return <>
+    <Facts rows={[['Account ID', a.id], ['認証状態', authState[a.auth]], ['Provider ID', a.providerId]]} />
+    <Observed fact={a} />
+    {a.routes.map((r, i) => <Route s={s} key={i} route={r} title={'実行設定 ' + (i + 1)} />)}
+  </>;
+}
+function PoolDetail({ q }: { q: QuotaStatus }) {
+  return <>
+    <Facts rows={[
+      ['Pool ID', q.id], ['期間', q.window], ['状態', poolState[q.status]], ['残り', q.remaining === null ? '不明' : q.remaining + '枠'],
+      ['予約中', q.held + '枠'], ['リセット', instant(q.resetsAt, '不明')], ['次回試行', instant(q.retryAt, '未定')],
+    ]} />
+    <Observed fact={q} />
+  </>;
+}
+function ReviewDetail({ r }: { r: ReviewStatus }) {
+  return <>
+    <Facts rows={[
+      ['検証結果', verification[r.verification]], ['差分の承認', approval[r.approval]],
+      ['承認の有効期限', instant(r.approvalExpiresAt, '未設定')],
+      ['Checkpoint', r.checkpointId ?? 'なし'], ['合成Draft PR', r.draftPrId ?? '未作成'],
+    ]} />
+    <Typography component="h3">差分の識別情報</Typography>
+    {r.diff ? <Facts rows={[['比較元', r.diff.base], ['対象HEAD', r.diff.head], ['ダイジェスト', r.diff.digest]]} />
+      : <Typography variant="body2">差分は未確認です。</Typography>}
+  </>;
+}
+// Keep only identity in local state. Each open detail resolves again against
+// the very same immutable snapshot that supplies the parent list and badges.
+function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, ReactNode] | undefined {
+  const { id, kind } = detail;
+  if (kind === 'project') {
+    const p = s.projects.find(p => p.id === id);
+    if (p) return [projectName(p), <ProjectDetail p={p} />];
+  }
+  if (kind === 'issue') {
+    const p = s.projects.find(p => p.issues.some(i => i.id === id)), issue = p?.issues.find(i => i.id === id);
+    if (p && issue) return [projectName(p) + (issue.number ? ' #' + issue.number : ''), <IssueDetail s={s} issue={issue} select={select} />];
+  }
+  if (kind === 'task') {
+    const t = s.tasks.find(t => t.id === id);
+    if (t) return [identity(s, t).label, <TaskDetail s={s} task={t} select={select} />];
+  }
+  if (kind === 'agent') {
+    const a = s.agents.find(a => a.id === id);
+    if (a) return [agentName[a.kind], <>
+      <Facts rows={[['Agent ID', a.id], ['状態', availability(a)]]} />
+      <Observed fact={a} />
+      {s.accounts.flatMap(account => account.routes.filter(r => r.agentId === a.id).map((r, i) =>
+        <Route key={account.id + i} s={s} route={r} title={account.alias ?? short(account.id)} />))}
+    </>];
+  }
+  if (kind === 'account') {
+    const a = s.accounts.find(a => a.id === id);
+    if (a) return [a.alias ?? short(a.id), <AccountDetail s={s} a={a} />];
+  }
+  if (kind === 'quota') {
+    const q = s.quota.find(q => q.id === id);
+    if (q) return ['利用枠 · ' + poolWindow(q.window), <PoolDetail q={q} />];
+  }
+  if (kind === 'review') {
+    const r = s.reviews.find(r => r.taskId === id);
+    const t = s.tasks.find(t => t.id === id);
+    if (r && t) return ['レビュー · ' + identity(s, t).label, <ReviewDetail r={r} />];
+  }
+}
+export function Workspace({ view, refresh }: { view: View & { snapshot: RuntimeSnapshot }; refresh: () => void }) {
+  const [page, setPage] = useState<NavSection>('dashboard');
+  const [detail, setDetail] = useState<Detail>();
+  const { mode, setMode } = useColorScheme();
+  const s = view.snapshot, connected = view.link === 'live';
+  const detailContent = useMemo(() => detail && selected(s, detail, setDetail), [s, detail]);
+  const title = NAV_ITEMS.find(n => n.id === page)!.label;
+  const navigate = (next: NavSection) => {
+    if (page === next) window.scrollTo(0, 0);
+    setPage(next);
+    setDetail(undefined);
+  };
+  useEffect(() => {
+    document.title = title + ' · Local AI Manage v2';
+    window.scrollTo(0, 0);
+  }, [title]);
+  const sections = {
+    dashboard: <Dashboard s={s} select={setDetail} />,
+    projects: <Projects s={s} select={setDetail} />,
+    issues: <Issues s={s} select={setDetail} />,
+    sessions: <Group name="セッション一覧"><TaskRows s={s} tasks={s.tasks.filter(t => t.attempt?.session)} select={setDetail} sessions /></Group>,
+    agents: <Agents s={s} select={setDetail} />,
+    reviews: <Reviews s={s} select={setDetail} />,
+    settings: <Settings s={s} themeMode={mode ?? 'system'} onTheme={setMode} />,
+  };
+  const connection = connected ? (s.paused ? '新規実行を一時停止中' : '合成環境に接続済み') : statusLabel[view.link];
+  const warning = !connected && <Alert severity="warning" role="status">
+    {view.link === 'invalid' ? '受信データが一致しないため、再取得しています。' : '接続を確認しています。'}最後に確認できた情報を表示中です。
+  </Alert>;
+  return <AppShell activeNav={page} onSelectNav={navigate} globalPaused={s.paused} daemonConnected={connected}
+    globalConcurrency={null} runningCount={s.tasks.filter(t => t.status === 'running').length}
+    attentionCount={s.tasks.filter(attention).length} pendingReviewCount={s.reviews.filter(r => !r.draftPrId).length}
+    themeMode={mode ?? 'system'} onChangeThemeMode={setMode}
+    runtime={{ status: connection, action: <Tag text="読み取り専用" /> }}>
+    <Box className="runtime" data-revision={s.revision} data-observed-at={s.observedAt} data-feed={view.link}>
+      <header>
+        <Typography component="h1">{title}</Typography>
+        <div className="meta">
+          <Box component="span" sx={{ display: { sm: 'none' } }}>{connection}</Box>
+          <span>rev. {s.revision}</span><time dateTime={new Date(s.observedAt).toISOString()}>{instant(s.observedAt)} JST</time>
+        </div>
+        <Tooltip title="最新の状態を取得"><IconButton aria-label="最新の状態を取得" sx={{ p: 1.25 }} onClick={refresh}>
+          <MaterialSymbol name="refresh" />
+        </IconButton></Tooltip>
+      </header>
+      {warning}
+      {sections[page]}
+      {detail && <DetailDialog title={detailContent?.[0] ?? '表示内容が更新されました'} onClose={() => setDetail(undefined)}>
+        <Stack className="runtime-detail" spacing={2}>
+          {warning}
+          {detailContent?.[1] ?? 'このデータは現在の状態に含まれていません。'}
+        </Stack>
+      </DetailDialog>}
+    </Box>
+  </AppShell>;
+}
