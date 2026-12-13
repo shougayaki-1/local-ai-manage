@@ -52,7 +52,7 @@ export interface OwnershipLedger {
   transaction<T>(repositoryId: string, action: (entry: {
     read(): Ownership | null;
     readCleared(runId: string): ClearedRun | null;
-    write(state: Ownership, receipt?: TransferReceipt, cleared?: ClearedRun): void;
+    write(state: Ownership, receipt?: TransferReceipt, cleared?: ClearedRun, launchRevision?: number): void;
   }) => T): T;
 }
 
@@ -88,7 +88,7 @@ const deny = (reason: Denial): Result<never> => ({ ok: false, reason });
 const opposite = (engine: Engine): Engine => engine === "v1" ? "v2" : "v1";
 const sameOwner = (a: Owner, b: Owner) => a.engine === b.engine && a.epoch === b.epoch;
 
-function valid(state: Ownership | null, repositoryId: string): state is Ownership {
+export function validOwnership(state: Ownership | null, repositoryId: string): state is Ownership {
   return !!state &&
     (state.owner?.engine === "v1" || state.owner?.engine === "v2") &&
     nonempty(state.owner.epoch) &&
@@ -214,7 +214,7 @@ export class OwnershipGate {
       if (evidence.settledRunId === intent.gateRunId) return deny("unreconciled");
       const blocked = this.verify(evidence, ["v1"]);
       if (blocked) return blocked;
-      write({ ...state, run: { ...state.run, phase: "released" } });
+      write({ ...state, run: { ...state.run, phase: "released" } }, undefined, undefined, revision);
       return allow(execution);
     });
   }
@@ -405,8 +405,8 @@ export class OwnershipGate {
     try {
       return this.ledger.transaction(repo, entry => {
         const state = entry.read();
-        if (!valid(state, repo)) return deny("unknown_ownership");
-        return action(state, (next, receipt, cleared) => entry.write(next, receipt, cleared), runId => entry.readCleared(runId));
+        if (!validOwnership(state, repo)) return deny("unknown_ownership");
+        return action(state, (...args) => entry.write(...args), runId => entry.readCleared(runId));
       });
     } catch {
       return deny("unavailable");
@@ -414,7 +414,7 @@ export class OwnershipGate {
   }
 }
 
-type WriteOwnership = (next: Ownership, receipt?: TransferReceipt, cleared?: ClearedRun) => void;
+type WriteOwnership = (next: Ownership, receipt?: TransferReceipt, cleared?: ClearedRun, launchRevision?: number) => void;
 type Change<T> = (
   state: Ownership,
   write: WriteOwnership,
