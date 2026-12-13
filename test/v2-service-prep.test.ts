@@ -93,3 +93,26 @@ test('invalid target does not call the port; transport errors are not returned',
   assert.deepEqual(b.blockers, ['unavailable']);
   assert.doesNotMatch(JSON.stringify(b), /sample token/);
 });
+
+test('the observation sees only declared identifiers and never unrelated fields', async () => {
+  const mixed = { ...target, secret: 'not-for-observation', resumePayload: ['not-for-observation'] };
+  const result = await exerciseReadiness(mixed, { kind: 'disposable-exercise', async inspect(seen) {
+    assert.deepEqual(Object.keys(seen).sort(), Object.keys(target).sort());
+    assert.deepEqual(seen, target);
+    return prepared;
+  } }, () => 15);
+  assert.equal(result.state, 'fixture-ready');
+});
+
+test('input and probe metadata read faults return only the safe unavailable reason', async () => {
+  const probe = {
+    get kind(): 'disposable-exercise' { throw Error('not for display'); },
+    async inspect() { return prepared; },
+  };
+  const answer = await exerciseReadiness(target, probe, () => 15);
+  assert.deepEqual(answer.blockers, ['unavailable']);
+  assert.doesNotMatch(JSON.stringify(answer), /not for display/);
+  const malformed = { ...target, get exerciseId(): string { throw Error('not for display'); } };
+  const response = await exerciseReadiness(malformed, { kind: 'disposable-exercise', async inspect() { return prepared; } }, () => 15);
+  assert.deepEqual(response.blockers, ['unavailable']);
+});

@@ -83,17 +83,19 @@ const integer = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0;
 
 export async function exerciseReadiness(input: ExerciseTarget, probe: PreparationProbe,
   clock: () => number): Promise<ReadinessReport> {
-  if (!input || !opaque(input.exerciseId) || !opaque(input.repoId) || !opaque(input.worktreeId) || !opaque(input.accountId)
-    || !opaque(input.model) || !opaque(input.effort) || !opaque(input.inputStamp)
-    || !integer(input.authGeneration) || !integer(input.ownerEpoch)) return report(['invalid-target']);
-  if (probe?.kind !== 'disposable-exercise') return report(['not-a-fixture']);
-  // Copy the expected identity across the asynchronous observation. The
-  // adapter cannot change the target in place while a check is in progress.
-  const target = Object.freeze({ ...input });
   try {
-    const claim = await probe.inspect(target);
-    if (claim?.value !== 'fixture') return report(['not-a-fixture']);
-    const s = structuredClone(claim);
+    if (!input) return report(['invalid-target']);
+    // Project only the allowed fields, once, before validation. In particular,
+    // don't copy unrelated metadata or permit a changed value between reads.
+    const target = Object.freeze({ exerciseId: input.exerciseId, repoId: input.repoId, worktreeId: input.worktreeId,
+      ownerEpoch: input.ownerEpoch, accountId: input.accountId, authGeneration: input.authGeneration,
+      model: input.model, effort: input.effort, inputStamp: input.inputStamp });
+    if (!opaque(target.exerciseId) || !opaque(target.repoId) || !opaque(target.worktreeId) || !opaque(target.accountId)
+      || !opaque(target.model) || !opaque(target.effort) || !opaque(target.inputStamp)
+      || !integer(target.authGeneration) || !integer(target.ownerEpoch)) return report(['invalid-target']);
+    if (probe?.kind !== 'disposable-exercise') return report(['not-a-fixture']);
+    const s = structuredClone(await probe.inspect(target));
+    if (s?.value !== 'fixture') return report(['not-a-fixture']);
     const now = clock();
     if (!integer(now) || !integer(s.window?.at) || !integer(s.window?.until)
       || s.window.at > now || s.window.until <= now) return report(['stale-observation']);
