@@ -1,0 +1,211 @@
+{
+  "scope": "Scheduler #36 / committed-state ordering and contention #42. No GUI, production migration or merge approval. Synthetic local hosts and credentials only.",
+  "base": "149f8d60542deb86249dbabda14b70c8735a8f02",
+  "environment": "linux/x64; Node v24.24.0; SQLite 3.54.1",
+  "preservedStage2Tree": "e103bf75a27af306540847071922d27c0ee5b575",
+  "independentAssets": {
+    "timing.test.mjs": "3b03431b376e83dd9b7df53a49706efbba0535b147e153c7fc03e8323d5e699c",
+    "durability.test.mjs": "43d9529693124897e128ca2befca75815bf5348540afeade37aced74d4265b45",
+    "restore.test.mjs": "46a6736ec04a0f9a7ba51b3adbd368e462d23a593f25cad03155725e466a86cf",
+    "README.md": "60c444d1b4249d0056cef2a74df0116b9a72fa267493fd4dfe9e5fd6b756b575",
+    "skew.test.mjs": "7e470d2e1ef585d24e5cfe84357a3913701d4832371ac75fb293f69de9dcb8e4",
+    "quota.test.mjs": "91b8e163b2f40e4382d27d964792fcb5e1d49e9a4e233fc8064a2b8e397497b2",
+    "session.test.mjs": "d5d092edcf37d63e0370b77c406e557280d47ea08a77a67d2cdaa6a757cc4445",
+    "contest.mjs": "d770d7c6e89540408a46d35ff15e7f26a2ebb3eda2abddafe81ebc12002f3b96",
+    "concurrency.test.mjs": "e48c208635934ed4a1dbe139bc62dae3966f6a781cdac31ad322f8feb994838b",
+    "fixture.mjs": "ea8e25875fab5f0553fe5f62940ec87663d7be0a113422fdba6fe5db2247ee4a",
+    "evidence.test.mjs": "effbbc499aca10b9faac5273202786d4be06a3a6de0a0e6d682092735be471ce",
+    "capacity.test.mjs": "ff4948a89ce41bad15d54da9c00ae1fb9f27cb8c09dd42911a86bfa7094d097a"
+  },
+  "initial": {
+    "head": "88fd039a0a0eba7fe10b56ca1e206c43fd9a13c4",
+    "tree": "1b9902406cd2cb970cb919dea4b273550faead39",
+    "decision": "REJECT",
+    "suites": {
+      "independent36": {
+        "tests": 60,
+        "pass": 54,
+        "fail": 6,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0,
+        "failedCases": [
+          "skewed observer: reduced numeric value fences a stale sibling until fresh measurement",
+          "skewed observer: missing numeric value fences a stale sibling until fresh measurement",
+          "skewed observer: conflicting numeric replay fences a stale sibling until fresh measurement",
+          "skewed observer: more recent topology fences a stale sibling until fresh measurement",
+          "progress before spawn during continuous unrelated SQLite updates",
+          "progress before activate during continuous unrelated SQLite updates"
+        ]
+      },
+      "scheduler36": {
+        "tests": 34,
+        "pass": 34,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "preservedStage2": {
+        "tests": 60,
+        "pass": 60,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "integration": {
+        "tests": 56,
+        "pass": 56,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "relatedRegression": {
+        "tests": 261,
+        "pass": 261,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "workerSupervisor": {
+        "tests": 25,
+        "pass": 1,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 24,
+        "todo": 0
+      }
+    }
+  },
+  "round1": {
+    "head": "360d44548cb2fcc5d3e31d89044b613894e9b0e8",
+    "tree": "98201eeef24a2afb89c8980a63e0e6ebdfb80073",
+    "decision": "ACCEPT",
+    "suites": {
+      "independent36": {
+        "tests": 60,
+        "pass": 60,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "scheduler36": {
+        "tests": 36,
+        "pass": 36,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "preservedStage2": {
+        "tests": 60,
+        "pass": 60,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "integration": {
+        "tests": 56,
+        "pass": 56,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "relatedRegression": {
+        "tests": 261,
+        "pass": 261,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 0,
+        "todo": 0
+      },
+      "workerSupervisor": {
+        "tests": 25,
+        "pass": 1,
+        "fail": 0,
+        "cancelled": 0,
+        "skipped": 24,
+        "todo": 0
+      },
+      "repeatsOfConcurrencySkewTiming": [
+        {
+          "tests": 20,
+          "pass": 20,
+          "fail": 0,
+          "cancelled": 0,
+          "skipped": 0,
+          "todo": 0
+        },
+        {
+          "tests": 20,
+          "pass": 20,
+          "fail": 0,
+          "cancelled": 0,
+          "skipped": 0,
+          "todo": 0
+        },
+        {
+          "tests": 20,
+          "pass": 20,
+          "fail": 0,
+          "cancelled": 0,
+          "skipped": 0,
+          "todo": 0
+        },
+        {
+          "tests": 20,
+          "pass": 20,
+          "fail": 0,
+          "cancelled": 0,
+          "skipped": 0,
+          "todo": 0
+        },
+        {
+          "tests": 20,
+          "pass": 20,
+          "fail": 0,
+          "cancelled": 0,
+          "skipped": 0,
+          "todo": 0
+        }
+      ]
+    },
+    "checks": {
+      "typecheck": "pass",
+      "lint": "pass",
+      "build": "pass",
+      "git diff --check": "pass"
+    }
+  },
+  "notes": [
+    "Results are per suite; do not sum overlapping or repeated tests.",
+    "macOS-only tests skipped here require separate macOS CI.",
+    "A trusted external position and fenced writers are required for offline restore. No live account, OS worker, or paid inference used."
+  ],
+  "archivedProof": {
+    "ciEvidenceCommit": "a6ca75451fe440beb019dc35c2ceaaa00edc186c",
+    "macOSRun": 49055148835,
+    "sourceSummarySHA256": "f579ad2b3fcaf181d72248935fb9968574eec9ea041bf0713914ca8585bd8ac6",
+    "normalization": "Copied the reviewer fixtures with EOF blank lines removed only; this does not change test behavior.",
+    "fixtureSHA256": {
+      "README.md": "60c444d1b4249d0056cef2a74df0116b9a72fa267493fd4dfe9e5fd6b756b575",
+      "capacity.test.mjs": "02d0d3f98476344df3a31a2a4e9eeb503e4e5b4409ca43a55fe23af4b1dfd8c4",
+      "concurrency.test.mjs": "e4a9bde74a1e3b4dbf4171427d0fe13833c4b2787a527eb2bc8257547884f245",
+      "contest.mjs": "7c0bad4490ee27e8fa6a305c1879dbbca2e211950433f0a7594b96c94f728ae2",
+      "durability.test.mjs": "5e88d348ac4029967e3c538cf7379be368cedf103fc22afb49a5707effc469ca",
+      "evidence.test.mjs": "6ea48cff1a11eaec5114a9f7a6bb5e0f14be014566f12042f6e9d9ddf6c75866",
+      "fixture.mjs": "0e7c8343cf4b50a0a43f9d8a44d3d144de0ae98195520aa296d4b0a74b7b68a6",
+      "quota.test.mjs": "b655bad0ea284034cc7f8db741607d0599f4cf8d63094b96795fec527061fdaa",
+      "restore.test.mjs": "53d9839805b0e29b782c09ee6c610cba7d034c37914d866d3361ebe851f8e667",
+      "session.test.mjs": "a65926931ad869363974f6adef0eb188540279748e6668c4c3ffed12febf4960",
+      "skew.test.mjs": "7e470d2e1ef585d24e5cfe84357a3913701d4832371ac75fb293f69de9dcb8e4",
+      "timing.test.mjs": "3b03431b376e83dd9b7df53a49706efbba0535b147e153c7fc03e8323d5e699c"
+    }
+  }
+}
