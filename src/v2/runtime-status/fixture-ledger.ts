@@ -170,14 +170,18 @@ export class FixtureLedger {
           approvals: [decision], now: decision.decidedAt });
         check(equal({ ...prior.execution, task }, execution), 'stale');
       } else check(equal(prior.execution, execution), 'stale');
-      const next = structuredClone(inspect(execution.attempt.spec, seal, structuredClone(saved)));
-      const { verification, independent, approval } = next;
-      check(verification.checkpointId === seal.id && sameScope(verification.scope, seal.scope)
-        && sameDiff(verification.diff, seal.diff) && verification.evidenceRef
-        && ['passed', 'failed'].includes(verification.verdict), 'verification_required');
       const { services, system } = this.#ctx;
       system.write(() => {
         this.#tip(cursor);
+        // Verify the current candidate, reviewer and operator *under* the
+        // writer, not on stale data sampled before acquiring it. This callback
+        // is synchronous and local to the disposable fixture.
+        permit();
+        const next = structuredClone(inspect(execution.attempt.spec, seal, structuredClone(saved)));
+        const { verification, independent, approval } = next;
+        check(verification.checkpointId === seal.id && sameScope(verification.scope, seal.scope)
+          && sameDiff(verification.diff, seal.diff) && verification.evidenceRef
+          && ['passed', 'failed'].includes(verification.verdict), 'verification_required');
         const now = time(services.clock.now());
         const record = matchingRecord(execution.attempt.spec, seal, verification, independent);
         check(!independent || record, 'review_required');

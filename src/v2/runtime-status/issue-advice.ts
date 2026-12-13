@@ -52,7 +52,10 @@ export function issueAdvice(frame: RuntimeSnapshot, actions: readonly ActionOpti
       return choose('queue', 'queue', false);
     }
     if (!attempt.gateConfirmed) return result('waiting');
-    if (attempt.status === 'interrupted') return choose('native_resume', 'native_resume', true);
+    if (attempt.status === 'interrupted') {
+      if (attempt.stage === 'repair' && option('native_resume')?.reason === 'unsupported') return result('blocked', true);
+      return choose('native_resume', 'native_resume', true);
+    }
     if (review?.verification === 'failed') return choose('handoff', 'handoff', true);
     if (review?.verification === 'unmeasured') return choose('verify', 'verify', true);
     if (review?.verification === 'passed') {

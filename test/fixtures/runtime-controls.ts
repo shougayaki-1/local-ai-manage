@@ -259,6 +259,9 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {},
         continue;
       }
       if (!attempt.gateConfirmed || task.recovery === 'reconciling') {
+        // Other rows may pass through the same status during automatic
+        // settlement. Only this known missing witness needs an operator.
+        if (attempt.id !== pending.plan.attemptId || attempt.status !== 'reconcile_required') continue;
         const { intent } = run.job;
         offer('reconcile', null, permit => command({ kind: 'reconcile', intent, permit }, async () => {
           check((await scheduler.recover(intent, note())).kind === 'settled', 'reconciling');

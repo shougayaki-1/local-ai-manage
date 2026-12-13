@@ -84,7 +84,7 @@ export function executionSummary(db: DatabaseSync, row: Record<string, unknown>)
   return e;
 }
 
-function taskView(db: DatabaseSync, e: Execution, row: Record<string, unknown>): TaskStatus {
+function taskView(db: DatabaseSync, e: Execution, row: Record<string, unknown>, interactive: boolean): TaskStatus {
   const { task, attempt, reservation } = e;
   const { id, projectId, issueId, status, checkpointId } = task;
   const confirmed = row.confirmed === 1;
@@ -94,7 +94,11 @@ function taskView(db: DatabaseSync, e: Execution, row: Record<string, unknown>):
   const progress = db.prepare(`SELECT COUNT(*) AS total FROM journal WHERE attempt=? AND stream='events'
     AND json_extract(item,'$.kind')='progress'`).get(attempt.id)!;
   const sessionId = attempt.sessionId ?? task.sessionId;
-  const recovery = e.evidenceConflict || row.blocked ? 'review'
+  // In the operations fixture, mandatory post-exit work runs automatically
+  // through Gate confirmation, Inbox processing, ACK and dispatch settlement.
+  // A transient blocked row during that interval is not a human decision.
+  const settling = interactive && row.active && (e.exitEvidence || confirmed || reservation.status === 'released');
+  const recovery = settling && !e.evidenceConflict ? 'reconciling' : e.evidenceConflict || row.blocked ? 'review'
     : reservation.status === 'reconciling' || status === 'reconcile_required' || row.active && e.exitEvidence && !confirmed
       ? 'reconciling' : status === 'blocked' ? 'blocked' : 'none';
   const outcome = attempt.completion?.outcome;
@@ -180,7 +184,7 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
     check(tasks.length + committed.length + waiting.length <= 256, 'display_limit');
     for (const row of committed) {
       const execution = executionSummary(db, row);
-      const task = taskView(db, execution, row);
+      const task = taskView(db, execution, row, interactive);
       check(task.projectId === projectId && task.attempt);
       if (row.active === 1) {
         const unresolved = execution.attempt.completion || execution.exitEvidence || task.recovery !== 'none'
