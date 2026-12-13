@@ -35,9 +35,11 @@ registryのcanonical path/origin確認後、package identity、bundle integrity�
 
 blockedはexit 2。他はexit 0だが、authorizesApplyは常にfalse。確認後のsource変更もあり得るため、plan成功だけでlive適用しない。
 
-### 現在の実環境との照合
+### 2026-10-04時点の実環境との照合
 
 2026-10-04の初回照合では開発版との相違でblockedだった。差異レビューで、専用cloneのVercel branch deployment抑止とcomponents全体の検証を確認した。これらを保持する専用bundleを追加し、現在の登録済みcloneの照合はready-for-review、basis=dedicated。patch SHA256は `4534935d791a5451f717e7529b943cd3dc3e0a47e4f772000bbe349931811868`。publication.mjsとverification.mjsはパッチ前後でbyte一致を検証する。2つのbundleを無条件に重ねず、全hashが一致する候補が1つだけの場合に選ぶ。稼働プロセスがどの版をロードしているかは、この照合だけでは確認できない。
+
+2026-12-12のIssue #40では、両バンドルのTelemetryを偽タイマーとローカルソケットで検証するよう更新した。現行版のSHA-256は各manifestを参照。旧版の適用済みファイルと新版のハッシュは異なるため、旧版の適用先には既存の照合規則によりblockedが返る。
 
 ## 適用前の運用手順（未実施）
 

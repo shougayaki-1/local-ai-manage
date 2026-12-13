@@ -2,7 +2,7 @@ import { open, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 // No free text enters this channel. It is diagnostic only, never an execution gate.
-export function createTelemetry(directory, repo, { now=Date.now, intervalMs=15_000 }={}) {
+export function createTelemetry(directory, repo, { now=Date.now, intervalMs=15_000, setInterval:schedule=setInterval, clearInterval:unschedule=clearInterval }={}) {
   let state=null, invocation=null, timer=null, stopped=false, sequence=0, events=[], signature=null;
   let lane=Promise.resolve(), queued=false;
   const runId=randomUUID();
@@ -30,7 +30,7 @@ export function createTelemetry(directory, repo, { now=Date.now, intervalMs=15_0
       state={issue:number(raw.current?.number),stage:['prepare','implement','publish'].includes(raw.current?.stage)?raw.current.stage:null,status:['idle','running','quota-wait','needs-human','failed'].includes(raw.status)?raw.status:'idle'};
       if(invocation?.issue!==state.issue)invocation=null;
       const next=JSON.stringify(state);if(signature!==next){signature=next;event('state');}
-      if(!timer){event('worker.started');timer=setInterval(()=>{void queue();},intervalMs);timer.unref();}
+      if(!timer){event('worker.started');timer=schedule(()=>queue(),intervalMs);timer?.unref?.();}
       await queue();
     },
     async launched() {
@@ -39,7 +39,7 @@ export function createTelemetry(directory, repo, { now=Date.now, intervalMs=15_0
       event('codex.started');await queue();
     },
     async close() {
-      clearInterval(timer);if(!state)return;
+      unschedule(timer);if(!state)return;
       stopped=true;event('worker.stopped');await queue();await lane;
     },
   };
