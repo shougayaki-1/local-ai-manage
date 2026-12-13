@@ -29,3 +29,16 @@ Session ── 同じ起動条件 + native ID + 保存先 namespace
 5. 予約時と開始直前で immutable な起動条件を照合し、資格情報の scope や active account がずれた場合は停止する。実行済み Attempt は書き換えない。利用枠到達、安全フィルター、認証失敗を契機に別アカウントへ自動で振り替えない。ユーザーの再割当も利用制限回避や安全フィルターの迂回を目的とする操作として提供しない。
 
 通常のベンダー内 token 更新は、同じ主体・契約・プロファイル世代が確認できればセッションを継続できる。再ログイン後に主体の一致を確認できない場合や、認証方式・契約・世代の変更時は native resume を停止する。許可済み handoff が必要なら、別 Session/Attempt として審査し、最小の Checkpoint を渡す。資格情報や会話履歴を別アカウントへ移植しない。
+
+## #27 の実装境界（合成 backend）
+
+[`AccountManager`](../../src/v2/account-manager/index.ts) は単一 writer の管理サービス。公式 CLI / ブラウザーへの委譲を `CredentialBackend` で表す。実装済み backend は[テスト用](../../test/fixtures/account-manager.ts)のみ。実際のログインや Keychain 操作、利用枠の消費は行わない。
+
+- 信頼済み管理設定から `register` する。Account ID と Provider・正式主体・契約 scope の組は相互に一意。異なる Agent から同一 Account を使う場合も、プロファイルごとに新しい隔離 namespace を確保する。設定の入力は正規化済み ID に限定し、資格情報欄は受け取らない。`credentialRef` は UUID と世代から作る非機密の内部参照であり、認証権限ではない。
+- `connect` は明示操作に限定し、公式ログイン後に実効 identity を観測する。登録し直す場合は `replace(registration, expectedGeneration)` で新しい世代と未使用 namespace を割り当てる。旧世代への遅延応答は不採用。主体・課金先のドリフト、認証済みなのに確かめられない identity、管理者の `invalidate` はその世代を恒久停止する。認証失効は明示的な再接続が必要。自動ログイン・別 Account 選択・認証コピーはない。
+- 予約前と起動前に `refresh` でログイン操作なしに観測する。リクエストごとに生成する ID・版・隔離 instance・ルートを照合し、読取中は旧観測での許可を撤回する。発行時刻以降の観測を読取完了時刻で評価し、期限と観測から 30 秒の早い方で失効。時計の逆行、通信失敗、未知の設定は保留。`model` と `effort` は要求値に対する対応状況で、起動後に観測する実効値や Capability の代用ではない。
+- `LaunchDependencies.dispatchFacts` から毎回同期的に `forDispatch(route, agent)` を呼ぶ。取得済みの結果を使い回さない。backend の `isCurrent` は I/O せず、認証・隔離・有効な要求 ID の失効を直ちに検知できない限り false とする。実 backend 解禁には対象版でのこの保証と Adapter の実行直前の再照合が必要。予約と実行は行わない。
+- Account・AuthProfile・identity だけが認証の投影。`observations` は既存の `QuotaObservation` 形式の観測資料で、空配列は未観測。古い・不足した観測を利用可能とみなさない。#34 が全経路の topology・sequence・共有枠・期限・残量・課金と永続予約を判定し、その結果だけを DispatchFacts の quota/spend に採用する。#26 のポリシー検証と Domain の実測 Capability 検証も別途必須。
+- `history()` は内部用の登録・世代・退役の変更列。信頼済みの完全な履歴から復元し、再接続まで失効状態を保つ。観測、backend 応答原文や例外、秘密は履歴に含めない。履歴自体に耐改ざん・永続化機能はなく、切れた履歴や以前の版への巻き戻しを防ぐ永続 CAS・監査は稼働前の接続条件。既存 SQLite schema と Domain 契約は変更していない。
+
+再現は `node --experimental-strip-types --test test/account-manager.test.ts`。同一 Provider の 2 Account、複数 Agent、混線と失効、読取中の退役と世代交代、再読込、秘密の混入、実際の OwnershipGate が起動前に再確認する経路を含む。
