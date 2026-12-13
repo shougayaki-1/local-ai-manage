@@ -5,6 +5,7 @@ import { maxSnapshotBytes } from '../../../src/v2/runtime-status/decode.ts';
 import type { RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
 import type { createFeed } from './feed.ts';
 import { appliedLabel, operationReason } from './operation-labels.ts';
+import { binding, choiceKey, planBatch, preflight, type BatchItem, type BatchView } from './batch.ts';
 import { blocked } from './validate-operations.ts';
 
 type Notice = { severity: 'success' | 'warning' | 'error'; message: string; subject?: string };
@@ -13,6 +14,8 @@ export type ControlView = {
   stage: Stage;
   menu?: ActionMenu;
   notice?: Notice;
+  batch?: BatchView;
+  menuVersion: number;
 };
 type Monitor = Pick<ReturnType<typeof createFeed>, 'get' | 'expire' | 'refresh' | 'subscribe'>;
 type Transport = (url: string, options: RequestInit) => Promise<Response>;
@@ -34,7 +37,7 @@ async function json(response: Response): Promise<unknown> {
 }
 function fingerprint(s: RuntimeSnapshot) {
   // Expiry can invalidate choices on a new observation of the same commit.
-  return JSON.stringify([s.cursor, s.reviews.map(r => r.approval),
+  return JSON.stringify([s.cursor, s.reviews.map(r => [r.approval, !!r.independent && r.independent.validUntil > s.observedAt]),
     ...[s.accounts, s.agents, s.quota].map(xs => xs.map(x => x.freshness))]);
 }
 
@@ -44,14 +47,17 @@ function fingerprint(s: RuntimeSnapshot) {
  * and a short notice; it cannot directly write a task or accept a diff.
  */
 export function createOperations(feed: Monitor, request: Transport = transport) {
-  let state: ControlView = { stage: 'hidden' };
+  let menuVersion = 0;
+  let state: ControlView = { stage: 'hidden', menuVersion };
   let menuRead: AbortController | undefined, submission: AbortController | undefined;
   let signature: string | undefined, csrf: string | undefined;
   let receipt: { kind: ActionKind; cursor: string; subject: string } | undefined;
   let notice: Notice | undefined;
+  let batch: BatchView | undefined;
+  let run: { stop: boolean } | undefined;
   const listeners = new Set<() => void>();
   function show(stage: Stage, menu?: ActionMenu) {
-    state = { stage, menu, notice };
+    state = { stage, menu, notice: run ? undefined : notice, batch, menuVersion };
     for (const listener of listeners) listener();
   }
   function forgetMenu() {
@@ -66,6 +72,8 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
     submission = undefined;
     receipt = undefined;
     notice = undefined;
+    batch = undefined;
+    run = undefined;
     show('hidden');
   }
   function unavailable(reason: ActionReason) {
@@ -90,6 +98,7 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
       if (menuRead !== reader) return;
       if (reader.signal.aborted) return unavailable('busy');
       csrf = token;
+      menuVersion++; // also invalidate consent on same-cursor grant or observation changes
       show('ready', menu);
     } catch {
       if (menuRead === reader) unavailable('stale');
@@ -128,12 +137,12 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
       message: (result.status === 'held' ? '保留：' : '操作できませんでした。') + operationReason[result.reason ?? 'storage_unknown'],
     };
   }
-  async function send(option: ActionOption) {
+  async function submit(option: ActionOption): Promise<ActionResult | undefined> {
     const { snapshot: s, link } = feed.get();
     const { menu, stage } = state;
     if (!s || s.readOnly || link !== 'live' || submission || stage !== 'ready' || !menu || !csrf
       || menu.cursor !== s.cursor || !menu.actions.includes(option) || signature !== fingerprint(s)) return;
-    const reason = blocked(s, option);
+    const reason = blocked(s, option, Date.now(), menu);
     if (reason !== null) { notice = problem(reason); show('ready', menu); return; }
 
     const project = s.projects.find(p => p.id === option.projectId);
@@ -153,14 +162,15 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
         headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Preview-CSRF': token },
       });
       if (current !== submission) return;
-      if (response.status === 401) return feed.expire();
+      if (response.status === 401) { feed.expire(); return; }
       if (response.status !== 200) {
         const code = errorCode(response.status);
         notice = problem(code === 'storage_unknown' && option.kind === 'publish' ? 'publication_unknown' : code);
+        if (code !== 'storage_unknown') return { status: 'rejected', reason: code, cursor: null };
         return;
       }
       const result = decodeActionResult(await json(response), s);
-      if (current === submission && !current.signal.aborted) conclude(option, result, subject);
+      if (current === submission && !current.signal.aborted) { conclude(option, result, subject); return result; }
       else if (current === submission) notice = problem(option.kind === 'publish' ? 'publication_unknown' : 'storage_unknown');
     } catch {
       if (current === submission) notice = problem(option.kind === 'publish' ? 'publication_unknown' : 'storage_unknown');
@@ -176,8 +186,92 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
     }
   }
 
+  // refresh() starts an SSE subscription; it does not promise the first live
+  // frame or the newly authorized menu. Never post the next item until both
+  // are current. Suspension/expiry clears the entire run via reset().
+  async function settledMenu() {
+    await new Promise<void>(resolve => {
+      function check() {
+        if (!run || state.stage === 'ready' || state.stage === 'unavailable') finish();
+      }
+      function finish() { clearTimeout(timer); listeners.delete(check); resolve(); }
+      const timer = setTimeout(finish, 25_000);
+      listeners.add(check);
+      check();
+    });
+  }
+  async function sendBatch(items: BatchItem[]) {
+    const { snapshot: initial, link } = feed.get();
+    const { menu, stage } = state;
+    if (run || submission || !initial || initial.readOnly || link !== 'live' || stage !== 'ready'
+      || !menu || menu.cursor !== initial.cursor || signature !== fingerprint(initial)) return;
+    const plan = planBatch(initial, menu, items);
+    if (!plan) return;
+    const { kind } = plan;
+    const token = { stop: false };
+    run = token;
+    notice = undefined;
+    const results: BatchView['results'] = plan.rows.map(({ id, label, reason }) =>
+      ({ id, label, state: reason ? 'skipped' : 'waiting', reason }));
+    function publish() {
+      batch = { kind, running: run === token, results: results.map(r => ({ ...r })) };
+      show(state.stage, state.menu);
+    }
+    let cursor = initial.cursor;
+    try {
+      for (const [index, row] of plan.rows.entries()) {
+        if (run !== token || token.stop) break;
+        if (row.reason || !row.option) continue;
+        const item = results[index]!;
+        const { snapshot: s, link: live } = feed.get();
+        const next = state.menu;
+        if (!s || live !== 'live' || !next || s.cursor !== cursor || next.cursor !== cursor
+          || signature !== fingerprint(s) || state.stage !== 'ready') break;
+        const [match] = preflight(s, next, [row], choiceKey(row.option));
+        if (!match?.option || match.reason || binding(s, next, match.option) !== row.binding) {
+          item.state = 'skipped';
+          item.reason = match?.reason ?? 'stale';
+          if (item.reason === 'forbidden' || item.reason === 'stale' || !match?.option) break;
+          continue;
+        }
+        item.state = 'sending';
+        publish();
+        // Reuse single-item transport, including its once-only intent and
+        // mandatory authenticated reread even on an ambiguous response.
+        const result = await submit(match.option);
+        if (run !== token) return;
+        await settledMenu();
+        if (run !== token) return;
+        const exact = !!result?.cursor && result.cursor === state.menu?.cursor
+          && result.cursor === feed.get().snapshot?.cursor && feed.get().link === 'live' && state.stage === 'ready';
+        if (!result || (result.status === 'applied' && !exact) || result.reason === 'storage_unknown') {
+          item.state = 'unknown';
+          item.reason = 'storage_unknown';
+          break;
+        }
+        item.state = result.status;
+        item.reason = result.reason;
+        if (!exact || !result.cursor || result.reason === 'stale' || result.reason === 'forbidden') break;
+        cursor = result.cursor;
+      }
+    } finally {
+      if (run === token) {
+        for (const item of results) {
+          if (item.state === 'waiting') { item.state = 'stopped'; item.reason = token.stop ? null : 'stale'; }
+          if (item.state === 'sending') { item.state = 'unknown'; item.reason = 'storage_unknown'; }
+        }
+        run = undefined;
+        if (state.stage !== 'unavailable') notice = undefined;
+        publish();
+      }
+    }
+  }
+
   return {
-    send,
+    async send(option: ActionOption) { if (!run) await submit(option); },
+    sendBatch,
+    stopBatch() { if (run) run.stop = true; },
+    dismissBatch() { if (!run) { batch = undefined; show(state.stage, state.menu); } },
     get: () => state,
     dismiss() { notice = undefined; show(state.stage, state.menu); },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },

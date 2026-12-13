@@ -3,6 +3,7 @@ import type { TaskStatus } from '../../../src/v2/runtime-status/contract.ts';
 
 export const operationLabel: Record<ActionKind, string> = {
   queue: '待機列に追加',
+  set_priority: '優先度を変更',
   select_project_route: 'プロジェクトの既定値に設定',
   select_issue_route: 'このIssueに設定',
   pause: '新規実行を一時停止',
@@ -43,6 +44,7 @@ export const operationReason: Record<ActionReason, string> = {
   route_denied: 'この実行設定は利用できません。',
   evidence_required: '再開や処理の確定に必要な記録がそろっていません。',
   verification_required: '現在の差分で検証に合格する必要があります。',
+  review_required: 'この差分の有効な独立レビュー記録が必要です。',
   approval_required: '現在の差分の承認が必要です。',
   approval_expired: '承認の期限が切れました。差分を再確認してください。',
   already_selected: '現在の設定です。',
@@ -51,6 +53,7 @@ export const operationReason: Record<ActionReason, string> = {
   publication_unknown: '作成結果は未確認です。画面を更新し、「合成Draft PRの結果を照合」が使える場合は選んでください。',
 };
 export const appliedLabel: Record<ActionKind, string> = {
+  set_priority: '実行前の優先度を保存しました。',
   queue: '待機列への追加を受け付けました。',
   select_project_route: 'プロジェクトの既定値を保存しました。',
   select_issue_route: 'Issueの実行設定を保存しました。',

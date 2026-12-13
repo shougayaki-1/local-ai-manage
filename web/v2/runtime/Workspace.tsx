@@ -17,10 +17,12 @@ import type { NavSection, ThemeModeSetting } from '../types/v2.ts';
 import { agentName, approval, freshness, gateState, identity, instant, poolWindow, quotaWait, reason, reconciling, reserveState, short, state, verification } from './presentation.ts';
 import type { View } from './feed.ts';
 import { draftLabels } from './operation-labels.ts';
-import { OperationContext, OperationNotice, OperationPanel, type Operator } from './OperationPanel.tsx';
+import { ActionInbox } from './ActionInbox.tsx';
+import { BatchResults } from './BatchResults.tsx';
+import { WorkList } from './WorkList.tsx';
+import { inboxRows, type Detail, type Select } from './decisions.ts';
+import { OperationContext, OperationNotice, OperationPanel, IssueProgress, type Operator } from './OperationPanel.tsx';
 
-type Detail = { kind: 'task' | 'agent' | 'account' | 'quota' | 'issue' | 'project' | 'review'; id: string };
-type Select = (item: Detail) => void;
 type Tone = 'primary' | 'warning' | 'success' | 'error' | 'neutral';
 const projectState = { enabled: '有効', paused: '一時停止', disabled: '無効' };
 const authState = { authorized: '認証済み', expired: '認証期限切れ', denied: '認証拒否', unknown: '不明', unavailable: '利用不能' };
@@ -131,13 +133,14 @@ function Accounts({ s, select, onlyAlerts = false }: { s: RuntimeSnapshot; selec
 function Dashboard({ s, select }: { s: RuntimeSnapshot; select: Select }) {
   const running = s.tasks.filter(t => t.status === 'running');
   const waiting = s.tasks.filter(quotaWait);
-  const important = s.tasks.filter(t => attention(t) || ['paused', 'queued', 'review', 'quota_wait'].includes(t.status));
+  const important = s.tasks.filter(t => attention(t) || (t.status !== 'queued' || t.waitReason || s.readOnly) && ['paused', 'queued', 'review', 'quota_wait'].includes(t.status));
   const counters = [
     ['play_circle', '実行中', running.length], ['schedule', '利用枠待ち', waiting.length],
     ['manage_search', '照合待ち', s.tasks.filter(reconciling).length],
     ['rate_review', 'レビュー対象', s.reviews.length],
   ] as const;
   return <>
+    <ActionInbox select={select} />
     <div className="totals" role="group" aria-label="実行状況">
       {counters.map(([icon, title, count]) => <div className="metric" key={icon}>
         <span className="symbol"><MaterialSymbol name={icon} size={22} filled /></span>
@@ -363,13 +366,16 @@ export function Workspace({ view, refresh, operator }: {
     document.title = title + ' · Local AI Manage v2';
     window.scrollTo(0, 0);
   }, [title]);
+  const workList = (surface: 'projects' | 'issues' | 'sessions' | 'reviews', fallback: ReactNode) =>
+    s.readOnly || operation.stage === 'unavailable' ? fallback : <WorkList key={surface} surface={surface} select={setDetail} />;
+  const decisions = operation.menu && inboxRows(s, operation.menu);
   const sections = {
     dashboard: <Dashboard s={s} select={setDetail} />,
-    projects: <Projects s={s} select={setDetail} />,
-    issues: <Issues s={s} select={setDetail} />,
-    sessions: <Group name="セッション一覧"><TaskRows s={s} tasks={s.tasks.filter(t => t.attempt?.session)} select={setDetail} sessions /></Group>,
+    projects: workList('projects', <Projects s={s} select={setDetail} />),
+    issues: workList('issues', <Issues s={s} select={setDetail} />),
+    sessions: workList('sessions', <Group name="セッション一覧"><TaskRows s={s} tasks={s.tasks.filter(t => t.attempt?.session)} select={setDetail} sessions /></Group>),
     agents: <Agents s={s} select={setDetail} />,
-    reviews: <Reviews s={s} select={setDetail} />,
+    reviews: workList('reviews', <Reviews s={s} select={setDetail} />),
     settings: <Settings s={s} themeMode={mode ?? 'system'} onTheme={setMode} />,
   };
   const connection = connected ? (s.paused ? '新規実行を一時停止中' : '合成環境に接続済み') : statusLabel[view.link];
@@ -378,7 +384,7 @@ export function Workspace({ view, refresh, operator }: {
   </Alert>;
   return <AppShell activeNav={page} onSelectNav={navigate} globalPaused={s.paused} daemonConnected={connected}
     globalConcurrency={null} runningCount={s.tasks.filter(t => t.status === 'running').length}
-    attentionCount={s.tasks.filter(attention).length} pendingReviewCount={s.reviews.filter(r => !r.draftPrId).length}
+    attentionCount={s.readOnly ? s.tasks.filter(attention).length : decisions?.length ?? 0} pendingReviewCount={s.reviews.filter(r => !r.draftPrId).length}
     themeMode={mode ?? 'system'} onChangeThemeMode={setMode}
     runtime={{ afterMobileNavigation: () => heading.current?.focus({ preventScroll: true }), status: connection, action: <Tag text={s.readOnly ? '読み取り専用' : '合成操作'} tone={s.readOnly ? 'neutral' : 'primary'} /> }}>
     <OperationContext.Provider value={{ s, operator, operation }}>
@@ -395,11 +401,13 @@ export function Workspace({ view, refresh, operator }: {
       </header>
       {warning}
       {!detail && <OperationNotice />}
+      {!detail && <BatchResults />}
       {sections[page]}
       {detail && <DetailDialog title={detailContent?.[0] ?? '表示内容が更新されました'} onClose={() => setDetail(undefined)}>
         <Stack className="runtime-detail" spacing={2}>
           {warning}
           <OperationNotice />
+          {detailContent && detail.kind === 'issue' && <IssueProgress issueId={detail.id} select={setDetail} />}
           {detailContent && <OperationPanel target={detail} />}
           {detailContent?.[1] ?? 'このデータは現在の状態に含まれていません。'}
         </Stack>

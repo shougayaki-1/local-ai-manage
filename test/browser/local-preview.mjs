@@ -5,8 +5,8 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 
-export function localPreview(operations = false) {
-  const args = ['scripts/v2-status-preview.mjs', '--web', 'dist/runtime'];
+export function localPreview(operations = false, webRoot = 'dist/runtime') {
+  const args = ['scripts/v2-status-preview.mjs', '--web', webRoot];
   if (operations) args.push('--operations');
   const preview = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'ignore'] });
   const lines = createInterface({ input: preview.stdout });
