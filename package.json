@@ -16,7 +16,12 @@
     "test:engine": "node --test engine/care-record/*.test.mjs",
     "dev:mock": "vite --config vite.mock.config.ts",
     "preview:mock": "vite preview --config vite.mock.config.ts",
-    "test:mock": "node test/browser/mock-gui.mjs"
+    "test:mock": "node test/browser/mock-gui.mjs",
+    "build:runtime": "vite build --config vite.runtime.config.ts",
+    "preview:runtime": "node scripts/v2-status-preview.mjs --web dist/runtime",
+    "test:runtime-gui": "node test/browser/runtime-gui.mjs",
+    "preview:operations": "node scripts/v2-status-preview.mjs --web dist/runtime --operations",
+    "test:operations-gui": "node test/browser/operations-gui.mjs"
   },
   "dependencies": {
     "@emotion/react": "^11.14.0",

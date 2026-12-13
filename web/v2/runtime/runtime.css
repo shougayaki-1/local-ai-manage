@@ -1,0 +1,213 @@
+.runtime {
+  display: grid;
+  gap: 20px;
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 1720px;
+  margin: 0 auto;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.runtime .section-heading { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center }
+.runtime header { display:grid; grid-template-columns:minmax(0, 1fr) auto auto; align-items:center; gap:8px }
+.runtime h1:focus-visible { outline:2px solid var(--mui-palette-primary-main); outline-offset:3px; border-radius:6px }
+.runtime h1 { width:fit-content; max-width:100%; font-size: clamp(1.5rem,2.1vw,1.95rem); font-weight: 670; letter-spacing: .002em }
+.runtime h2 { font-size: 1.05rem; font-weight: 670; letter-spacing: .005em }
+.runtime .meta { display: flex; gap: 10px; flex-wrap: wrap; color: var(--mui-palette-text-secondary); align-items: center; font-size: .8rem }
+.runtime section { display: grid; gap: 10px; min-width: 0; align-content: start }
+.runtime .overview { display: grid; gap: 20px; min-width: 0 }
+.runtime .list { list-style: none; margin: 0; padding: 0; border-radius: 18px; border: 1px solid var(--mui-palette-m3-outlineVariant); background: var(--mui-palette-m3-surfaceContainerLowest); overflow: clip }
+.runtime .list>li + li { border-top: 1px solid var(--mui-palette-m3-outlineVariant) }
+.runtime .list>li>.MuiButtonBase-root { text-align: start; color: inherit; padding:14px 17px; width:100%; border-radius:0; justify-content:flex-start; display:flex; align-items:center; gap:12px }
+.runtime .list>li>.MuiButtonBase-root:is(:focus-visible,:hover) { background:var(--mui-palette-action-hover) }
+.runtime .list>li>.MuiButtonBase-root:focus-visible { outline: 3px solid var(--mui-palette-primary-main); outline-offset: -3px }
+.runtime .line { display:flex; align-items:center; gap:5px 10px; flex-wrap:wrap; min-width:0; }
+.runtime .entry { display:grid; gap:4px; min-width:0; flex: 1; }
+.runtime .entry strong { font-size:.91rem; line-height:1.55; font-weight:650 }
+.runtime .entry small { font-size:.8rem; color:var(--mui-palette-text-secondary); line-height:1.55; }
+.runtime .entry code { font-size:.78rem; font-weight: 500; }
+.runtime .totals { padding: 15px 6px; border-radius:18px; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); background:var(--mui-palette-m3-surfaceContainerLow); gap:0 }
+.runtime .metric { display:flex; padding-inline:18px; gap:12px; align-items:center }
+.runtime .metric:not(:first-child) { border-left:1px solid var(--mui-palette-m3-outlineVariant) }
+.runtime .metric b { font-size:1.65rem; line-height:1.22; letter-spacing:-.02em; font-weight:630 }
+.runtime .metric small { font-size:.8rem; color:var(--mui-palette-text-secondary) }
+.runtime .metric .symbol { display:flex; flex-shrink:0; border-radius:14px; width:38px; height:38px; align-items:center; justify-content:center; background:var(--mui-palette-m3-primaryContainer); color:var(--mui-palette-m3-onPrimaryContainer) }
+.runtime .metric .number { display:grid; gap:2px }
+.runtime .empty { padding:1rem 0; font-size:.875rem; color:var(--mui-palette-text-secondary) }
+.runtime-detail,.runtime-detail>* { min-width: 0; overflow-wrap: anywhere }
+.runtime-data { display:grid; grid-template-columns:minmax(110px, .4fr) minmax(0,1fr); gap:9px 14px; margin:0; align-items:baseline; font-size:.9rem; line-height:1.55 }
+.runtime-data dt { font-size:.82rem; color: var(--mui-palette-text-secondary) }
+.runtime-data dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap }
+.runtime-data + .runtime-data { padding-top:.9rem; border-top:1px solid var(--mui-palette-divider) }
+.runtime-detail h3 { margin-top:0; font-size:1rem; font-weight:650 }
+.runtime-detail .MuiButton-root { min-height: 42px }
+@media (min-width:1150px) {
+  .runtime .overview { grid-template-columns:minmax(0,1.72fr) minmax(310px,1fr) }
+}
+@media (max-width:1023px) {
+  .runtime .metric { gap:9px; padding-inline:12px }
+}
+@media (max-width:720px) {
+  .runtime { gap:16px }
+  .runtime header { grid-template-columns:minmax(0, 1fr) auto; gap:6px 8px }
+  .runtime header .meta { grid-area:2 / 1 / 3 / -1; gap:3px 10px }
+  .runtime .totals { grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 0; padding:14px 0 }
+  .runtime .metric:nth-child(odd) { border-left:none }
+  .runtime .metric b { font-size:1.45rem }
+  .runtime .metric .symbol { width:34px; height:34px; border-radius:12px }
+  .runtime .list>li>.MuiButtonBase-root { padding:12px }
+  .runtime .list>li>.MuiButtonBase-root { gap:8px }
+  .runtime .line { gap:4px 6px }
+}
+@media (max-width:355px) {
+  .runtime-data { grid-template-columns:1fr; gap: 3px }
+  .runtime-data dd { margin-bottom:8px }
+}
+.runtime .inline-unit { display:inline-block; white-space:nowrap }
+.controls { padding: 0 0 18px; border-bottom:1px solid var(--mui-palette-divider); min-width:0 }
+.controls .inline-actions { display:flex; flex-wrap:wrap; align-items:flex-start; gap:12px 16px }
+.controls .operation-button { display:grid; align-content:start; justify-items:start; gap:5px; max-width:20em }
+.controls small { display:block; font-size:.81rem; line-height:1.6; color:var(--mui-palette-text-secondary) }
+.controls .confirm { display:grid; gap:8px; background:var(--mui-palette-m3-warningContainer); color:var(--mui-palette-m3-onWarningContainer); padding:14px; border-radius:14px; font-size:.9rem }
+.controls .chooser { display:grid; justify-items:start; gap:8px; min-width:0 }
+.controls .choice-label { display:grid; gap:2px; font-size:.86rem; line-height:1.6; padding-block:6px }
+.controls .MuiFormControlLabel-root { max-width:100%; margin-right:0 }
+.controls .Mui-disabled .choice-label, .controls .MuiButton-root.Mui-disabled { color:var(--mui-palette-text-secondary) }
+.controls .agent-choice { display:inline-block; margin-left:1em }
+@media(max-width:600px) { .controls .agent-choice { display:block; margin-left:0 } }
+.controls .saved-diff { max-width:100%; margin:10px 0; border:1px solid var(--mui-palette-divider); border-radius:12px; padding-block:8px; background:var(--mui-palette-m3-surfaceContainerLowest); font-size:.84rem; white-space:pre-wrap; overflow-wrap:anywhere }
+.controls .saved-diff span { display:block; padding:1px 12px; min-height:1.3em }
+.controls .saved-diff span:last-child:empty { display:none }
+.controls .saved-diff .added { background:var(--mui-palette-m3-successContainer); color:var(--mui-palette-m3-onSuccessContainer) }
+.controls .saved-diff .removed { background:var(--mui-palette-m3-errorContainer); color:var(--mui-palette-m3-onErrorContainer) }
+
+/* Use the existing M3 color roles, typefaces and navigation. The decision desk
+   and the comparison pane show the very same controls as the detail dialog. */
+.runtime .action-inbox h2 { display:flex; align-items:center; gap:10px }
+.runtime .decision-desk, .runtime .compare-grid article, .runtime .batch-results {
+  background:var(--mui-palette-m3-surfaceContainerLowest); border:1px solid var(--mui-palette-m3-outlineVariant);
+  border-radius:18px; min-width:0;
+}
+.runtime .decision-desk { display:grid; grid-template-columns:minmax(0, 1fr); overflow:clip }
+.runtime .decisions { list-style:none; padding:0; margin:0; min-width:0 }
+.runtime .decisions li + li { border-top:1px solid var(--mui-palette-m3-outlineVariant) }
+.runtime .decision-item { display:flex; align-items:center; gap:5px; padding-right:10px }
+.runtime .decisions li[data-selected=true] .decision-item {
+  background:var(--mui-palette-m3-primaryContainer); color:var(--mui-palette-m3-onPrimaryContainer);
+  box-shadow:inset 3px 0 0 var(--mui-palette-primary-main);
+}
+.runtime .decision-open { padding:10px 12px 10px 16px; text-align:start; min-width:0; flex:1; justify-content:space-between; gap:6px }
+.runtime .decision-open .entry { gap:1px }
+.runtime .decision-item>.MuiButton-root { max-width:44%; line-height:1.45; font-size:.78rem; padding:7px 11px; text-wrap:balance }
+.runtime .decision-open:hover, .runtime .decision-open:focus-visible { background:var(--mui-palette-action-hover) }
+.runtime .decision-next { color:var(--mui-palette-primary-main); font-weight:620; font-size:.79rem }
+.runtime .decisions li[data-selected=true] .entry :is(.decision-next, small) { color:inherit }
+.runtime .decision-body { min-width:0; display:grid; grid-template-columns:minmax(0,1fr); align-content:start; gap:8px; padding:14px 18px }
+.runtime .decision-body .controls, .runtime .compare-grid .controls { border:none; padding:0 }
+.runtime :is(.decision-body, .compare-grid) .operation-heading { display:none }
+.runtime .decision-heading, .runtime .decision-facts { display:flex; justify-content:space-between; gap:4px 12px; align-items:baseline; flex-wrap:wrap }
+.runtime .decision-body .review-summary { display:none }
+.runtime .decision-heading span, .runtime .decision-facts, .runtime .compare-grid small { font-size:.8rem; color:var(--mui-palette-text-secondary) }
+.runtime :is(.decision-body, .compare-grid) h3 { margin:0; font-size:1.04rem; font-weight:670 }
+.runtime :is(.decision-body, .compare-grid) .controls h3 { font-size:.84rem }
+.runtime .decision-body .saved-diff, .runtime .compare-grid .saved-diff { margin:5px 0; font-size:.8rem; line-height:1.35 }
+.runtime :is(.decision-body, .compare-grid) .controls .MuiFormControlLabel-root { margin-top:0 }
+.runtime .compare-grid { display:grid; gap:14px; grid-template-columns:repeat(auto-fit, minmax(min(100%, 400px),1fr)) }
+.runtime .compare-grid article { padding:16px }
+.decision-path { display:grid; gap:5px; width:100%; grid-template-columns:repeat(auto-fit,minmax(min(100%,87px),1fr)); list-style:none; padding:0; margin:0 }
+.decision-path li { display:grid; grid-template-rows:auto 1fr; gap:4px; border-radius:10px; padding:8px 7px; background:var(--mui-palette-m3-surfaceContainerLow) }
+.decision-path li span { font-size:.72rem; font-weight:550; line-height:1.45 }
+.decision-path li strong { align-self:end; font-size:.78rem; font-weight:670; line-height:1.35 }
+.decision-path li[data-tone=done] { color:var(--mui-palette-m3-onSuccessContainer); background:var(--mui-palette-m3-successContainer) }
+.decision-path li[data-tone=now] { color:var(--mui-palette-m3-onPrimaryContainer); background:var(--mui-palette-m3-primaryContainer) }
+.decision-path li[data-tone=blocked] { color:var(--mui-palette-text-secondary); background:transparent; box-shadow:inset 0 0 0 1px var(--mui-palette-divider) }
+.controls .review-evidence { font-size:.82rem }
+.controls .review-evidence summary { cursor:pointer; width:fit-content; color:var(--mui-palette-primary-main); font-weight:620 }
+.controls .priority-picker { display:flex; gap:4px; align-items:center; flex-wrap:wrap }
+.controls .priority-picker .MuiButton-root { min-width:42px; min-height:38px }
+.runtime .multi-bar {
+  display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; padding:12px 14px; min-width:0;
+  background:var(--mui-palette-m3-surfaceContainerLow); border-radius:14px; font-size:.84rem; font-weight:570;
+}
+.runtime .multi-bar .MuiFormControlLabel-root { margin:0 4px 0 -6px }
+.runtime .multi-bar .MuiFormControlLabel-label { font-size:.86rem }
+.runtime .multi-bar .multi-choice { width: min(100%,18rem); min-width:0 }
+.runtime .multi-choice select { text-overflow:ellipsis; font-size:.87rem; color:var(--mui-palette-text-primary) }
+.runtime .multi-choice option { color:var(--mui-palette-text-primary); background:var(--mui-palette-m3-surfaceContainerLowest) }
+.runtime .multi-bar .MuiButton-root { min-height:38px }
+.runtime .preflight, .runtime .batch-results { display:grid; gap:6px; font-size:.84rem; padding:12px 15px }
+.runtime .preflight { border-left:3px solid var(--mui-palette-primary-main) }
+.runtime .preflight>span { color:var(--mui-palette-text-secondary) }
+.runtime :is(.preflight, .batch-results) ul { max-height:12rem; overflow:auto; list-style:none; padding:0; margin:0 }
+.runtime :is(.preflight, .batch-results) li { display:flex; flex-wrap:wrap; gap:4px 10px; padding-block:6px; border-bottom:1px solid var(--mui-palette-m3-outlineVariant) }
+.runtime :is(.preflight, .batch-results) li span:first-child { flex:1 1 250px }
+.runtime .batch-results li[data-result=applied] strong { color:var(--mui-palette-success-main) }
+.runtime .batch-results li:is([data-result=unknown],[data-result=rejected]) strong { color:var(--mui-palette-error-main) }
+.runtime .work-rows>li { display:grid; align-items:center; gap:6px; grid-template-columns:auto minmax(0,1fr) auto; padding:6px 14px 6px 8px; scroll-margin-top:130px }
+.runtime .work-rows>li[data-selected=true] { background:var(--mui-palette-m3-surfaceContainerLow) }
+.runtime .work-rows>li>.MuiCheckbox-root { width:42px; height:42px; border-radius:50%; padding:0; justify-content:center; color:var(--mui-palette-primary-main) }
+.runtime .work-rows>li>.work-description { padding:8px 4px; gap:8px; border-radius:8px; min-width:0 }
+.runtime .work-rows>li>.work-next { max-width:14em; font-size:.84rem; justify-content:center; padding:8px 16px; min-height:40px; white-space:normal; border-radius:999px; text-align:center }
+.runtime .work-rows>li>.work-next.MuiButton-contained { color:var(--mui-palette-primary-contrastText) }
+.runtime .work-rows>li>.work-next.MuiButton-outlined { color:var(--mui-palette-primary-main) }
+.runtime .work-rows>li>.work-next.MuiButton-contained:is(:hover,:focus-visible) { background:var(--mui-palette-primary-dark) }
+.runtime :is(.decision-open, .work-next, .multi-bar button, .review-evidence summary, .batch-results ul, .preflight ul):focus-visible {
+  outline:2px solid var(--mui-palette-primary-main); outline-offset:-2px;
+}
+@media(min-width:1150px) {
+  .runtime .decision-desk { grid-template-columns:minmax(310px,.88fr) minmax(0,1.92fr) }
+  .runtime :is(.preflight, .batch-results) ul { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 24px }
+  .runtime .decisions { border-right:1px solid var(--mui-palette-m3-outlineVariant); max-height:540px; overflow:auto }
+}
+@media(max-width:1149px) { .runtime .decision-heading { display:none } }
+@media(min-width:720px) and (min-height:500px) {
+  .runtime .multi-bar { position:sticky; top:64px; z-index:2 }
+}
+@media(max-width:719px) {
+  .runtime .decision-body, .runtime .compare-grid article { padding:12px }
+  .runtime .decision-open { padding:10px 4px 10px 13px }
+  .runtime .decision-item>.MuiButton-root { max-width:40%; font-size:.75rem }
+  .runtime .multi-bar { padding:10px; gap:8px }
+  .runtime .work-rows>li { grid-template-columns:auto minmax(0,1fr); gap:0 4px; padding:6px 10px 12px 4px }
+  .runtime .work-rows>li>.work-next { grid-column:2; justify-self:start; min-height:42px; width:fit-content }
+  .runtime .work-rows>li>.MuiCheckbox-root { align-self:start }
+  .runtime .work-rows>li>.work-description { padding:7px 2px }
+}
+
+/* One human-readable decision surface for Inbox, comparison and dialog. */
+.review-brief { display:grid; gap:10px; font-size:.875rem; line-height:1.6; min-width:0; overflow-wrap:anywhere; container-type:inline-size }
+.review-brief :is(p, figure, dl, dd), .controls .brief-flow { margin:0 }
+.review-brief strong { font-weight:670 }
+.brief-head { display:flex; align-items:center; gap:3px 12px; flex-wrap:wrap; color:var(--mui-palette-text-secondary); font-size:.77rem }
+.brief-head strong { font-size:.82rem; color:var(--mui-palette-primary-main) }
+.brief-lead { display:grid; grid-template-columns:minmax(0,1fr) minmax(238px, 42%); gap:12px; align-items:center }
+.brief-lead strong { display:block; font-size:1.06rem; margin-bottom:3px; line-height:1.45; text-wrap:pretty }
+.brief-lead figure { display:grid; align-content:start; justify-items:center; gap:3px }
+.brief-lead figure>div { display:flex; align-items:center; justify-content:center; gap:6px }
+.brief-lead figure span { display:grid; gap:3px; font-weight:620; font-size:.78rem; text-align:center }
+.brief-lead figure b { margin-top:1.5em; font-size:1rem; color:var(--mui-palette-text-secondary) }
+.brief-lead figure img { display:block; width:100%; max-width:144px; height:auto; border:1px solid var(--mui-palette-divider); border-radius:10px }
+.brief-lead figcaption { font-size:.72rem; color:var(--mui-palette-text-secondary); text-align:center; text-wrap:balance }
+.brief-facts { display:grid; grid-template-columns:minmax(6.5em,max-content) minmax(0,1fr); align-items:baseline; gap:4px 14px }
+.brief-facts dt { font-weight:620; font-size:.81rem; color:var(--mui-palette-text-secondary) }
+.brief-decision { display:grid; gap:2px; background:var(--mui-palette-m3-surfaceContainerLow); border-radius:12px; padding:10px 14px }
+.brief-decision span { font-size:.83rem }
+.brief-decision[data-advice=revise] { color:var(--mui-palette-m3-onWarningContainer); background:var(--mui-palette-m3-warningContainer) }
+.brief-missing { gap:2px; padding:10px 14px; border-radius:12px; background:var(--mui-palette-m3-surfaceContainerLow) }
+.runtime-detail .review-evidence summary, .controls .review-evidence summary { cursor:pointer; width:fit-content; padding:4px 0; color:var(--mui-palette-primary-main); font-size:.84rem; font-weight:620 }
+.runtime-detail .review-evidence summary:focus-visible { outline:2px solid var(--mui-palette-primary-main); outline-offset:2px }
+.controls .review-evidence[open] { padding-bottom:10px; border-bottom:1px solid var(--mui-palette-divider) }
+.controls .review-evidence[open] summary { margin-bottom:8px }
+.controls .brief-flow { padding-top:10px }
+.controls .brief-flow figcaption { font-weight:650 }
+.controls .brief-flow ol { margin:6px 0 0; padding:0; list-style:none; display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.controls .brief-flow li { display:flex; align-items:center; gap:8px }
+.controls .brief-flow li+li::before { content:'→'; color:var(--mui-palette-text-secondary) }
+@container (max-width:555px) {
+  .brief-lead { grid-template-columns:minmax(0,1fr); gap:6px }
+  .brief-lead strong { font-size:.98rem }
+  .brief-facts { grid-template-columns:1fr; gap:0 }
+  .brief-facts dd+dt { margin-top:5px }
+  .brief-decision { padding:9px 11px }
+}

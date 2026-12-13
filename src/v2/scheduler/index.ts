@@ -1,6 +1,12 @@
 import { isDeepStrictEqual as equal } from 'node:util';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { catalogView, type CatalogEntry } from '../runtime-status/catalog.ts';
+import type { OperatorAdmission } from '../runtime-status/fixture-ledger.ts';
+import { RuntimeStatus } from '../runtime-status/store.ts';
 import type { DatabaseSync } from 'node:sqlite';
-import { isTimestamp, launchBlock } from '../authority.ts';
+import { isTimestamp, launchBlock, sameRoute } from '../authority.ts';
 import type { LaunchDependencies } from '../execution-ownership/coordinator.ts';
 import { assertStartInput, OwnershipGate, type RepositoryAdmission } from '../execution-ownership/gate.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
@@ -15,7 +21,7 @@ import { confirmed, readBound } from '../session-recovery/evidence.ts';
 import { admissionFor, SchedulerDatabase, transaction } from '../sqlite/database.ts';
 import { SQLiteExecutionStore } from '../sqlite/store.ts';
 import { supervisorChecks } from '../supervisor/delivery.ts';
-import type { ProcessHost, Report } from '../supervisor/ports.ts';
+import type { ProcessHost, Report, SupervisorJournal } from '../supervisor/ports.ts';
 import { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { LaunchDeliveryError, nonReentrant, WorkerSupervisor } from '../supervisor/supervisor.ts';
 import { currentControls, ensure, Held, installed, order, project, record, slots, validAudit, validatePolicy } from './allocation.ts';
@@ -28,6 +34,9 @@ import { save, verifySet } from './restore.ts';
 export type { Control, Dispatch, Hold, Policy, Recovered, RecoveryDecision, Runtime, Services, Ticket } from './ports.ts';
 export type { Position } from './checkpoint.ts';
 export { restoreBackup, type Backup } from './restore.ts';
+
+type Operations = false | ((journal: SupervisorJournal) => SupervisorJournal);
+const synthetic = Symbol('disposable-preview');
 
 type Grant = { intent: LaunchIntent; basis?: Basis; execution: Execution };
 
@@ -86,10 +95,54 @@ export class Scheduler {
   // the call that received the successful booking commit, never after reopen.
   readonly #launches = new Map<string, Grant>();
 
-  constructor(path: string, mode: 'create' | Position, input: Policy, services: Services) {
+  /** Isolated synthetic harness only. No path, database or restore argument. */
+  static synthetic(policy: Policy, services: Services, entries: readonly CatalogEntry[] = []) {
+    const { scheduler, display, close } = Scheduler.#fixture(policy, services, entries, false);
+    return { scheduler, display, close };
+  }
+
+  /** Explicitly opt into a distinct, disposable fake-only command ledger. */
+  static async controlFixture(policy: Policy, services: Services, entries: readonly CatalogEntry[], admit: OperatorAdmission) {
+    const { FixtureLedger, commandJournal } = await import('../runtime-status/fixture-ledger.ts');
+    const { scheduler, display, dir, close } = Scheduler.#fixture(policy, services, entries, journal => commandJournal(journal, admit));
+    try {
+      const ledger = new FixtureLedger(scheduler.#ctx, scheduler.#store, scheduler.#deps, scheduler.#journal, dir);
+      const control = (repo: string, command: Control, audit: AuditEvent, permit: () => void) =>
+        scheduler.#control(repo, command, audit, permit);
+      return { scheduler, display, ledger, control, close() { try { ledger.close(); } finally { close(); } } };
+    } catch (error) { close(); throw error; }
+  }
+
+  static #fixture(policy: Policy, services: Services, entries: readonly CatalogEntry[], operations: Operations) {
+    const dir = mkdtempSync(join(tmpdir(), 'lam-synthetic-status-'));
+    try {
+      const input = structuredClone(entries);
+      for (const { spec } of input) {
+        ensure(sameRoute(services.projects.routeFor(spec.scope, spec.stage), spec.route), 'fixture_route');
+      }
+      const scheduler = new Scheduler(join(dir, 'demo.sqlite'), 'create', policy, services, { id: synthetic, input, operations });
+      const { system, policy: installed } = scheduler.#ctx;
+      let display: RuntimeStatus;
+      try { display = new RuntimeStatus(scheduler.#reader, system.generation, installed, services.clock); }
+      catch (error) { scheduler.close(); throw error; }
+      let closed = false;
+      return { scheduler, display, dir, close() {
+        if (closed) return;
+        closed = true;
+        try { scheduler.close(); }
+        finally { rmSync(dir, { recursive: true, force: true }); }
+      } };
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  constructor(path: string, mode: 'create' | Position, input: Policy, services: Services,
+    profile?: { id: typeof synthetic; input: readonly CatalogEntry[]; operations: Operations }) {
     const policy = copyData(input);
     validatePolicy(policy);
-    const system = new SchedulerDatabase(path, mode);
+    const system = new SchedulerDatabase(path, mode, profile?.id === synthetic && (profile.operations ? 'operations' : true));
     const db = system.db;
     try {
       const quota = new QuotaManager(system, services.clock);
@@ -103,6 +156,10 @@ export class Scheduler {
           ensure(isTimestamp(now), 'clock');
           db.prepare('INSERT INTO scheduler VALUES(1,?,1,?)').run(JSON.stringify(policy), now);
           if (policy.quota) quota.configure(policy.quota);
+          if (profile?.id === synthetic && profile.input.length) {
+            const metadata = catalogView(profile.input, policy, now);
+            db.prepare('INSERT INTO display_catalog VALUES(1,?,?)').run(JSON.stringify(metadata), now);
+          }
           for (const repo of policy.repositories) {
             ensure(services.projects.repositoryIdFor(repo.projectId) === repo.id, 'repository');
             store.ledger.initialize(repo.id, { engine: 'v2', epoch: repo.ownerEpoch });
@@ -116,7 +173,8 @@ export class Scheduler {
       this.#immediate = locks.immediate;
       this.#deps = { gate, store, inbox: store, withAdmission: locks.one,
         repositoryIdFor: id => services.projects.repositoryIdFor(id), dispatchFacts: intent => this.#authorization(intent) };
-      this.#supervisor = new WorkerSupervisor({ deps: this.#deps, journal, clock: services.clock,
+      const delivery = profile?.id === synthetic && profile.operations ? profile.operations(journal) : journal;
+      this.#supervisor = new WorkerSupervisor({ deps: this.#deps, journal: delivery, clock: services.clock,
         host: this.#protectedHost(services.host), external: services.external });
       this.#reader = system.reader(path);
     } catch (error) {
@@ -125,10 +183,16 @@ export class Scheduler {
     }
   }
 
-  close() { this.#reader.close(); this.#ctx.system.db.close(); }
+  close() {
+    try { this.#reader.close(); }
+    finally { this.#ctx.system.db.close(); }
+  }
 
   position() { return this.#ctx.system.position(); }
-  backup(path: string) { return save(this.#ctx.system, path, this.#ctx.policy); }
+  backup(path: string) {
+    ensure(!this.#ctx.system.isSynthetic, 'preview_create_only');
+    return save(this.#ctx.system, path, this.#ctx.policy);
+  }
 
   /** A single committed WAL snapshot, even when called during a writer callback. */
   view() { return transaction(this.#reader, () => project(this.#reader), true); }
@@ -154,13 +218,18 @@ export class Scheduler {
       .run(repo, command, JSON.stringify(audit));
   }
 
-  async control(repo: string, command: Control, audit: AuditEvent) {
+  control(repo: string, command: Control, audit: AuditEvent) {
+    return this.#control(repo, command, audit);
+  }
+
+  async #control(repo: string, command: Control, audit: AuditEvent, permit?: () => void) {
     audit = auditCopy(audit);
     const { system, policy } = this.#ctx;
     const known = policy.repositories.find(item => item.id === repo);
     ensure(known && ['pause', 'disable', 'resume', 'enable'].includes(command), 'control');
     const owner = { engine: 'v2' as const, epoch: known.ownerEpoch };
     return this.#deps.withAdmission(repo, async () => system.write(() => {
+      permit?.(); // Synthetic operation session, rechecked under admission.
       const current = system.db.prepare('SELECT status FROM repositories WHERE repo=?').get(repo)?.status;
       ensure(current && (current !== 'disabled' || command !== 'resume'), 'disabled');
       const stop = command === 'pause' || command === 'disable';
