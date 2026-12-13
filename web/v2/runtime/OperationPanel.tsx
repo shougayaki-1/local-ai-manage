@@ -8,7 +8,7 @@ import { exactDiff } from '../../../src/v2/runtime-status/decode-actions.ts';
 import type { createOperations, ControlView } from './operations.ts';
 import { blocked, reviewEvidence } from './validate-operations.ts';
 import { controlLabel, operationLabel, operationReason } from './operation-labels.ts';
-import { nextAction, nextDetail, nextReason, priorityNames, reviewPath, sources, type Select, type Step } from './decisions.ts';
+import { nextAction, nextDetail, nextReason, priorityNames, reviewPath, sources, suggested, type Select, type Step } from './decisions.ts';
 import { BriefDetails, ReviewBrief } from './ReviewBrief.tsx';
 import type { CheckedArticle } from './review-materials.ts';
 import { agentName, approval, instant, short, state, verification } from './presentation.ts';
@@ -119,7 +119,7 @@ function Changes({ diff }: { diff: ReviewDiff }) {
 
 function matches(target: Target, o: ActionOption) {
   if (target.kind === 'project') return o.projectId === target.id && o.issueId === null;
-  if (target.kind === 'issue') return o.issueId === target.id && (o.kind === 'queue' || o.kind === 'select_issue_route');
+  if (target.kind === 'issue') return o.issueId === target.id && (['queue', 'select_issue_route', 'enqueue_issue', 'launch_issue'].includes(o.kind));
   if (target.kind === 'review') return o.taskId === target.id && reviewActions.some(kind => kind === o.kind);
   return o.taskId === target.id && ['cancel', 'native_resume', 'handoff', 'reconcile'].includes(o.kind);
 }
@@ -146,7 +146,8 @@ export function IssueProgress({ issueId, select }: { issueId: string; select: Se
   const target = nextDetail(s, a);
   const issue = s.projects.find(p => p.id === a.projectId)?.issues.find(i => i.id === issueId);
   const steps: Step[] = [
-    { name: '依存関係', text: '未接続', tone: 'blocked' },
+    a.next === 'launch_issue' && suggested(s, menu, a) ? { name: '依存関係', text: '合成条件を確認済み', tone: 'done' }
+      : { name: '依存関係', text: '未接続', tone: 'blocked' },
     { name: '実装', text: impl?.status === 'succeeded' && impl.stage !== 'plan' ? '完了' : !impl ? '未着手' : state[task.status],
       tone: impl?.status === 'succeeded' && impl.stage !== 'plan' ? 'done' : !impl ? 'pending' : 'now' },
     ...path,
@@ -195,6 +196,7 @@ function ReviewProgress({ review, seen, diff, checked }: {
 function BoundOptions({ options, target }: { options: ActionOption[]; target: Target }) {
   const { s, operation, operator } = useOperations();
   const [reviewed, setReviewed] = useState(false);
+  const launch = options.find(o => o.kind === 'launch_issue')?.route;
   const routes = options.filter(o => o.kind === 'select_project_route' || o.kind === 'select_issue_route');
   const priorities = operation.menu!.actions.filter(o => target.kind === 'issue' && o.issueId === target.id && o.kind === 'set_priority');
   const items = options.filter(o => !routes.includes(o));
@@ -212,6 +214,9 @@ function BoundOptions({ options, target }: { options: ActionOption[]; target: Ta
     <Typography component="h3" className="operation-heading">合成環境の操作</Typography>
     {review && diff && <ReviewProgress review={review} seen={reviewed} diff={diff} checked={checked} />}
     {!review && diff && <Changes diff={diff} />}
+    {launch && <Typography variant="body2">合成実行のみ · {s.accounts.find(a => a.id === launch.accountId)?.alias} / {
+      agentName[s.agents.find(a => a.id === launch.agentId)?.kind ?? 'unknown']} / {launch.model} / {launch.effort}
+    </Typography>}
     {review?.disposition && <Typography variant="body2" sx={{ fontWeight: 650 }}>
       {review.disposition === 'held' ? '保留中です。解除しても自動で承認されません。'
         : '修正依頼を記録済みです。依頼だけでは新しい実行は始まりません。'}

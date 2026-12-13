@@ -4,7 +4,7 @@ import { sameLaunchIntent, type LaunchIntent } from '../../src/v2/launch-intent.
 import { parseId, type Checkpoint, type RunSpec, type Session } from '../../src/v2/model.ts';
 import { SyntheticActions, type ProposalList } from '../../src/v2/runtime-status/actions.ts';
 import {
-  actionKinds, type ActionKind, type ActionOption, type ActionPort, type ActionReason, type Priority, type ReviewDiff,
+  workbenchKinds, type ActionKind, type ActionOption, type ActionPort, type ActionReason, type Priority, type ReviewDiff,
 } from '../../src/v2/runtime-status/actions-contract.ts';
 import { check, routeView } from '../../src/v2/runtime-status/catalog.ts';
 import { Scheduler, type Dispatch, type Services, type Ticket } from '../../src/v2/scheduler/index.ts';
@@ -328,7 +328,7 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {},
       await desk.verify(display.read(scope).cursor, ready.job.intent, localSetup);
     }
     const actions: ActionPort = new SyntheticActions(display, propose);
-    return { display, scope, capabilities: actionKinds, actions, close,
+    return { display, scope, capabilities: workbenchKinds, actions, close,
       metrics: () => ({ ...desk.counters, spawns: controls.spawn, activations: controls.activate, stops: controls.stopped }) };
   } catch (error) { await close(); throw error; }
 }

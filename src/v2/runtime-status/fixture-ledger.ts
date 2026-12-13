@@ -4,6 +4,7 @@ import { approvalCovers, sameDiff, sameScope } from '../authority.ts';
 import type { LaunchDependencies } from '../execution-ownership/coordinator.ts';
 import { preparePublication } from '../lifecycle.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
+import type { AuditEvent } from '../ports.ts';
 import type { Approval, Checkpoint, RunSpec, Verification } from '../model.ts';
 import { SQLitePublicationOutbox } from '../publication/outbox.ts';
 import type { GitHubPublication, PublicationAuthority } from '../publication/ports.ts';
@@ -13,7 +14,7 @@ import { position } from '../scheduler/checkpoint.ts';
 import { acceptedSeal, confirmed, readBound } from '../session-recovery/evidence.ts';
 import { operationFixture } from '../sqlite/database.ts';
 import type { SQLiteExecutionStore } from '../sqlite/store.ts';
-import type { SupervisorJournal } from '../supervisor/ports.ts';
+import type { ProcessIdentity, SupervisorJournal } from '../supervisor/ports.ts';
 import type { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { matchingRecord } from './synthetic-review.ts';
 import { briefStatus, boundDecision, type StoredBrief, type StoredDisposition } from './synthetic-brief.ts';
@@ -83,6 +84,20 @@ export class FixtureLedger {
     check([stamp.generation, stamp.revision, stamp.root].join(':') === cursor, 'stale');
   }
 
+  // A resume COMMIT may succeed just before its reply is lost. Only the
+  // exact control, caller nonce and single-step cursor advance can install
+  // the prepared registration. "Enabled" by itself proves nothing.
+  registrationCommitted(repo: string, audit: AuditEvent, cursor: string) {
+    const { db, generation } = this.#ctx.system;
+    if (db.isTransaction) return false;
+    const stamp = position(db, generation);
+    const prior = db.prepare('SELECT root FROM scheduler_commits WHERE revision=?').get(stamp.revision - 1);
+    const row = db.prepare('SELECT repo,command,audit FROM scheduler_controls ORDER BY id DESC LIMIT 1').get();
+    return !!prior && [generation, stamp.revision - 1, prior.root].join(':') === cursor
+      && row?.repo === repo && row.command === 'resume' && equal(JSON.parse(String(row.audit)), audit)
+      && db.prepare('SELECT status FROM repositories WHERE repo=?').get(repo)?.status === 'enabled';
+  }
+
   catalog(cursor: string, entries: readonly CatalogEntry[], permit: Guard) {
     const { system, services, policy } = this.#ctx;
     const observedAt = time(services.clock.now());
@@ -118,6 +133,19 @@ export class FixtureLedger {
       && !this.#journal.unresolved(intent.repositoryId).length, 'reconciling');
   }
 
+  // Read-only bootstrap material for the disposable in-process adapter. It
+  // cannot claim or restore a permit. No method is wired to the HTTP port.
+  async launching(intent: LaunchIntent, identity: ProcessIdentity) {
+    const snapshot = await this.#store.readAttempt(intent);
+    const decision = this.#journal.read(intent)?.decision;
+    const execution = snapshot?.execution;
+    check(decision?.kind === 'spent' && !decision.death && !decision.stopRequested
+      && equal(decision.process, identity) && execution?.launchClaimed && !execution.evidenceConflict
+      && execution.reservation.status === 'launching' && execution.attempt.status === 'launching'
+      && equal(execution.launchIntent, intent) && execution.task.attemptId === intent.attemptId, 'stale');
+    return structuredClone(execution);
+  }
+
   async retainArtifact(intent: LaunchIntent, seal: Checkpoint, body: string) {
     // Fresh fixture setup only. The HTTP and command ports cannot supply files.
     const exact = previewDiffs.find(d => d.body === body && sameDiff(d, seal.diff));
@@ -126,8 +154,13 @@ export class FixtureLedger {
       && equal(row.execution.launchIntent, intent) && seal.artifactDigest === seal.diff.digest, 'stale');
     this.#clear(intent);
     const { system } = this.#ctx;
-    system.write(() => system.db.prepare('INSERT INTO review_assets VALUES(?,?)').run(intent.attemptId,
-      JSON.stringify({ ...exact, checkpointId: seal.id })));
+    const expected = { ...exact, checkpointId: seal.id };
+    try {
+      system.write(() => system.db.prepare('INSERT INTO review_assets VALUES(?,?)')
+        .run(intent.attemptId, JSON.stringify(expected)));
+    } catch (error) {
+      if (system.db.isTransaction || !equal(this.artifact(intent), expected)) throw error;
+    }
   }
 
   artifact(intent: LaunchIntent): ReviewDiff | null {

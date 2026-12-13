@@ -147,6 +147,7 @@
 .runtime .work-rows>li { display:grid; align-items:center; gap:6px; grid-template-columns:auto minmax(0,1fr) auto; padding:6px 14px 6px 8px; scroll-margin-top:130px }
 .runtime .work-rows>li[data-selected=true] { background:var(--mui-palette-m3-surfaceContainerLow) }
 .runtime .work-rows>li>.MuiCheckbox-root { width:42px; height:42px; border-radius:50%; padding:0; justify-content:center; color:var(--mui-palette-primary-main) }
+.runtime .work-rows>li>.work-description:first-child { grid-column:1 / span 2 }
 .runtime .work-rows>li>.work-description { padding:8px 4px; gap:8px; border-radius:8px; min-width:0 }
 .runtime .work-rows>li>.work-next { max-width:14em; font-size:.84rem; justify-content:center; padding:8px 16px; min-height:40px; white-space:normal; border-radius:999px; text-align:center }
 .runtime .work-rows>li>.work-next.MuiButton-contained { color:var(--mui-palette-primary-contrastText) }

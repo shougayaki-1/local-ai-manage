@@ -74,7 +74,11 @@ export function ActionInbox({ select }: { select: Select }) {
                 <span className="entry">
                   <span className="line"><strong>{issue?.title ?? item.heading}</strong></span>
                   <small>{item.label}</small>
-                  <span className="decision-next">{simple ? option.kind === 'reconcile' ? '終了未確認' : '検証前' : nextAction[advice.next]}</span>
+                  <span className="decision-next">{
+                    option?.kind === 'reconcile' && ['reserved', 'verifying'].includes(task.status)
+                      ? controlLabel(option, s.tasks)
+                      : simple ? option.kind === 'reconcile' ? '終了未確認' : '検証前' : nextAction[advice.next]
+                  }</span>
                 </span>
                 {!simple && <MaterialSymbol name={active && !split ? 'expand_more' : 'chevron_right'} size={18} />}
               </ButtonBase>
