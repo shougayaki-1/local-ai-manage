@@ -14,7 +14,7 @@ import { checkpointShape } from '../observations.ts';
 import type { AttemptRelease, AuditEvent, ExecutionSnapshot, ExecutionStore } from '../ports.ts';
 import type { Ownership } from '../execution-ownership/gate.ts';
 import type { ReconciliationEvidence } from '../execution-ownership/coordinator.ts';
-import { compareAndSwap, openDatabase, tables, transaction } from './database.ts';
+import { compareAndSwap, openDatabase, participate, SchedulerDatabase, tables, transaction } from './database.ts';
 import { SQLiteLedger } from './ledger.ts';
 import type { GateWrite } from './ledger.ts';
 
@@ -103,8 +103,11 @@ export class SQLiteExecutionStore implements ExecutionStore {
   private readonly db: DatabaseSync;
   readonly ledger: SQLiteLedger;
 
-  constructor(path: string) {
-    this.db = openDatabase(path);
+  readonly #integrated: boolean;
+
+  constructor(path: string | SchedulerDatabase) {
+    this.#integrated = path instanceof SchedulerDatabase;
+    this.db = path instanceof SchedulerDatabase ? path.db : openDatabase(path);
     this.ledger = new SQLiteLedger(this.db, (change, before) => this.recordGate(change, before));
   }
 
@@ -231,7 +234,7 @@ export class SQLiteExecutionStore implements ExecutionStore {
       .map(row => JSON.parse(String(row.payload)));
   }
 
-  receive(item: Pending) { transaction(this.db, () => this.message({ kind: 'receive', item })); }
+  receive(item: Pending) { participate(this.db, 'inbox', () => this.message({ kind: 'receive', item })); }
   processed(id: string) { transaction(this.db, () => this.message({ kind: 'processed', id })); }
   delivered(id: number) { transaction(this.db, () => this.message({ kind: 'delivered', id })); }
 
@@ -292,6 +295,15 @@ export class SQLiteExecutionStore implements ExecutionStore {
     check(snapshot.execution.reservation.status === 'reserved', 'launch_binding');
     const execution = { ...snapshot.execution, launchIntent: intent };
     this.save({ kind: 'register', expected, audit, confirmed: false, value: { ...snapshot, execution } }, prior);
+  }
+
+  /** Internal synchronous participant. The caller must own the same scheduler writer. */
+  reserveBound(connection: SchedulerDatabase, intent: LaunchIntent, expected: number, execution: Execution, audit: AuditEvent) {
+    connection.assertBooking();
+    check(this.db === connection.db && this.#integrated && execution.reservation.status === 'reserved'
+      && !this.prior(intent.attemptId) && matchesExecution(intent, execution), 'scheduler_binding');
+    this.commitSnapshot(expected, { revision: expected + 1, execution }, audit);
+    this.register(intent, expected + 1, audit);
   }
 
   async commit(expected: number, value: ExecutionSnapshot, audit: AuditEvent) {
@@ -528,6 +540,7 @@ export class SQLiteExecutionStore implements ExecutionStore {
   }
 
   importSnapshot(archive: Archive) {
+    check(!this.#integrated, 'scheduler_complete_backup_required');
     // Replay once outside the destination lock. Only rows produced by the reducer
     // are copied. Deferred references allow catalog order, checked before COMMIT.
     const input: Archive = JSON.parse(encode(archive));
@@ -555,6 +568,7 @@ export class SQLiteExecutionStore implements ExecutionStore {
   }
 
   async backup(path: string) {
+    check(!this.#integrated, 'scheduler_complete_backup_required');
     const archive = this.verify();
     const payload = encode(archive);
     const digest = createHash('sha256').update(payload).digest('hex');
@@ -563,6 +577,7 @@ export class SQLiteExecutionStore implements ExecutionStore {
   }
 
   async restore(path: string, digest: string) {
+    check(!this.#integrated, 'scheduler_complete_backup_required');
     const data = await readFile(path);
     const payload = data.subarray(65);
     check(data.subarray(0, 65).equals(Buffer.from(digest + '\n'))

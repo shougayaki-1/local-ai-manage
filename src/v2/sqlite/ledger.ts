@@ -3,7 +3,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { validOwnership } from '../execution-ownership/gate.ts';
 import type { ClearedRun, Ownership, OwnershipLedger, Owner, TransferReceipt } from '../execution-ownership/gate.ts';
 import { sameLaunchIntent, validLaunchIntent } from '../launch-intent.ts';
-import { transaction } from './database.ts';
+import { participate } from './database.ts';
 
 export type GateWrite = { kind: 'gate'; repo: string; state: Ownership; receipt?: TransferReceipt; cleared?: ClearedRun; launchRevision?: number };
 
@@ -70,7 +70,7 @@ export class SQLiteLedger implements OwnershipLedger {
   }
 
   transaction<T>(repo: string, action: (entry: Entry) => T): T {
-    return transaction(this.db, () => action({
+    return participate(this.db, 'gate', () => action({
       read: () => this.read(repo),
       readCleared: run => this.cleared(repo, run),
       write: (state, receipt, cleared, launchRevision) => {

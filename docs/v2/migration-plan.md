@@ -1,5 +1,7 @@
 # 永続化・移行・ロールバック
 
+#36 の原子的な予約と復元は [Scheduler の統合専用 SQLite](scheduler.md) を参照。既存 DB の変換・本番切替は含まない。
+
 ## 保存方式の決定
 
 | 観点 | v1 JSON / Journal | v2 SQLite WAL |

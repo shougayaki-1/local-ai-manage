@@ -1,5 +1,7 @@
 # Worker Supervisor の起動と復旧
 
+[Scheduler #36](scheduler.md) の統合モードでも一度限りの起動と独立終了確認を維持し、Journal の受信と制限観測を同時に保存する。
+
 [Issue #32](https://github.com/shougayaki-1/local-ai-manage/issues/32) の対象は単一ホストの合成 Worker。実運用の起動経路には接続していない。前提は [所有権](execution-ownership.md)、[Domain](domain-model.md)、[設計監査](execution-audit.md)。
 
 [設計監査・不変条件・SQLite 復元と Adapter 接続条件](supervisor-audit.md) を併読する。

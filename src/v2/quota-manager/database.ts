@@ -1,23 +1,10 @@
+import { schema } from './schema.ts';
 import { DatabaseSync } from 'node:sqlite';
-import { transaction } from '../sqlite/database.ts';
+import { participate, SchedulerDatabase, transaction } from '../sqlite/database.ts';
 import { requireQuota } from './contract.ts';
 
-// This is not the ExecutionStore (25001) or the Supervisor journal. A pre-Gate
-// hold is an intent to account for capacity, not a newly created Domain Attempt.
-const schema = `
-CREATE TABLE control(id INTEGER PRIMARY KEY CHECK(id=1), policy TEXT NOT NULL, high INTEGER NOT NULL) STRICT;
-CREATE TABLE windows(pool TEXT PRIMARY KEY, gate TEXT NOT NULL) STRICT;
-CREATE TABLE holds(reservation TEXT PRIMARY KEY, attempt TEXT UNIQUE NOT NULL, task TEXT NOT NULL,
-  repo TEXT NOT NULL, run TEXT, binding TEXT NOT NULL, budget TEXT NOT NULL, cost INTEGER NOT NULL CHECK(cost>=0),
-  state TEXT NOT NULL CHECK(state IN ('held','used','unused')), created INTEGER NOT NULL,
-  settled INTEGER, stop TEXT, release_hash TEXT, UNIQUE(repo, run)) STRICT;
-CREATE UNIQUE INDEX held_task ON holds(task) WHERE state='held';
-CREATE INDEX ceiling ON holds(budget,state);
-CREATE TABLE units(reservation TEXT NOT NULL REFERENCES holds, pool TEXT NOT NULL REFERENCES windows,
-  PRIMARY KEY(reservation, pool)) STRICT;
-CREATE INDEX shared ON units(pool, reservation);
-PRAGMA application_id=34001;
-PRAGMA user_version=1;`;
+// A standalone 34001 file is never an ExecutionStore or a Supervisor journal.
+// In 36001 the pre-Gate hold and Domain booking share one writer.
 
 function catalog(db: DatabaseSync) {
   return JSON.stringify(db.prepare('SELECT type,name,tbl_name,sql FROM main.sqlite_schema ORDER BY type,name').all());
@@ -47,7 +34,15 @@ export class Ledger {
   readonly db: DatabaseSync;
   readonly mode: 'memory' | 'wal';
 
-  constructor(path: string) {
+  readonly integrated: boolean;
+
+  constructor(path: string | SchedulerDatabase) {
+    this.integrated = path instanceof SchedulerDatabase;
+    if (path instanceof SchedulerDatabase) {
+      this.db = path.db;
+      this.mode = 'wal';
+      return;
+    }
     this.mode = path === ':memory:' ? 'memory' : 'wal';
     const db = this.db = new DatabaseSync(path, { timeout: 5000 });
     try {
@@ -65,6 +60,7 @@ export class Ledger {
   }
 
   write<T>(action: (db: DatabaseSync) => T) {
+    if (this.integrated) return participate(this.db, 'quota', () => action(this.db));
     return transaction(this.db, () => {
       checked(this.db);
       requireQuota(this.db.prepare('PRAGMA journal_mode').get()?.journal_mode === this.mode, 'quota_wal');
