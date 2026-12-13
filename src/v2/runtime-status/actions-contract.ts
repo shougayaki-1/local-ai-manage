@@ -1,0 +1,58 @@
+import type { RouteStatus } from './contract.ts';
+
+// Browser-visible data is a menu, never launch input or publication authority.
+export const actionPath = '/api/v2/actions';
+export const actionKinds = ['queue', 'select_project_route', 'select_issue_route', 'pause', 'resume',
+  'disable', 'enable', 'cancel', 'native_resume', 'handoff', 'reconcile', 'verify', 'approve', 'publish'] as const;
+export type ActionKind = typeof actionKinds[number];
+export const actionReasons = ['invalid', 'forbidden', 'busy', 'stale', 'unsupported', 'dispatch_paused',
+  'disabled', 'occupied', 'auth_error', 'quota_wait', 'billing_blocked', 'reconciling', 'route_denied',
+  'evidence_required', 'verification_required', 'approval_required', 'approval_expired', 'already_selected',
+  'already_complete', 'storage_unknown', 'publication_unknown'] as const;
+export type ActionReason = typeof actionReasons[number];
+
+export type ReviewDiff = { base: string; head: string; digest: string; body: string; checkpointId: string };
+export type ActionOption = {
+  id: string;
+  kind: ActionKind;
+  projectId: string;
+  issueId: string | null;
+  taskId: string | null;
+  attemptId: string | null;
+  route: RouteStatus | null;
+  diff: ReviewDiff | null;
+  available: boolean;
+  reason: ActionReason | null;
+};
+export type ActionMenu = { cursor: string; actions: ActionOption[] };
+export type ActionRequest = { cursor: string; optionId: string; requestId: string };
+export type ActionResult = {
+  status: 'applied' | 'held' | 'rejected';
+  reason: ActionReason | null;
+  cursor: string | null;
+};
+
+// Created locally by the authenticated transport; never parsed from JSON.
+export type ActionGrant = {
+  projects: readonly string[];
+  accounts: readonly string[];
+  capabilities: readonly ActionKind[];
+  authorized(): boolean;
+};
+export interface ActionPort {
+  menu(grant: ActionGrant): ActionMenu;
+  execute(grant: ActionGrant, request: ActionRequest): Promise<ActionResult>;
+}
+
+// The fake verifier checks the exact UTF-8 bytes independently at use.
+// These are the only review bodies allowed through the local preview.
+export const previewDiffs = [
+  { base: '5a3de531efc9df57994b60b3f4f1799281b342871872539fd30ab27f04e11e2f',
+    head: '5f05d0cbb0cfd386ca78c5e0a5f0f154e0849f959a5f663c0b9686755e7aaf40',
+    digest: 'sha256:f5f55fad733323ae0e7ff206cf26eafe89403d009a36b8205148c143a3960201',
+    body: "diff --git a/title.txt b/title.txt\n--- a/title.txt\n+++ b/title.txt\n@@ -1 +1 @@\n-メモ\n+メモ一覧\n" },
+  { base: '0aef37736a75710af4d83065c9a88480baad5104a6b4b97b650bac2719ce31f8',
+    head: '41619aea45812249ff465a5ef28a58664935c7041d265195b31f41875bf4281b',
+    digest: 'sha256:320dae194fcbab166ada9fb8b3068322e3f2b171fba4a3a5aa207942bdbf783b',
+    body: "diff --git a/link.txt b/link.txt\n--- a/link.txt\n+++ b/link.txt\n@@ -1 +1 @@\n-もどる\n+戻るる\n" },
+] as const;

@@ -1,0 +1,189 @@
+import { isDeepStrictEqual as equal } from 'node:util';
+import { join } from 'node:path';
+import { approvalCovers, sameDiff, sameScope } from '../authority.ts';
+import type { LaunchDependencies } from '../execution-ownership/coordinator.ts';
+import { preparePublication } from '../lifecycle.ts';
+import type { LaunchIntent } from '../launch-intent.ts';
+import type { Approval, Checkpoint, RunSpec, Verification } from '../model.ts';
+import { SQLitePublicationOutbox } from '../publication/outbox.ts';
+import type { GitHubPublication, PublicationAuthority } from '../publication/ports.ts';
+import { publishDraft } from '../publication/publish.ts';
+import type { Context } from '../scheduler/authority.ts';
+import { position } from '../scheduler/checkpoint.ts';
+import { acceptedSeal, confirmed, readBound } from '../session-recovery/evidence.ts';
+import { operationFixture } from '../sqlite/database.ts';
+import type { SQLiteExecutionStore } from '../sqlite/store.ts';
+import type { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
+import { previewDiffs, type ReviewDiff } from './actions-contract.ts';
+import { catalogView, check, time, type CatalogEntry } from './catalog.ts';
+
+export type SavedReview = Readonly<{ verification: Verification; approval: Approval | null }>;
+type Guard = () => void;
+
+/** Controller-only. Never exported by the HTTP adapter or given to an Agent. */
+export class FixtureLedger {
+  readonly #ctx: Context;
+  readonly #deps: LaunchDependencies;
+  readonly #store: SQLiteExecutionStore;
+  readonly #journal: SQLiteSupervisorJournal;
+  readonly #outbox: SQLitePublicationOutbox;
+  #closed = false;
+
+  constructor(ctx: Context, store: SQLiteExecutionStore, deps: LaunchDependencies,
+    journal: SQLiteSupervisorJournal, directory: string) {
+    check(operationFixture(ctx.system.db), 'control_fixture_only');
+    this.#ctx = ctx;
+    this.#store = store;
+    this.#deps = deps;
+    this.#journal = journal;
+    this.#outbox = new SQLitePublicationOutbox(join(directory, 'synthetic-outbox.sqlite'));
+  }
+
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#outbox.close();
+  }
+
+  #tip(cursor: string) {
+    const { system } = this.#ctx;
+    const stamp = position(system.db, system.generation);
+    check([stamp.generation, stamp.revision, stamp.root].join(':') === cursor, 'stale');
+  }
+
+  catalog(cursor: string, entries: readonly CatalogEntry[], permit: Guard) {
+    const { system, services, policy } = this.#ctx;
+    const observedAt = time(services.clock.now());
+    const catalog = catalogView(structuredClone(entries), policy, observedAt);
+    const payload = JSON.stringify(catalog);
+    const read = system.db.prepare('SELECT id,payload,high FROM route_facts ORDER BY id DESC LIMIT 1');
+    const previous = Number(read.get()?.id ?? 0);
+    try {
+      system.write(() => {
+        this.#tip(cursor);
+        permit();
+        system.db.prepare('INSERT INTO route_facts(payload,high) VALUES(?,?)').run(payload, observedAt);
+      });
+    } catch (error) {
+      // Distinguish an actual rollback from a lost COMMIT reply. Never swap
+      // the in-memory registry after an unconfirmed or different append.
+      const latest = read.get();
+      if (system.db.isTransaction || latest?.id !== previous + 1 || latest.payload !== payload
+        || latest.high !== observedAt) throw error;
+    }
+  }
+
+  #clear(intent: LaunchIntent) {
+    const { gate } = this.#deps;
+    const current = gate.status(intent.repositoryId);
+    const launch = gate.launchState(intent);
+    const evidence = this.#journal.read(intent);
+    const dispatched = this.#ctx.system.db.prepare('SELECT active FROM dispatches WHERE attempt=?').get(intent.attemptId);
+    check(dispatched?.active === 0 && current.ok && !current.value.paused && !current.value.run && !current.value.handoff
+      && !current.value.reviewRequired && current.value.owner.engine === 'v2' && current.value.owner.epoch === intent.ownerEpoch
+      && launch.ok && launch.value.cleared?.launchPermitted && equal(launch.value.cleared.intent, intent)
+      && evidence?.terminal?.kind === 'exit_confirmed' && !this.#journal.pending(intent).length
+      && !this.#journal.unresolved(intent.repositoryId).length, 'reconciling');
+  }
+
+  async retainArtifact(intent: LaunchIntent, seal: Checkpoint, body: string) {
+    // Fresh fixture setup only. The HTTP and command ports cannot supply files.
+    const exact = previewDiffs.find(d => d.body === body && sameDiff(d, seal.diff));
+    const row = await this.#store.read(intent.taskId);
+    check(exact && row && equal(acceptedSeal(row.execution), seal)
+      && equal(row.execution.launchIntent, intent) && seal.artifactDigest === seal.diff.digest, 'stale');
+    this.#clear(intent);
+    const { system } = this.#ctx;
+    system.write(() => system.db.prepare('INSERT INTO review_assets VALUES(?,?)').run(intent.attemptId,
+      JSON.stringify({ ...exact, checkpointId: seal.id })));
+  }
+
+  artifact(intent: LaunchIntent): ReviewDiff | null {
+    const row = this.#ctx.system.db.prepare('SELECT payload FROM review_assets WHERE attempt=?').get(intent.attemptId);
+    if (!row) return null;
+    const data: ReviewDiff = JSON.parse(String(row.payload));
+    check(previewDiffs.some(d => equal(data, { ...d, checkpointId: data.checkpointId })), 'stale');
+    return data;
+  }
+
+  #readReview(intent: LaunchIntent): SavedReview | null {
+    const row = this.#ctx.system.db.prepare('SELECT payload FROM review_facts WHERE attempt=? ORDER BY id DESC LIMIT 1')
+      .get(intent.attemptId);
+    return row ? JSON.parse(String(row.payload)) : null;
+  }
+
+  async review(cursor: string, intent: LaunchIntent, permit: Guard,
+    inspect: (spec: RunSpec, seal: Checkpoint, prior: SavedReview | null) => SavedReview) {
+    await this.#deps.withAdmission(intent.repositoryId, async () => {
+      const snapshot = await this.#store.read(intent.taskId);
+      const history = { deps: this.#deps, journal: this.#journal };
+      const prior = await readBound(history, intent);
+      const execution = snapshot?.execution;
+      const seal = execution && acceptedSeal(execution);
+      check(execution && seal && equal(execution.launchIntent, intent) && prior && confirmed(history, prior)
+        && !await this.#store.launchBlocked(intent)
+        && ['verifying', 'approval_required', 'publishing'].includes(execution.task.status), 'stale');
+      this.#clear(intent);
+      const saved = this.#readReview(intent);
+      // A lost Draft response may leave a previously *approved* candidate
+      // in publishing. Only the exact historical prepare transition may move
+      // its Task ahead of the retained Attempt. No old grant authorizes retry.
+      if (execution.task.status === 'publishing') {
+        const outbox = this.#outbox.read(intent.taskId);
+        const decision = saved?.approval;
+        check(saved && outbox && outbox.phase !== 'acknowledged' && decision?.status === 'granted'
+          && equal(outbox.intent.job, { taskId: intent.taskId, repositoryId: intent.repositoryId, attemptId: intent.attemptId })
+          && outbox.intent.checkpointId === seal.id && sameDiff(outbox.intent.target.diff, seal.diff)
+          && saved.verification.evidenceRef === outbox.intent.evidenceRef, 'stale');
+        const task = preparePublication(prior.execution.task, { checkpoint: seal, verification: saved.verification,
+          currentDiff: seal.diff, currentPolicyRevision: seal.scope.policyRevision,
+          requiredApprovals: [{ operation: 'publish', category: 'permission', diff: seal.diff }],
+          approvals: [decision], now: decision.decidedAt });
+        check(equal({ ...prior.execution, task }, execution), 'stale');
+      } else check(equal(prior.execution, execution), 'stale');
+      const next = structuredClone(inspect(execution.attempt.spec, seal, structuredClone(saved)));
+      const { verification, approval } = next;
+      check(verification.checkpointId === seal.id && sameScope(verification.scope, seal.scope)
+        && sameDiff(verification.diff, seal.diff) && verification.evidenceRef
+        && ['passed', 'failed'].includes(verification.verdict), 'verification_required');
+      const { services, system } = this.#ctx;
+      system.write(() => {
+        this.#tip(cursor);
+        const now = time(services.clock.now());
+        if (approval) check(saved && equal(saved.verification, verification) && verification.verdict === 'passed'
+          && approval.status === 'granted' && approval.source === 'local' && approvalCovers(approval, seal.scope,
+            { operation: 'publish', category: 'permission', diff: seal.diff }, now), 'approval_required');
+        permit();
+        system.db.prepare('INSERT INTO review_facts(attempt,payload,high) VALUES(?,?,?)')
+          .run(intent.attemptId, JSON.stringify(next), now);
+      });
+    });
+  }
+
+  async publish(intent: LaunchIntent, github: GitHubPublication, permit: Guard,
+    current: (spec: RunSpec, seal: Checkpoint, saved: SavedReview) => PublicationAuthority) {
+    const { gate, withAdmission } = this.#deps;
+    const receipt = await publishDraft({
+      gate, withAdmission, clock: this.#ctx.services.clock, store: this.#store, outbox: this.#outbox, github,
+      withClearEvidence: (target, action) => {
+        // Single synthetic host and Scheduler admission, just as in #35.
+        // No transaction spans the outbox, Scheduler, or fake remote.
+        check(equal(target, intent), 'stale');
+        this.#clear(intent);
+        permit();
+        return action();
+      },
+      current: (spec, seal) => {
+        const saved = this.#readReview(intent);
+        check(saved && spec.attemptId === intent.attemptId && seal.attemptId === intent.attemptId, 'stale');
+        const facts = current(spec, seal, saved);
+        check(facts.requiredApprovals.length === 1 && facts.requiredApprovals[0]!.category === 'permission'
+          && saved.approval && approvalCovers(saved.approval, seal.scope, facts.requiredApprovals[0]!,
+            this.#ctx.services.clock.now()), 'approval_expired');
+        permit();
+        return facts;
+      },
+    }, intent);
+    check(receipt.phase === 'acknowledged', 'publication_unknown');
+  }
+}

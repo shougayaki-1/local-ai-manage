@@ -95,19 +95,36 @@ export class Scheduler {
 
   /** Isolated synthetic harness only. No path, database or restore argument. */
   static synthetic(policy: Policy, services: Services, entries: readonly CatalogEntry[] = []) {
+    const { scheduler, display, close } = Scheduler.#fixture(policy, services, entries, false);
+    return { scheduler, display, close };
+  }
+
+  /** Explicitly opt into a distinct, disposable fake-only command ledger. */
+  static async controlFixture(policy: Policy, services: Services, entries: readonly CatalogEntry[]) {
+    const { FixtureLedger } = await import('../runtime-status/fixture-ledger.ts');
+    const { scheduler, display, dir, close } = Scheduler.#fixture(policy, services, entries, true);
+    try {
+      const ledger = new FixtureLedger(scheduler.#ctx, scheduler.#store, scheduler.#deps, scheduler.#journal, dir);
+      const control = (repo: string, command: Control, audit: AuditEvent, permit: () => void) =>
+        scheduler.#control(repo, command, audit, permit);
+      return { scheduler, display, ledger, control, close() { try { ledger.close(); } finally { close(); } } };
+    } catch (error) { close(); throw error; }
+  }
+
+  static #fixture(policy: Policy, services: Services, entries: readonly CatalogEntry[], operations: boolean) {
     const dir = mkdtempSync(join(tmpdir(), 'lam-synthetic-status-'));
     try {
       const input = structuredClone(entries);
       for (const { spec } of input) {
         ensure(sameRoute(services.projects.routeFor(spec.scope, spec.stage), spec.route), 'fixture_route');
       }
-      const scheduler = new Scheduler(join(dir, 'demo.sqlite'), 'create', policy, services, { id: synthetic, input });
+      const scheduler = new Scheduler(join(dir, 'demo.sqlite'), 'create', policy, services, { id: synthetic, input, operations });
       const { system, policy: installed } = scheduler.#ctx;
       let display: RuntimeStatus;
       try { display = new RuntimeStatus(scheduler.#reader, system.generation, installed, services.clock); }
       catch (error) { scheduler.close(); throw error; }
       let closed = false;
-      return { scheduler, display, close() {
+      return { scheduler, display, dir, close() {
         if (closed) return;
         closed = true;
         try { scheduler.close(); }
@@ -120,10 +137,10 @@ export class Scheduler {
   }
 
   constructor(path: string, mode: 'create' | Position, input: Policy, services: Services,
-    profile?: { id: typeof synthetic; input: readonly CatalogEntry[] }) {
+    profile?: { id: typeof synthetic; input: readonly CatalogEntry[]; operations: boolean }) {
     const policy = copyData(input);
     validatePolicy(policy);
-    const system = new SchedulerDatabase(path, mode, profile?.id === synthetic);
+    const system = new SchedulerDatabase(path, mode, profile?.id === synthetic && (profile.operations ? 'operations' : true));
     const db = system.db;
     try {
       const quota = new QuotaManager(system, services.clock);
@@ -198,13 +215,18 @@ export class Scheduler {
       .run(repo, command, JSON.stringify(audit));
   }
 
-  async control(repo: string, command: Control, audit: AuditEvent) {
+  control(repo: string, command: Control, audit: AuditEvent) {
+    return this.#control(repo, command, audit);
+  }
+
+  async #control(repo: string, command: Control, audit: AuditEvent, permit?: () => void) {
     audit = auditCopy(audit);
     const { system, policy } = this.#ctx;
     const known = policy.repositories.find(item => item.id === repo);
     ensure(known && ['pause', 'disable', 'resume', 'enable'].includes(command), 'control');
     const owner = { engine: 'v2' as const, epoch: known.ownerEpoch };
     return this.#deps.withAdmission(repo, async () => system.write(() => {
+      permit?.(); // Synthetic operation session, rechecked under admission.
       const current = system.db.prepare('SELECT status FROM repositories WHERE repo=?').get(repo)?.status;
       ensure(current && (current !== 'disabled' || command !== 'resume'), 'disabled');
       const stop = command === 'pause' || command === 'disable';

@@ -6,6 +6,8 @@ import { retainedWarnings } from '../scheduler/authority.ts';
 import type { Policy } from '../scheduler/ports.ts';
 import type { Position } from '../scheduler/checkpoint.ts';
 import type { Window } from '../quota-manager/window.ts';
+import { operationFixture } from '../sqlite/database.ts';
+import type { SavedReview } from './fixture-ledger.ts';
 import { acceptedSeal } from '../session-recovery/evidence.ts';
 import { check, observation, refresh, routeView, time, type Catalog } from './catalog.ts';
 import { decodeSnapshot } from './decode.ts';
@@ -111,17 +113,22 @@ function taskView(db: DatabaseSync, e: Execution, row: Record<string, unknown>):
       } } };
 }
 
-function reviewView(e: Execution): ReviewStatus | null {
+function reviewView(e: Execution, saved: SavedReview | null, now: number): ReviewStatus | null {
   const seal = acceptedSeal(e);
   if (!e.task.checkpointId && !e.task.draftPrId) return null;
-  const fact = e.repairVerification;
+  const fact = saved?.verification ?? e.repairVerification;
   const diff = seal?.diff ?? e.task.publication?.diff;
   const exact = fact && fact.checkpointId === e.task.checkpointId && fact.diff.digest === diff?.digest
     && fact.diff.base === diff.base && fact.diff.head === diff.head;
+  const grant = saved?.approval;
+  const expires = grant?.status === 'granted' ? grant.expiresAt : null;
+  const decision = !exact ? 'stale' : expires !== null && expires <= now ? 'stale'
+    : grant?.status ?? 'pending';
   return { taskId: e.task.id, checkpointId: e.task.checkpointId,
     diff: diff ? { base: diff.base, head: diff.head, digest: diff.digest } : null,
     verification: !fact ? 'unmeasured' : exact ? fact.verdict : 'stale',
-    approval: 'unmeasured', approvalExpiresAt: null, draftPrId: e.task.draftPrId };
+    approval: !saved || fact?.verdict !== 'passed' ? 'unmeasured' : decision,
+    approvalExpiresAt: expires, draftPrId: e.task.draftPrId };
 }
 
 const unmeasured: Observation = { observedAt: null, validUntil: null, freshness: 'unmeasured' };
@@ -130,7 +137,10 @@ const unmeasured: Observation = { observedAt: null, validUntil: null, freshness:
 // evidence below are themselves committed in that same WAL, never live ports.
 export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position, scope: Scope, clock: Clock) {
   const settings = db.prepare('SELECT paused,high,COALESCE((SELECT high FROM control),0) AS quotaHigh FROM scheduler').get()!;
-  const metadata = db.prepare('SELECT * FROM display_catalog WHERE id=1').get();
+  const interactive = operationFixture(db);
+  const latest = interactive && db.prepare('SELECT * FROM route_facts ORDER BY id DESC LIMIT 1').get();
+  const metadata = latest || db.prepare('SELECT * FROM display_catalog WHERE id=1').get();
+  const reviewHigh = interactive ? Number(db.prepare('SELECT MAX(high) AS n FROM review_facts').get()?.n ?? 0) : 0;
   const catalog: Catalog = metadata ? JSON.parse(String(metadata.payload)) : { projects: [], accounts: [], agents: [], backlog: [] };
   const projects: ProjectStatus[] = [];
   const tasks: TaskStatus[] = [];
@@ -153,7 +163,7 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
   // The observation clock is sampled after async acquisition (outside this
   // function) and pinning and reading a complete, coherent database snapshot.
   const now = time(clock.now());
-  check(Math.max(Number(settings.high), Number(settings.quotaHigh), Number(metadata?.high ?? 0)) <= now, 'display_time');
+  check(Math.max(reviewHigh, Number(settings.high), Number(settings.quotaHigh), Number(metadata?.high ?? 0)) <= now, 'display_time');
   for (const { id, projectId, repo, committed, waiting } of batches) {
     const owner = JSON.parse(String(repo.state)) as Ownership;
     const info = catalog.projects.find(item => item.id === projectId);
@@ -181,7 +191,9 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
       tasks.push(task);
       routes.push(task.attempt.route);
       if (task.attempt.effectiveRoute) routes.push(task.attempt.effectiveRoute);
-      const review = reviewView(execution);
+      const recorded = interactive && db.prepare('SELECT payload FROM review_facts WHERE attempt=? ORDER BY id DESC LIMIT 1')
+        .get(execution.attempt.id);
+      const review = reviewView(execution, recorded ? JSON.parse(String(recorded.payload)) : null, now);
       if (review) reviews.push(review);
     }
     for (const queued of waiting) {
@@ -223,7 +235,7 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
     task.waitReason = issue.waitReason = reason;
     issue.retryAt = reason === 'quota_wait' ? blocked?.retryAt ?? null : null;
   }
-  const frame: RuntimeSnapshot = { schemaVersion: 1, source: 'synthetic', readOnly: true,
+  const frame: RuntimeSnapshot = { schemaVersion: 1, source: 'synthetic', readOnly: !interactive,
     generation: stamp.generation, revision: stamp.revision, cursor: [stamp.generation, stamp.revision, stamp.root].join(':'),
     observedAt: now, paused: Boolean(settings.paused), projects, tasks, reviews, accounts, agents, quota };
   return decodeSnapshot(frame, undefined, now);

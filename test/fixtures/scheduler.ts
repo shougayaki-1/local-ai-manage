@@ -28,7 +28,7 @@ function fixture(n: number, epoch?: number) {
   const namespace = 'profile-' + n;
   const task = { ...queued, id: id<'task'>(740 + n), projectId: id<'project'>(750 + n), issueId: id<'issue'>(760 + n) };
   const provider = { id: spec.route.providerId, enabled: true, revision: 1, kind: 'remote' as const };
-  const route = { ...spec.route, agentId, backend: { kind: 'remote' as const, spend: 'included_only' as const,
+  const route = { ...spec.route, ...(n === 7 ? { model: 'synthetic-pro', effort: 'high' } : {}), agentId, backend: { kind: 'remote' as const, spend: 'included_only' as const,
     profile: { accountId, profileId, generation: 1, namespace }, quotaPoolIds: n >= 2 ? [other] : [short, week] } };
   const agent = { id: agentId, kind: 'codex' as const, adapterVersion: '1', protocolVersion: '1', binaryIdentity: 'binary',
     availability: 'available' as const, revision: 1 };
@@ -78,11 +78,12 @@ export function query(path: string, sql: string) {
 }
 
 /** Same isolated ports for lifecycle tests and the read-only runtime preview. */
-export async function syntheticSources(options: Options, previewClock?: () => number) {
+export async function syntheticSources(options: Options, previewClock?: () => number, interactive = false) {
   const epoch = previewClock?.();
   const a = fixture(0, epoch), b = fixture(1, epoch), c = fixture(2, epoch);
   const entries = [a, b, c];
   if (previewClock) entries.push(...[3, 4, 5, 6].map(n => fixture(n, epoch)));
+  if (previewClock && interactive) entries.push(fixture(7, epoch));
   const isolated = entries.slice(2).map(item => item.account.id);
   let now = 100;
   const clock = { now: previewClock ?? (() => now) };
@@ -127,6 +128,7 @@ export async function syntheticSources(options: Options, previewClock?: () => nu
     progress: [] as Exclude<AgentEvent, Completion>[], onSpawn() {}, beforeActivate() {},
   };
   const live = new Map<string, { finish(outcome: ExecutionOutcome | null): void; nonce: string }>();
+  const stopRequests = new Set<string>();
   const activated = deferred<void>();
   const launches = new Map<string, ReturnType<typeof deferred<void>>>();
   function waitForLaunch(key: string) {
@@ -162,7 +164,10 @@ export async function syntheticSources(options: Options, previewClock?: () => nu
       return process && Array.from(live.values()).some(value => value.nonce === key.nonce)
         ? { status: 'live', members: [process.pid] } : { status: 'empty', members: [] };
     },
-    requestStop() { controls.stopped++; },
+    requestStop(identity) {
+      controls.stopped++;
+      if (interactive) stopRequests.add(identity.nonce);
+    },
   };
   const services: Services = { checks: checks.checks, projects, accounts, clock, host,
     external: { async verify(record) {
@@ -175,7 +180,15 @@ export async function syntheticSources(options: Options, previewClock?: () => nu
     assert.ok(active, 'attempt was not spawned');
     active.finish(outcome);
   }
+  // The fake process acknowledges stop only after the Supervisor has recorded
+  // the request. It cannot terminate a different process or supply exit proof.
+  function acknowledgeStop(plan: RunSpec) {
+    const active = live.get(plan.attemptId);
+    assert.ok(active && stopRequests.delete(active.nonce));
+    active.finish({ kind: 'interrupted' });
+  }
   return { a, b, c, entries, policy, services, controls, accounts, credentials, checks, clock, activated, waitForLaunch, finish,
+    acknowledgeStop,
     setNow(at: number) { now = at; } };
 }
 

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { schema as quotaSchema } from '../quota-manager/schema.ts';
 import { schema as supervisorSchema } from '../supervisor/schema.ts';
-import { displaySchema } from '../runtime-status/schema.ts';
+import { controlSchema, displaySchema } from '../runtime-status/schema.ts';
 import { schedulerSchema } from '../scheduler/schema.ts';
 import { manifestSchema, position, seal, verifyManifest, type Position } from '../scheduler/checkpoint.ts';
 import { DatabaseSync } from 'node:sqlite';
@@ -63,28 +63,35 @@ const integrated = reference(integratedSql);
 // 41001 is a distinct opt-in catalog. Never accept it as a regular 36001
 // installation or allow a 36001 database as the synthetic preview's target.
 const previews = new WeakSet<DatabaseSync>();
+const interactive = new WeakSet<DatabaseSync>();
+export function operationFixture(db: DatabaseSync) { return interactive.has(db); }
 const previewReaders = new WeakSet<DatabaseSync>();
 export function assertPreviewReader(db: DatabaseSync) {
   if (!previewReaders.has(db)) throw new Error('preview_reader_only');
 }
-let preview: { names: Set<string>; sql: string; catalog: ReturnType<typeof reference> } | undefined;
-function previewSchema() {
-  if (!preview) {
-    const names = new Set(reference(parts + displaySchema).tables);
-    const sql = parts + displaySchema + manifestSchema([...names]);
-    preview = { names, sql, catalog: reference(sql) };
+type DisplayDefinition = { names: Set<string>; sql: string; catalog: ReturnType<typeof reference> };
+const definitions = new Map<boolean, DisplayDefinition>();
+function previewSchema(db: DatabaseSync) {
+  const operations = operationFixture(db);
+  let definition = definitions.get(operations);
+  if (!definition) {
+    const tables = parts + displaySchema + (operations ? controlSchema : '');
+    const names = new Set(reference(tables).tables);
+    const sql = tables + manifestSchema([...names]);
+    definition = { names, sql, catalog: reference(sql) };
+    definitions.set(operations, definition);
   }
-  return preview;
+  return definition;
 }
 const generations = new WeakMap<DatabaseSync, string>();
 export const tables = Object.freeze(expected.tables);
 
 function validateSchema(db: DatabaseSync, scheduler = generations.has(db)) {
-  const catalogRef = previews.has(db) ? previewSchema().catalog : scheduler ? integrated : expected;
+  const catalogRef = previews.has(db) ? previewSchema(db).catalog : scheduler ? integrated : expected;
   const definition = JSON.stringify(catalog(db));
   if (definition !== catalogRef.plain && definition !== catalogRef.analyzed
     || db.prepare('PRAGMA user_version').get()?.user_version !== 1
-    || db.prepare('PRAGMA application_id').get()?.application_id !== (previews.has(db) ? 41001 : scheduler ? 36001 : 25001)
+    || db.prepare('PRAGMA application_id').get()?.application_id !== (operationFixture(db) ? 41002 : previews.has(db) ? 41001 : scheduler ? 36001 : 25001)
     || db.prepare('PRAGMA foreign_keys').get()?.foreign_keys !== 1
     || db.prepare('PRAGMA synchronous').get()?.synchronous !== 2
     || db.prepare('PRAGMA trusted_schema').get()?.trusted_schema !== 0) {
@@ -106,7 +113,7 @@ export function transaction<T>(db: DatabaseSync, action: () => T, deferred = fal
     const generation = generations.get(db);
     const before = generation ? position(db, generation) : null;
     const result = synchronous(action);
-    if (before) seal(db, previews.has(db) ? previewSchema().names : names, before);
+    if (before) seal(db, previews.has(db) ? previewSchema(db).names : names, before);
     db.exec('COMMIT');
     return result;
   } catch (error) {
@@ -231,17 +238,18 @@ export class SchedulerDatabase {
   readonly db: DatabaseSync;
   readonly generation: string;
 
-  constructor(path: string, mode: 'create' | Position, synthetic = false) {
+  constructor(path: string, mode: 'create' | Position, synthetic: boolean | 'operations' = false) {
     if (synthetic && mode !== 'create') throw new Error('preview_create_only');
     privateFile(path, mode === 'create');
     const db = this.db = new DatabaseSync(path, { timeout: 5000 });
     if (synthetic) previews.add(db);
+    if (synthetic === 'operations') interactive.add(db);
     const generation = this.generation = mode === 'create' ? randomUUID() : mode.generation;
     try {
       db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF');
       transaction(db, () => {
         if (mode === 'create') {
-          db.exec(synthetic ? previewSchema().sql : integratedSql);
+          db.exec(synthetic ? previewSchema(db).sql : integratedSql);
           db.prepare('INSERT INTO scheduler_stamp VALUES(1,?,0,?,?)').run(generation, '0'.repeat(64), '0'.repeat(64));
         }
         validateSchema(db, true);
@@ -251,7 +259,7 @@ export class SchedulerDatabase {
           || db.prepare('SELECT root FROM scheduler_commits WHERE revision=?').get(mode.revision)?.root !== mode.root)) {
           throw new Error('scheduler_rollback');
         }
-        verifyManifest(db, synthetic ? previewSchema().names : names, stamp);
+        verifyManifest(db, synthetic ? previewSchema(db).names : names, stamp);
       }, true);
       if (db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw new Error('wal_unavailable');
       modes.set(db, 'wal');
@@ -270,6 +278,7 @@ export class SchedulerDatabase {
       db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF');
       modes.set(db, 'wal');
       generations.set(db, this.generation);
+      if (operationFixture(this.db)) interactive.add(db);
       if (previews.has(this.db)) { previews.add(db); previewReaders.add(db); }
       transaction(db, () => position(db, this.generation), true);
       return db;
