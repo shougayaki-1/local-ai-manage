@@ -7,7 +7,7 @@ import type { ActionKind, ActionOption, ReviewDiff } from '../../../src/v2/runti
 import { exactDiff } from '../../../src/v2/runtime-status/decode-actions.ts';
 import type { createOperations, ControlView } from './operations.ts';
 import { blocked } from './validate-operations.ts';
-import { operationLabel, operationReason } from './operation-labels.ts';
+import { controlLabel, operationLabel, operationReason } from './operation-labels.ts';
 import { agentName, approval, short, verification } from './presentation.ts';
 
 export type Operator = ReturnType<typeof createOperations>;
@@ -65,7 +65,7 @@ function Control({ option, reviewed }: { option: ActionOption; reviewed: boolean
   return <div className="operation-button">
     <Button color={danger(option.kind) ? 'error' : 'primary'} variant={danger(option.kind) || lock ? 'outlined' : 'contained'}
       disabled={lock} onClick={confirmation ? () => setConfirming(true) : submit}>
-      {operationLabel[option.kind]}
+      {controlLabel(option, s.tasks)}
     </Button>
     {why && <small>{operationReason[why]}</small>}
   </div>;

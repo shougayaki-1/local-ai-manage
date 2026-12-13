@@ -161,7 +161,7 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
       }
       const result = decodeActionResult(await json(response), s);
       if (current === submission && !current.signal.aborted) conclude(option, result, subject);
-      else if (current === submission) notice = problem('storage_unknown');
+      else if (current === submission) notice = problem(option.kind === 'publish' ? 'publication_unknown' : 'storage_unknown');
     } catch {
       if (current === submission) notice = problem(option.kind === 'publish' ? 'publication_unknown' : 'storage_unknown');
     } finally {

@@ -1,4 +1,5 @@
-import type { ActionKind, ActionReason } from '../../../src/v2/runtime-status/actions-contract.ts';
+import type { ActionKind, ActionOption, ActionReason } from '../../../src/v2/runtime-status/actions-contract.ts';
+import type { TaskStatus } from '../../../src/v2/runtime-status/contract.ts';
 
 export const operationLabel: Record<ActionKind, string> = {
   queue: '待機列に追加',
@@ -16,6 +17,16 @@ export const operationLabel: Record<ActionKind, string> = {
   approve: 'この差分を承認',
   publish: '合成Draft PRを作成',
 };
+export function controlLabel(option: ActionOption, tasks: readonly Pick<TaskStatus, 'id' | 'status'>[]) {
+  if (option.kind === 'publish' && option.available
+    && tasks.some(t => t.id === option.taskId && t.status === 'publishing')) return '合成Draft PRの結果を照合';
+  return operationLabel[option.kind];
+}
+export function draftLabels(status: TaskStatus['status'], draftPrId: string | null) {
+  if (draftPrId) return { summary: '合成Draft PR作成済み', detail: draftPrId };
+  if (status === 'publishing') return { summary: '合成Draft PRの作成結果は未確認', detail: '作成結果は未確認' };
+  return { summary: '未公開', detail: '未作成' };
+}
 export const operationReason: Record<ActionReason, string> = {
   invalid: '操作の内容を確認できません。',
   forbidden: 'この操作を行う権限がありません。',
@@ -37,7 +48,7 @@ export const operationReason: Record<ActionReason, string> = {
   already_selected: '現在の設定です。',
   already_complete: 'この処理は完了しています。',
   storage_unknown: '保存結果を確認できません。再送せず、状態を確認してください。',
-  publication_unknown: '作成結果を照合しています。再度作成しないでください。',
+  publication_unknown: '作成結果は未確認です。画面を更新し、「合成Draft PRの結果を照合」が使える場合は選んでください。',
 };
 export const appliedLabel: Record<ActionKind, string> = {
   queue: '待機列への追加を受け付けました。',
@@ -53,5 +64,5 @@ export const appliedLabel: Record<ActionKind, string> = {
   reconcile: '終了状態を再照合しました。',
   verify: '検証結果を保存しました。',
   approve: '表示した差分を承認しました。マージは行いません。',
-  publish: '合成Draft PRを作成しました。GitHubには送信していません。',
+  publish: '合成Draft PRの作成を確認しました。GitHubには送信していません。',
 };

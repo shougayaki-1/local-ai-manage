@@ -5,7 +5,7 @@ import { actionPath, previewDiffs, type ActionOption } from '../src/v2/runtime-s
 import type { RuntimeSnapshot } from '../src/v2/runtime-status/contract.ts';
 import type { View } from '../web/v2/runtime/feed.ts';
 import { createOperations } from '../web/v2/runtime/operations.ts';
-import { appliedLabel, operationReason } from '../web/v2/runtime/operation-labels.ts';
+import { appliedLabel, controlLabel, draftLabels, operationReason } from '../web/v2/runtime/operation-labels.ts';
 import { blocked } from '../web/v2/runtime/validate-operations.ts';
 
 const generation = 'f29df16f-1ca2-44ac-ad00-f48e6edda7bf';
@@ -192,6 +192,25 @@ test('held, rejected, stale and ambiguous results re-read once without blind ret
     assert.equal(r.writes().length, 1);
     assert.ok(['error', 'warning'].includes(r.operator.get().notice!.severity));
   }
+});
+
+test('only an available publish on the matching in-flight task asks for explicit reconciliation', () => {
+  const taskId = crypto.randomUUID();
+  const publish: ActionOption = { ...pause, taskId, kind: 'publish' };
+  const tasks = [{ id: taskId, status: 'publishing' }] as const;
+  assert.equal(controlLabel(publish, tasks), '合成Draft PRの結果を照合');
+  assert.equal(controlLabel({ ...publish, taskId: crypto.randomUUID() }, tasks), '合成Draft PRを作成');
+  assert.equal(controlLabel(publish, [{ id: taskId, status: 'approval_required' }]), '合成Draft PRを作成');
+  assert.equal(controlLabel({ ...publish, available: false, reason: 'forbidden' }, tasks), '合成Draft PRを作成');
+  assert.equal(controlLabel({ ...publish, kind: 'approve' }, tasks), 'この差分を承認');
+  assert.match(operationReason.publication_unknown, /未確認.*合成Draft PRの結果を照合/);
+  assert.doesNotMatch(operationReason.publication_unknown, /照合しています/);
+});
+
+test('a missing Draft receipt while publishing does not mean no Draft was created', () => {
+  assert.deepEqual(draftLabels('publishing', null), { summary: '合成Draft PRの作成結果は未確認', detail: '作成結果は未確認' });
+  assert.deepEqual(draftLabels('approval_required', null), { summary: '未公開', detail: '未作成' });
+  assert.deepEqual(draftLabels('review', 'draft-id'), { summary: '合成Draft PR作成済み', detail: 'draft-id' });
 });
 
 test('a changed body or checkpoint cannot be approved, and verification, current approval and expiry all constrain publication', () => {

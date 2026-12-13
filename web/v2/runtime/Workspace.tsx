@@ -16,6 +16,7 @@ import { NAV_ITEMS } from '../i18n/ja.ts';
 import type { NavSection, ThemeModeSetting } from '../types/v2.ts';
 import { agentName, approval, freshness, gateState, identity, instant, poolWindow, quotaWait, reason, reconciling, reserveState, short, state, verification } from './presentation.ts';
 import type { View } from './feed.ts';
+import { draftLabels } from './operation-labels.ts';
 import { OperationContext, OperationNotice, OperationPanel, type Operator } from './OperationPanel.tsx';
 
 type Detail = { kind: 'task' | 'agent' | 'account' | 'quota' | 'issue' | 'project' | 'review'; id: string };
@@ -206,7 +207,7 @@ function Reviews({ s, select }: { s: RuntimeSnapshot; select: Select }) {
       const { label, issue } = identity(s, task);
       return <Entry key={r.taskId} title={label}
         tags={<Tag text={r.approval === 'unmeasured' ? '承認：未計測' : approval[r.approval]} tone={r.approval === 'granted' ? 'success' : 'warning'} />}
-        info={(issue?.title ? issue.title + ' · ' : '') + '検証：' + verification[r.verification] + ' · ' + (r.draftPrId ? '合成Draft PR作成済み' : '未公開')}
+        info={(issue?.title ? issue.title + ' · ' : '') + '検証：' + verification[r.verification] + ' · ' + draftLabels(task.status, r.draftPrId).summary}
         sub={r.diff && <code>{r.diff.base.slice(0, 12)} → {r.diff.head.slice(0, 12)}</code>}
         onClick={() => select({ kind: 'review', id: r.taskId })} />;
     })}
@@ -291,12 +292,12 @@ function PoolDetail({ q }: { q: QuotaStatus }) {
     <Observed fact={q} />
   </>;
 }
-function ReviewDetail({ r }: { r: ReviewStatus }) {
+function ReviewDetail({ r, status }: { r: ReviewStatus; status: TaskStatus['status'] }) {
   return <>
     <Facts rows={[
       ['検証結果', verification[r.verification]], ['差分の承認', approval[r.approval]],
       ['承認の有効期限', instant(r.approvalExpiresAt, '未設定')],
-      ['Checkpoint', r.checkpointId ?? 'なし'], ['合成Draft PR', r.draftPrId ?? '未作成'],
+      ['Checkpoint', r.checkpointId ?? 'なし'], ['合成Draft PR', draftLabels(status, r.draftPrId).detail],
     ]} />
     <Typography component="h3">差分の識別情報</Typography>
     {r.diff ? <Facts rows={[['比較元', r.diff.base], ['対象HEAD', r.diff.head], ['ダイジェスト', r.diff.digest]]} />
@@ -339,7 +340,7 @@ function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, 
   if (kind === 'review') {
     const r = s.reviews.find(r => r.taskId === id);
     const t = s.tasks.find(t => t.id === id);
-    if (r && t) return ['レビュー · ' + identity(s, t).label, <ReviewDetail r={r} />];
+    if (r && t) return ['レビュー · ' + identity(s, t).label, <ReviewDetail r={r} status={t.status} />];
   }
 }
 export function Workspace({ view, refresh, operator }: {
