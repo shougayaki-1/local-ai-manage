@@ -6,7 +6,7 @@ import { copyData } from '../project-registry/policy.ts';
 import type { QuotaManager, QuotaPreparation } from '../quota-manager/index.ts';
 import { acceptQuotaObservation } from '../observations.ts';
 import { validateSample } from '../quota-manager/contract.ts';
-import { participate, type SchedulerDatabase } from '../sqlite/database.ts';
+import { participate, transaction, type SchedulerDatabase } from '../sqlite/database.ts';
 import type { Delivery } from '../supervisor/ports.ts';
 import { currentControls, ensure, Held, installed } from './allocation.ts';
 import type { Policy, Runtime, Services } from './ports.ts';
@@ -164,57 +164,69 @@ export function prepare(ctx: Context, state: ReturnType<typeof preparation>) {
   ensure(!result.replay, 'pending');
 }
 
-type Stage = { phase: 'preview' } | { phase: 'bind' | 'launch'; intent: LaunchIntent }
-  | { phase: 'edge'; intent: LaunchIntent; revision: number };
+type Stage = { phase: 'preview' } | { phase: 'bind' | 'launch' | 'edge'; intent: LaunchIntent };
+
+function resources(ctx: Context, spec: RunSpec, stage: Stage, state: ReturnType<typeof preparation>): DispatchFacts['backend'] {
+  const { verified, binding, rt, repo } = state;
+  const { system, quota } = ctx;
+  currentControls(system.db, repo.id);
+  if (stage.phase !== 'preview') {
+    const { intent } = stage;
+    ensure(intent.ownerEpoch === rt.ownerEpoch && intent.workerId === rt.workerId
+      && intent.repositoryId === repo.id, 'launch_binding');
+    if (stage.phase !== 'bind') installed(system.db, intent);
+  }
+  if (!binding || !verified) {
+    ensure(rt.local?.kind === 'local' && spec.route.backend.kind === 'local', 'local_model');
+    return rt.local;
+  }
+  signals(ctx, binding);
+  const result = stage.phase === 'preview'
+    ? quota.preview(binding, verified.observations)
+    : stage.phase === 'bind'
+      ? quota.bind({ spec, intent: stage.intent, billingScope: binding.billingScope }, verified.observations)
+      : stage.phase === 'edge'
+        ? quota.checkHeld(binding, stage.intent.gateRunId, verified.observations)
+        : quota.forLaunch({ spec, intent: stage.intent, billingScope: binding.billingScope }, verified.observations);
+  if (result.kind === 'blocked') throw new Held(result.reason, result.retryAt);
+  return { kind: 'remote', account: verified.account, identity: verified.identity, profile: verified.profile, ...result.facts };
+}
 
 // Always read again *after* a possible writer wait, including forLaunch.
 // Return a new object with exactly the authority fields, never a spread of
 // arbitrary runtime controls or attributes into trusted project/account facts.
 export function compose(ctx: Context, spec: RunSpec, stage: Stage,
   continuation: DispatchFacts['continuation'], state = preparation(ctx, spec)): DispatchFacts {
-  const { services, system, quota } = ctx;
+  const { services, system } = ctx;
   const { verified, binding, rt, repo } = state;
   const { ownerEpoch, workerId, agent, provider, machineId, approvals, capabilities } = rt;
-  currentControls(system.db, repo.id);
   ensure(services.projects.repositoryIdFor(spec.scope.projectId) === repo.id
     && sameRoute(services.projects.routeFor(spec.scope, spec.stage), spec.route), 'route');
-  if (stage.phase !== 'preview') {
-    const { intent } = stage;
-    ensure(intent.ownerEpoch === ownerEpoch && intent.workerId === workerId && intent.repositoryId === repo.id, 'launch_binding');
-    if (stage.phase !== 'bind') installed(system.db, intent);
-  }
-  let backend: DispatchFacts['backend'];
-  if (binding && verified) {
-    signals(ctx, binding);
-    const result = stage.phase === 'preview'
-      ? quota.preview(binding, verified.observations)
-      : stage.phase === 'bind'
-        ? quota.bind({ spec, intent: stage.intent, billingScope: binding.billingScope }, verified.observations)
-        : stage.phase === 'edge'
-          ? quota.checkHeld(binding, stage.intent.gateRunId, verified.observations)
-          : quota.forLaunch({ spec, intent: stage.intent, billingScope: binding.billingScope }, verified.observations);
-    if (result.kind === 'blocked') throw new Held(result.reason, result.retryAt);
-    backend = { kind: 'remote', account: verified.account, identity: verified.identity, profile: verified.profile, ...result.facts };
-  } else {
-    ensure(rt.local?.kind === 'local' && spec.route.backend.kind === 'local', 'local_model');
-    backend = rt.local;
-  }
+  const reserved = stage.phase === 'edge' ? undefined : resources(ctx, spec, stage, state);
   ensure(equal(runtime(ctx, spec), rt), 'runtime_changed');
   const { projectValidUntil, ...project } = services.projects.launch(structuredClone(spec));
   ensure(equal(account(ctx, spec, rt), verified), 'account_changed');
-  currentControls(system.db, repo.id);
-  const boundary = stage.phase === 'edge' ? system.db.prepare(`SELECT high,revision,
-    COALESCE((SELECT high FROM control),0) AS quota_high FROM scheduler CROSS JOIN scheduler_stamp
-    WHERE generation=? AND NOT EXISTS(SELECT 1 FROM scheduler_dirty)`).get(system.generation) : undefined;
+
+  // At the process edge all authority callbacks have finished. Check every
+  // applicable resource in one WAL snapshot, not a bounded global-revision
+  // retry loop that can orphan A under sustained writes to unrelated C.
+  let high = 0;
+  const backend = reserved ?? transaction(system.db, () => {
+    const current = resources(ctx, spec, stage, state);
+    const boundary = system.db.prepare(`SELECT high,COALESCE((SELECT high FROM control),0) AS quota_high
+      FROM scheduler WHERE id=1`).get();
+    ensure(boundary, 'scheduler_missing');
+    high = Math.max(Number(boundary.high), binding ? Number(boundary.quota_high) : 0);
+    return current;
+  }, true);
   // No SQL, commit, callbacks or locks after this clock read on the edge path.
   const now = services.clock.now();
   ensure(isTimestamp(now) && project.now <= now && isTimestamp(projectValidUntil) && now < projectValidUntil
     && isTimestamp(rt.observedAt) && isTimestamp(rt.validUntil) && rt.observedAt <= now && now < rt.validUntil
     && (!verified || verified.observedAt <= now && now < verified.validUntil), 'stale');
-  if (stage.phase === 'edge') {
-    ensure(boundary && Number(boundary.high) <= now && (!binding || Number(boundary.quota_high) <= now), 'clock');
-    ensure(boundary.revision === stage.revision, 'raced');
-  } else {
+  if (stage.phase === 'edge') ensure(high <= now, 'clock');
+  else {
+    currentControls(system.db, repo.id);
     ensure(system.db.prepare('UPDATE scheduler SET high=? WHERE id=1 AND high<=?').run(now, now).changes === 1, 'clock');
   }
   return { agent, provider, machineId, workerId, ownerEpoch, approvals, capabilities, backend,

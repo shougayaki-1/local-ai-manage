@@ -50,8 +50,9 @@ Journal の受信 hook は統合 connection 上だけ。既存ファイルの変
    activeJobs と status を作る。commit 未確認の情報をキャッシュも外部公開もしない。
 6. 成功した呼出しだけ一過性の起動権を持つ。既存 Gate の一度限りの許可、Journal の
    spent、プロセス識別、activate を分離。各境界で再確認し、特に spawn / activate は
-   writer の待ち・COMMIT 後に再度副作用なしで読み、読み取り前後の revision、最後の
-   clock と全有効期限を照合。競合時に再試行できるのは読み取りのみ。OS 呼び出しと
+   writer の待ち・COMMIT 後に再度権限を読み、対象の資源だけを一つの WAL 読取 snapshot
+   で確認してから、最後の clock と全有効期限を照合。無関係な更新で全体 revision の再試行
+   上限に達して起動権を失うことはない。OS 呼び出しと
    acknowledgement・終了待ちを SQLite の書込ロックで囲わない。
 7. `dispatch` の committed は予約のみ、`done` が照合結果。#32 の Received → Applied →
    Gate release / confirmed → Inbox processed → Journal ACK と独立終了証明、同一 binding
@@ -64,7 +65,9 @@ Journal の受信 hook は統合 connection 上だけ。既存ファイルの変
 - 正規の status-only 観測は資源ではなく事実。予約／認可拒否で proposal を戻しても
   同じ writer 内で再投影し、他の接続の古い available を無効にする。Journal 由来の制限も
   受信と同時に当該 intent / attempt / owner / run / units を照合して反映する。
-  遅れた時計で高水位を下げず、制限を捨てず、正の数値枠を作らない。
+  遅れた時計で高水位を下げず、制限を捨てず、正の数値枠を作らない。available でも残数が
+  減った可能性があるため、時刻逆行中の新観測は残数を矛盾検出のために保持しつつ利用不可。
+  正しい時計での一致する測定、またはさらに新しい有効な測定を要求する。
 - 未反映または確定済みの結果と矛盾する quota / billing の終了報告は発信元が実際に
   保持した Pool または budget だけに適用。別 Pool を名指ししても当該 Pool を停止しない。
   通常の終了報告の再送は二重制限にしない。矛盾は要照合で、新しい Task 履歴に混ぜない。

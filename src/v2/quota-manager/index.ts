@@ -10,7 +10,7 @@ import type { Blocked, BlockReason, QuotaFacts, QuotaPolicy, QuotaPreparation, Q
 import type { SchedulerDatabase } from '../sqlite/database.ts';
 import { Ledger } from './database.ts';
 import { emptyWindow, ingest, restrict, windowBlock } from './window.ts';
-import type { Window } from './window.ts';
+import type { Reading, Window } from './window.ts';
 
 export type { Blocked, BlockReason, QuotaFacts, QuotaPolicy, QuotaPreparation, QuotaRequest, QuotaSample };
 
@@ -53,7 +53,7 @@ function fingerprint(execution: AttemptRelease['execution']) {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-function record(db: DatabaseSync, policy: QuotaPolicy, sample: QuotaSample, now: number, statusOnly: boolean) {
+function record(db: DatabaseSync, policy: QuotaPolicy, sample: QuotaSample, now: number, reading: Reading) {
   const o = sample.observation;
   const pool = policy.pools.find(p => p.id === o.poolId);
   requireQuota(pool, 'quota_topology');
@@ -67,13 +67,13 @@ function record(db: DatabaseSync, policy: QuotaPolicy, sample: QuotaSample, now:
     }
     return false;
   }
-  const changed = ingest(window, pool, sample, now, statusOnly);
+  const changed = ingest(window, pool, sample, now, reading);
   save(db, pool.id, window);
   return changed;
 }
 
 function project(db: DatabaseSync, policy: QuotaPolicy, observation: QuotaObservation, now: number) {
-  return record(db, policy, { observation, remaining: null, source: 'official' }, now, true);
+  return record(db, policy, { observation, remaining: null, source: 'official' }, now, 'status');
 }
 
 function align(db: DatabaseSync, policy: QuotaPolicy, pre: QuotaPreparation, expected: readonly QuotaObservation[], now: number) {
@@ -170,13 +170,12 @@ export class QuotaManager {
     if (this.#ledger.integrated) validateSample(sample);
     const result = this.#ledger.write(db => {
       const now = clockAt(db, this.#clock);
-      if (now !== null) return record(db, configuration(db), sample, now, false);
+      if (now !== null) return record(db, configuration(db), sample, now, 'measured');
       if (this.#ledger.integrated) {
         const high = Number(db.prepare('SELECT high FROM control').get()?.high);
-        // No credit on a skewed clock, even if a positive number was supplied.
-        // A confirmed zero or restrictive status still blocks stale clients.
-        if (sample.remaining === 0) record(db, configuration(db), sample, high, false);
-        else if (sample.observation.status !== 'available') project(db, configuration(db), sample.observation, high);
+        // Even "available" may be a lower balance than the old reading.
+        // Retain the sequence and any count, never spend it on a skewed clock.
+        record(db, configuration(db), sample, high, 'skew');
       }
       return null;
     });
@@ -230,10 +229,10 @@ export class QuotaManager {
   }
 
   /** Post-commit veto only: no projection, credit, hold or writer lock.
-   * The Scheduler checks for a raced commit around the full set of reads. */
+   * The Scheduler owns one coherent read snapshot for all these checks. */
   checkHeld(pre: QuotaPreparation, run: string, expected: readonly QuotaObservation[]): Granted<'authorized'> | Blocked {
     const { db, integrated } = this.#ledger;
-    requireQuota(integrated && !db.isTransaction, 'quota_boundary');
+    requireQuota(integrated && db.isTransaction, 'quota_boundary');
     const now = this.#clock.now();
     if (!isTimestamp(now) || !db.prepare('SELECT 1 FROM control WHERE high<=?').get(now)) return blocked('clock');
     const hold = db.prepare("SELECT binding FROM holds WHERE reservation=? AND run=? AND state='held'")

@@ -292,8 +292,8 @@ export class Scheduler {
   }
 
   // The writer may have waited or its fsync may have crossed an expiry.
-  // A post-commit check can only veto the existing one-shot permit. Read
-  // without opening a new transaction; retry pure reads, never a spawn.
+  // A post-commit check can only veto the existing one-shot permit.
+  // Neither the read-only resource snapshot nor its rejection can re-spawn.
   #edge(intent: LaunchIntent) {
     const grant = this.#launches.get(intent.attemptId);
     ensure(grant && equal(grant.intent, intent), 'launch_binding');
@@ -303,21 +303,13 @@ export class Scheduler {
     ensure(!db.isTransaction, 'edge_transaction');
     const learned: QuotaObservation[] = [];
     try {
-      for (let retry = 0; retry < 4; ++retry) {
-        const revision = Number(db.prepare('SELECT revision FROM scheduler_stamp').get()?.revision);
-        try {
-          recheck(ctx, grant.basis, ctx.services.clock.now());
-          const facts = compose({ ...ctx, learned }, attempt.spec, { phase: 'edge', intent, revision },
-            grant.basis?.continuation ?? { kind: 'fresh' });
-          ensure(!grant.basis || facts.now < grant.basis.decision.validUntil, 'recovery_changed');
-          const block = launchBlock(task, attempt, reservation, facts);
-          if (block) throw new Held(block);
-          return facts;
-        } catch (error) {
-          if (!(error instanceof Held && error.result.reason === 'raced')) throw error;
-        }
-      }
-      throw new Held('contention');
+      recheck(ctx, grant.basis, ctx.services.clock.now());
+      const facts = compose({ ...ctx, learned }, attempt.spec, { phase: 'edge', intent },
+        grant.basis?.continuation ?? { kind: 'fresh' });
+      ensure(!grant.basis || facts.now < grant.basis.decision.validUntil, 'recovery_changed');
+      const block = launchBlock(task, attempt, reservation, facts);
+      if (block) throw new Held(block);
+      return facts;
     } catch (error) {
       if (learned.length) ctx.system.write(() => { for (const reading of learned) ctx.quota.report(reading); });
       throw error;

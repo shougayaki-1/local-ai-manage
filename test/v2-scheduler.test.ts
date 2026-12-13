@@ -541,3 +541,56 @@ test('synthetic local routes share a single machine slot without external Accoun
     new Scheduler(path, scheduler.position(), policy, services).close();
   } finally { scheduler.close(); }
 });
+
+test('a provisional lower count cannot fund a stale sibling or be silently increased on the same sequence', async t => {
+  const f = await setup(t, { capacity: 3 });
+  const current = await active(f, await f.scheduler.dispatch(f.a.ticket, audit));
+  f.client({ clock: { now: () => 101 } }).observe({
+    observation: { ...f.c.samples[0]!, sequence: 2, observedAt: 101 }, source: 'official', remaining: 4,
+  });
+  const lower = { ...f.a.samples[0]!, sequence: 2, observedAt: 100 };
+  assert.throws(() => f.scheduler.observe({ observation: lower, remaining: 1, source: 'official' }), /quota_clock/);
+  f.setNow(101);
+  assert.equal((await f.client().dispatch(f.b.ticket, audit)).kind, 'hold');
+  f.b.samples[0] = lower;
+  await f.accounts.refresh(f.b.plan.route, f.b.agent);
+  assert.equal((await f.scheduler.dispatch(f.b.ticket, audit)).kind, 'hold');
+  assert.equal(f.scheduler.observe({ observation: lower, remaining: 3, source: 'official' }), false);
+  assert.equal((await f.client().dispatch(f.b.ticket, audit)).kind, 'hold');
+  assert.equal(f.controls.spawn, 1);
+  f.finish(f.a.plan);
+  assert.equal((await current.done).kind, 'settled');
+  f.b.samples[0] = { ...lower, sequence: 3, observedAt: 101 };
+  await f.accounts.refresh(f.b.plan.route, f.b.agent);
+  f.reopen().observe({ observation: f.b.samples[0], remaining: 3, source: 'official' });
+  const sibling = await active(f, await f.scheduler.dispatch(f.b.ticket, audit));
+  f.finish(f.b.plan);
+  assert.equal((await sibling.done).kind, 'settled');
+});
+
+test('unrelated writes on every authority read do not consume the one-shot permit', async t => {
+  const f = await setup(t);
+  const otherClient = f.client();
+  let sequence = 1;
+  const original = DatabaseSync.prototype.exec;
+  let inside = () => true;
+  t.mock.method(DatabaseSync.prototype, 'exec', function(this: DatabaseSync, sql: string) {
+    original.call(this, sql);
+    if (sql === 'BEGIN IMMEDIATE' && this.prepare('PRAGMA application_id').get()?.application_id === 36001) {
+      inside = () => this.isTransaction;
+    }
+  });
+  const target = f.client({ runtime(spec) {
+    if (!inside() && f.rows('SELECT 1 FROM launches').length) {
+      otherClient.observe({ observation: { ...f.c.samples[0]!, sequence: ++sequence, observedAt: 100 },
+        source: 'official', remaining: 4 });
+    }
+    return f.services.runtime(spec);
+  } });
+  const one = await active(f, await target.dispatch(f.a.ticket, audit));
+  assert.ok(sequence >= 5);
+  assert.equal(f.controls.spawn, 1);
+  assert.equal(f.controls.activate, 1);
+  f.finish(f.a.plan);
+  assert.equal((await one.done).kind, 'settled');
+});
