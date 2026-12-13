@@ -51,13 +51,13 @@ const launch: LaunchReceipt = { ...owner, kind: 'started', effectiveRoute: route
 
 const capability: Capability = {
   id: id<'capability'>(14), revision: 2, evidenceRef: 'check', route, status: 'supported', evidence: 'runtime',
-  operation: 'execute', adapterVersion: 'codex-v2.2', protocolVersion: '0.172.0', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
+  operation: 'execute', adapterVersion: 'codex-v2.3', protocolVersion: '0.172.0', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
 };
 const quota: QuotaObservation = { poolId, topologyRevision: 1, sequence: 1, observedAt: 90, validUntil: 150, status: 'available' };
 const facts = { now: 100, globallyPaused: false, projectPaused: false, projectEnabled: true, ownerEpoch: 'boot', workerId, machineId,
   approvedRoute: route, observedDiff: diff, observedWorktree: worktree, requiredApprovals: [], approvals: [],
   agent: { id: agentId, revision: 1, kind: 'codex', availability: 'available',
-    adapterVersion: 'codex-v2.2', protocolVersion: '0.172.0', binaryIdentity: 'binary' },
+    adapterVersion: 'codex-v2.3', protocolVersion: '0.172.0', binaryIdentity: 'binary' },
   provider: { id: providerId, kind: 'remote', enabled: true, revision: 1 },
   capabilities: [capability], continuation: { kind: 'fresh' }, backend: { kind: 'remote',
     account: { id: accountId, providerId, revision: 1, subject: 'synthetic-subject', billingScope: 'plan', ownership: 'verified' },
@@ -114,9 +114,13 @@ function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, u
       calls.push(actual);
       stdout = new PassThrough();
       const out = stdout;
-      const stdin = new Writable({ write(chunk, _, done) {
+      const stdin = new Writable({ final(done) {
+        if (!overrides.holdOpen && !out.writableEnded) out.end();
+        done();
+      }, write(chunk, _, done) {
         if (actual.argv[0] === 'exec') {
-          out.end(String(overrides.jsonl ?? transcript));
+          out.write(String(overrides.jsonl ?? transcript));
+          if (!overrides.holdOpen) out.end();
           done();
           return;
         }
@@ -331,6 +335,7 @@ async function settle(f: Fixture, run: Run, accepted = false) {
   const completion = await run.completion;
   let state = markRunning(f.execution, launch);
   for await (const event of run.events) state = recordAgentEvent(state, event, 100);
+  assert.notEqual(settleExecution(state, completion, null, 100).reservation.status, 'released');
   state = settleExecution(state, completion, { ...owner, kind: 'exit_confirmed' }, 100,
     { ...cp, id: checkpointId, attemptId });
   assert.equal(completion?.outcome.kind === 'candidate', accepted);
@@ -375,23 +380,23 @@ test('Codex full snapshots must agree with completed messages including identity
 
 test('Codex exec checks reports, item replays, updates and finite transcript boundaries', async () => {
   const rows = transcript.trim().split('\n');
-  const message = JSON.parse(rows[3]!);
+  const message = JSON.parse(rows[4]!);
   for (const change of invalid) {
     const lines = [...rows];
-    lines[3] = JSON.stringify({ ...message, item: { ...message.item, ...change } });
+    lines[4] = JSON.stringify({ ...message, item: { ...message.item, ...change } });
     const f = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
     await settle(f, await f.start());
     assert.deepEqual(f.calls.map(c => c.purpose), ['preflight', 'execute']);
   }
   for (const type of ['item.started', 'item.updated', 'item.completed']) {
     const lines = [...rows];
-    lines.splice(3, 0, JSON.stringify({ type, item: { ...message.item, text: stop.text } }));
+    lines.splice(4, 0, JSON.stringify({ type, item: { ...message.item, text: stop.text } }));
     const f = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
     await settle(f, await f.start());
   }
   for (const trailing of [true, false]) {
     const lines = [...rows];
-    lines.splice(trailing ? 5 : 3, 0, rows[3]!);
+    lines.splice(trailing ? 6 : 4, 0, rows[4]!);
     const f = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
     await settle(f, await f.start(), !trailing);
   }
@@ -527,7 +532,195 @@ test('Codex a tool action after the final report invalidates both transports', a
   f.send('turn/completed', complete);
   await settle(f, run);
   const lines = transcript.trim().split('\n');
-  lines.splice(4, 0, JSON.stringify({ type: 'item.started', item: { id: 'late', type: 'command_execution' } }));
+  lines.splice(5, 0, JSON.stringify({ type: 'item.started', item: { id: 'late', type: 'command_execution' } }));
   const exec = fixture('fresh', { jsonl: lines.join('\n') + '\n' }, 'exec');
   await settle(exec, await exec.start());
+});
+
+const command = { type: 'commandExecution', id: 'c', command: 'pwd', cwd, status: 'inProgress', exitCode: null };
+const exited = { ...command, status: 'completed', exitCode: 0 };
+const commentary = { ...final.item, id: 'comment', phase: 'commentary', text: 'Checking' };
+const resultFrame = { method: 'turn/completed', params: complete };
+const answerFrame = { method: 'item/completed', params: final };
+const quotaFrame = { method: 'turn/completed', params: { ...complete, turn: { ...complete.turn,
+  status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded' } } } };
+const safetyFrame = { method: 'error', params: { ...target, willRetry: false, error: { codexErrorInfo: 'bioPolicy' } } };
+const retryFrame = { method: 'error', params: { ...target, willRetry: true,
+  error: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 503 } } } } };
+
+test('Codex requires terminal operations for every view, accepting failed tools and replays', async () => {
+  for (const view of ['notLoaded', 'summary', 'full']) {
+    for (const tool of [null, command, exited, { ...exited, status: 'failed', exitCode: 1 }]) {
+      const f = fixture();
+      const run = await f.start();
+      f.send('item/completed', { ...target, item: commentary });
+      const operation = () => {
+        f.send('item/started', { ...target, item: command });
+        if (tool) f.send('item/completed', { ...target, item: tool });
+      };
+      operation();
+      f.send('item/completed', final);
+      operation();
+      const items = view === 'full' ? [commentary, tool ?? command, final.item] : [];
+      f.send('turn/completed', { ...complete, turn: { ...complete.turn, itemsView: view, items } });
+      await settle(f, run, !!tool && tool !== command);
+    }
+  }
+});
+
+test('Codex summary may omit output but cannot invent or regress an operation', async () => {
+  for (const item of [command, { ...exited, cwd: '/other' }, { ...exited, id: 'other' }, { ...exited, exitCode: 1 }, { ...exited, status: 'failed' },
+    { ...exited, type: 'fileChange' }, { id: 'c', type: 'commandExecution', status: 'completed' }]) {
+    const f = fixture();
+    const run = await f.start();
+    f.send('item/completed', { ...target, item: exited });
+    f.send('item/completed', final);
+    f.send('turn/completed', { ...complete, turn: { ...complete.turn, itemsView: 'summary', items: [item] } });
+    await settle(f, run, !('exitCode' in item));
+  }
+});
+
+test('Codex operation-specific status, patch and progress notifications bind the lifecycle', async () => {
+  for (const [type, method, status] of [
+    ['fileChange', 'item/fileChange/patchUpdated', 'declined'],
+    ['mcpToolCall', 'item/mcpToolCall/progress', 'failed'],
+    ['commandExecution', 'item/commandExecution/outputDelta', 'completed'],
+    ['dynamicToolCall', null, 'failed'], ['collabAgentToolCall', null, 'interrupted'],
+  ] as const) {
+    for (const mode of ['open', 'busy', 'done', 'late']) {
+      const f = fixture();
+      const run = await f.start();
+      const item = { type, id: 'tool', status: 'inProgress', changes: [] };
+      const update = () => method ? f.send(method, { ...target, itemId: item.id, changes: [], delta: 'data', message: 'progress' })
+        : f.send('item/started', { ...target, item });
+      if (mode !== 'late') update();
+      if (mode === 'done' || mode === 'busy') {
+        f.send('item/completed', { ...target, item: { ...item, status: mode === 'done' ? status : 'inProgress' } });
+      }
+      f.send('item/completed', final);
+      if (mode === 'late') update();
+      f.send('turn/completed', complete);
+      await settle(f, run, mode === 'done');
+    }
+  }
+});
+
+test('Codex exec requires operation completion and clean EOF, including the v2.2 fixture gap', async () => {
+  const [threadRow, turnRow, start, end, answer, report] = transcript.trim().split('\n');
+  const update = JSON.stringify({ ...JSON.parse(start!), type: 'item.updated' });
+  const busy = JSON.stringify({ ...JSON.parse(start!), type: 'item.completed' });
+  const failed = end!.replace('"completed"', '"failed"').replace('"exit_code":0', '"exit_code":1');
+  for (const [ops, ok] of [
+    [[start], false], [[update], false], [[start, busy], false], [[start, update, end], true],
+    [[start, failed], true], [[start, end, start, end], true],
+    [[JSON.stringify({ type: 'item.started', item: { id: 'item_0', type: 'command_execution' } })], false],
+  ] as const) {
+    const jsonl = [threadRow, turnRow, ...ops, answer, report].join('\n') + '\n';
+    const f = fixture('fresh', { jsonl }, 'exec');
+    await settle(f, await f.start(), ok);
+  }
+  for (const jsonl of [transcript + '{', transcript.trim(), transcript + '{}\n', transcript + JSON.stringify(quotaFrame) + '\n']) {
+    const f = fixture('fresh', { jsonl }, 'exec');
+    await settle(f, await f.start());
+  }
+});
+
+function batchFixture(events: object[], early: boolean, split: boolean, suffix = '') {
+  return fixture('fresh', { holdOpen: true, wire(out: PassThrough, response: { result: object }) {
+    const frames: object[] = [{ method: 'turn/started', params: { threadId: native, ...response.result } }, ...events];
+    if (early) frames.push(response);
+    else frames.unshift(response);
+    const data = frames.map(frame => JSON.stringify(frame)).join('\n') + '\n' + suffix;
+    if (!split) out.end(data);
+    else {
+      let offset = 0;
+      const next = () => {
+        if (offset >= data.length) return out.end();
+        out.write(data.slice(offset, offset + 37));
+        offset += 37;
+        setImmediate(next);
+      };
+      next();
+    }
+  } });
+}
+
+test('Codex drains all frames before and after the start response regardless of chunking', async () => {
+  for (const early of [true, false]) for (const split of [true, false]) {
+    for (const tail of [answerFrame, resultFrame, quotaFrame, safetyFrame,
+      { method: 'item/started', params: { ...target, item: command } },
+      { method: 'item/completed', params: { ...target, item: stop } }]) {
+      const f = batchFixture([answerFrame, resultFrame, tail], early, split);
+      await settle(f, await f.start(), tail === answerFrame || tail === resultFrame);
+    }
+    const f = batchFixture([answerFrame, resultFrame], early, split, '{');
+    await settle(f, await f.start());
+  }
+});
+
+test('Codex diagnostic aggregation includes late safety and failed retry attempts', async () => {
+  const copyright = { ...safetyFrame, params: { ...safetyFrame.params, error: { codexErrorInfo: 'copyright' } } };
+  for (const diagnostic of [safetyFrame, retryFrame, copyright]) {
+    for (const early of [true, false]) for (const split of [true, false]) {
+      for (const events of [[diagnostic, quotaFrame], [quotaFrame, diagnostic], [diagnostic, answerFrame, quotaFrame]]) {
+        const f = batchFixture(events, early, split);
+        const run = await f.start();
+        const completion = await run.completion;
+        assert.ok(completion?.outcome.kind === 'failed' && completion.outcome.error.kind === 'unknown_agent_error');
+        let state = markRunning(f.execution, launch);
+        for await (const event of run.events) state = recordAgentEvent(state, event, 100);
+        assert.equal(settleExecution(state, completion, { ...owner, kind: 'exit_confirmed' }, 100).task.status, 'blocked');
+      }
+    }
+  }
+  for (const first of [true, false]) {
+    const f = batchFixture(first ? [retryFrame, answerFrame, resultFrame] : [answerFrame, retryFrame, resultFrame], false, true);
+    await settle(f, await f.start(), first);
+  }
+});
+
+test('Codex open operation prevents quota wait and interrupted release', async () => {
+  for (const status of [quotaFrame, { ...resultFrame, params: { ...complete, turn: { ...complete.turn, status: 'interrupted' } } }]) {
+    const f = batchFixture([{ method: 'item/started', params: { ...target, item: command } }, status], true, false);
+    await settle(f, await f.start());
+  }
+});
+
+test('Codex drain timeouts close both readers without guessing success', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const transport of ['app-server', 'exec'] as const) {
+    const f = fixture('fresh', { holdOpen: true }, transport);
+    const run = await f.start();
+    if (transport === 'app-server') {
+      f.send('item/completed', final);
+      f.send('turn/completed', complete);
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+    t.mock.timers.tick(15_000);
+    await settle(f, run);
+    f.stdout.end();
+  }
+});
+
+test('Codex v2.2 proofs are invalid before any connection', async () => {
+  const f = fixture('fresh', {}, 'app-server', undefined, {
+    proofs: capabilities.map(c => ({ ...c, adapterVersion: 'codex-v2.2' })),
+  });
+  await assert.rejects(f.start(), /codex_capability/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('Codex verifies every supplied summary field including tool identity and result', async () => {
+  for (const [item, change] of [
+    [{ type: 'dynamicToolCall', success: true }, { success: false }],
+    [{ type: 'mcpToolCall', server: 'local', tool: 'read' }, { tool: 'write' }],
+  ] as const) {
+    const tool = { ...item, id: 'tool', status: 'completed' };
+    const f = fixture();
+    const run = await f.start();
+    f.send('item/completed', { ...target, item: tool });
+    f.send('item/completed', final);
+    f.send('turn/completed', { ...complete, turn: { ...complete.turn, itemsView: 'summary', items: [{ ...tool, ...change }] } });
+    await settle(f, run);
+  }
 });

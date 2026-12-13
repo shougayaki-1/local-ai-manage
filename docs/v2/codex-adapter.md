@@ -1,6 +1,6 @@
 # Codex Adapter（#28）
 
-[CodexAdapter](../../src/v2/codex/adapter.ts) は [AgentAdapter](../../src/v2/ports.ts) を実装する。対象は codex-cli 0.172.0、Adapter 版は `codex-v2.2`。v1 Worker と運用設定には接続していない。
+[CodexAdapter](../../src/v2/codex/adapter.ts) は [AgentAdapter](../../src/v2/ports.ts) を実装する。対象は codex-cli 0.172.0、Adapter 版は `codex-v2.3`。v1 Worker と運用設定には接続していない。
 
 ## 対応表
 
@@ -39,7 +39,7 @@ QuotaObservation は Pool 単位で、連番は Host が供給する。観測の
 
 `node --test test/v2-codex.test.ts` でインメモリの双方向 stdio と [固定 JSONL](../../test/fixtures/codex-exec.jsonl) を使用する。実アカウントの記録は含まない。通常実行、継続、所有者・認証・実効設定の変更、エラー、切断、欠番と重複を [共通 Reducer](../../src/v2/lifecycle.ts) の受理条件に照らして検証する。
 
-## 0.172.0 再監査と採用した設計
+## 0.172.0 初回監査（v2.2）
 
 基準は PR #47 の fd052d8。通常版と experimental 版の生成型で ServerNotification、Turn、ThreadItem、MessagePhase、SandboxPolicy、ThreadStartResponse、ThreadResumeResponse、ThreadSettings を照合した。空の一時 HOME で実 CLI の initialize と thread/start までを確認した。ローカル環境の ID は local、指定した runtimeWorkspaceRoots は cwd 1件、writableRoots は空、両方の一時領域の除外は true だった。turn/start は合成専用。CLI 更新時は両生成型、非対話 JSONL、設定と通知の差分を再評価し、新しい Adapter 版で実測する。旧版の Capability は流用しない。
 
@@ -65,11 +65,47 @@ QuotaObservation は Pool 単位で、連番は Host が供給する。観測の
 | 起動応答と切断の間隔を 3 通りに変更 | 2 番目で両読者が 16 秒後も未終端 | 応答喪失または completion=null と events 終端。再起動なし |
 | 別 writableRoot | verifying | turn/start 前に拒否 |
 
-### PR #49 との統合受入条件
+## v2.3 の終了判定（#28）
+
+[独立受入レビュー](https://github.com/shougayaki-1/local-ai-manage/pull/47#issuecomment-7654352866) の対象は e5869e2。v2.2 は回答にだけ完了を要求し、操作の完了通知名を信用していた。さらに通知処理の途中で Promise を確定し、保留中や同じ受信列の後続フレームを検査しても先の判定を取り消せなかった。実行の意味が変わるため、旧版の実測 Capability を拒否する。
+
+### Item の不変条件
+
+[App Server](https://developers.openai.com/codex/app-server/) の 0.172.0 通常版・experimental 版生成型と、[非対話実行](https://developers.openai.com/codex/noninteractive/) の [JSONL Item 定義](https://github.com/openai/codex/blob/main/sdk/typescript/src/items.ts) を参照した。
+
+- ID ごとに型と開始・更新・完了を記録する。完了だけで届く Item もある。開始・更新・delta だけが届いた ID は未解決であり、成功・失敗・中断のどれも確定できない。同一の開始・完了の再送は冪等。新規操作や異なる完了は最終回答後に受け付けない。exec の既存 todo_list の終了だけは回答後にも発生する。
+- commandExecution と fileChange の終端は completed / failed / declined、MCP・dynamic は completed / failed、collab は interrupted も許す。imageGeneration の自由文字列は completed / failed に限定。exec の command_execution、file_change、mcp_tool_call は completed / failed、collab_tool_call は interrupted も許す。状態のない型は対応する完了を要求する。未知の型・状態では保留する。失敗した操作が終端済みなら、その後の修復を許す。
+- command 出力・端末操作、fileChange の出力・patchUpdated、MCP の進捗、各種 delta も同じ thread / turn / item に束縛する。更新を完了の代わりにしない。提示された最新 patch と完了時の変更を比較する。
+- full は全 ID と時刻を除く完了内容、回答順を照合する。summary は部分集合を許し、状態を必須とする操作ではその一致を要求し、ツール名・成否・cwd を含む提示済みの各フィールドを時刻を除いてダイジェストで比較する。notLoaded は空を要求する。どの view も未受信の完了を補完しない。
+
+### 受信と確定
+
+1. Turn は終了報告を暫定保存し、Item の履歴を閉じる。同一の終了再送は App Server で許す。相反する終了、新規操作、後続の停止報告は成功にできない。診断は引き続き収集する。
+2. App Server は単一 Turn 専用。turn/start 応答を照合し、応答前の保留通知を全て検査する。公式 stdio 例と同じく turn/completed 後に stdin を閉じ、stdout は読み続ける。保留 RPC がなく、入力書込みが完了し、出力が改行境界で正常 EOF に達した時点で初めて確定する。チャンクやマイクロタスクは境界に使わない。
+3. exec は入力の完了と単一の turn.completed / turn.failed を含む有限の JSONL を正常 EOF まで要求する。終了報告後の追加フレームは拒否する。両経路で EOF 欠落時は報告後15秒で保留に倒す。期限は失敗を決めるだけであり、成功を確定しない。通信エラー、途中切断、不正な末尾でも completion=null とし、events を閉じる。
+4. failed では確定までの全診断をまとめる。Safety、未識別 Copyright、通信失敗が quota と混在すれば unknown_agent_error。willRetry 付きの通信障害は、その後に新しい最終回答が届き、Turn が成功し、正常に読み切れた場合だけ回復を認める。最終回答後の通信診断は未回復とする。
+
+### 再現結果と統合時の制約
+
+独立試験の原本には書き込まず、コピーで e5869e2 の結果を再現した。修正後も旧 fixture を使った比較を行い、継続的な回帰試験を test/v2-codex.test.ts に収録した。旧正常 fixture は item_0 の開始だけで完了がなく不正だった。現行 fixture は同一 ID のコマンド終端を含む。
+
+| 条件 | e5869e2 | v2.3 |
+| --- | --- | --- |
+| summary / notLoaded の未完了、full の非終端、summary の状態逆行、回答後の patch | verifying / released | reconcile_required / reconciling |
+| exec の開始のみ・更新のみ・非終端完了 | verifying / released | reconcile_required / reconciling |
+| 終了報告後の新規操作、相反する失敗、needs_human | verifying / released | reconcile_required / reconciling |
+| quota の後に Safety、または再試行予定の 503 の後に quota | quota_wait | blocked。Safety が先でも同じ |
+| 終了済みコマンドと同一再送、正しい最終回答 | verifying | verifying |
+
+独立の exit_confirmed と対応する sealed Checkpoint を与えて比較する。さらに RPC 応答の前後、一括と37バイトずつの分割、EOF 欠落、壊れた末尾を試す。追加監査で見つかった「503 → 最終回答 → quota」と未完了操作を残す quota / interrupted にも回帰試験を設けた。
+
+Supervisor は専用 stdin の終了を許し、出力を最後まで転送する。入力を閉じた時点で stdout を切り捨てたり、疑似 EOF を返したりしてはならない。プロセス停止の証明、未送信診断の不存在、子孫・外部副作用は stdio の EOF からは証明できない。終了報告前の無通信監視、プロセス回収、独立した照合は Host の責務である。通常の終了経路で出力の完全性を保証できない Host では実行を有効化しない。
+
+## PR #49 との統合受入条件
 
 [ProcessHost と SupervisorJournal の契約](https://github.com/shougayaki-1/local-ai-manage/blob/80a92792e0dc02d742fdba0a313e1a4f93e3d3b6/src/v2/supervisor/ports.ts) を参照。今回の CodexHost は統合用の境界であり、実 Worker の実装は含まない。
 
 1. ProcessHost.spawn は admission 内で一度だけ spent を確定した Supervisor から呼ぶ。PID 等の commit 後に activate する。CodexHost.connect の purpose=execute はこの Worker の既存の専用 pipe を一度だけ取得する。owner、spec とプロセスの実測値が一致し、実効 Route を照合した AgentRun を WorkerHandle.acknowledged で返す。再接続や応答喪失時の再 spawn は禁止する。
 2. observe は予約を持たない観測、preflight は exec と同じ owner に束縛した補助観測。いずれにも実行用 pipe、起動権、プロンプトを渡さない。補助プロセスを inventory と回収対象に含める。exec は主体、課金先、included_only、実効モデルと sandbox を確認から実行まで固定し、実測できない場合は無効にする。親の環境、Keychain、Git や設定経由の逸脱、ファイルシステムとネットワークの実際の隔離は Host 側で独立検証する。
-3. consume と watch を並行して開始する。RPC 応答待ち以外の無通信期限とプロセス回収は Host が管理し、停止時は必ず pipe の EOF またはエラーを届ける。Agent の完了と WorkerHandle.exited、子孫停止・外部副作用の照合は個別に記録する。切断、取消 ACK、Agent 完了のいずれでも予約を解放しない。
+3. consume と watch を並行して開始する。RPC 応答待ち・終了報告後の読み切り以外の無通信期限とプロセス回収は Host が管理し、停止時は必ず pipe の EOF またはエラーを届ける。Agent の完了と WorkerHandle.exited、子孫停止・外部副作用の照合は個別に記録する。切断、取消 ACK、Agent 完了のいずれでも予約を解放しない。
 4. session、progress、complete、起動と終了の各証跡を一意な delivery ID で journal に追記する。反映と Gate 確認後だけ ACK し、未反映は pending から個別に再送する。complete の先着、欠番、ACK 喪失、owner 移管、journal 書込失敗と再起動を障害注入で検証する。Adapter の replay は同じ実行のメモリ内に限る。再起動後は履歴と認証済みの復旧元で照合し、永続化前に失った証跡は推測せず unresolved のまま保留する。

@@ -240,11 +240,18 @@ export class CodexAdapter implements AgentAdapter {
         const pipes = await this.pipes(route, owner, args, outputSchema);
         this.ready(spec);
         const controller = new AbortController();
-        const lost = () => turn.evidence.finish();
+        let timer: NodeJS.Timeout | undefined;
+        const lost = () => turn.finish(false);
         pipes.stdin.on('error', lost);
-        void readLines(pipes, frame => turn.exec(frame), controller.signal).then(() => turn.execEof()).catch(lost);
-        void run.completion.then(() => { controller.abort(); });
-        try { pipes.stdin.end(prompt); } catch { lost(); }
+        const written = new Promise<void>((resolve, reject) => {
+          pipes.stdin.end(prompt, (error?: Error | null) => error ? reject(error) : resolve());
+        });
+        const read = readLines(pipes, frame => {
+          turn.exec(frame);
+          if (turn.reported) timer = setTimeout(lost, 15_000);
+        }, controller.signal).then(() => check(turn.reported));
+        void Promise.all([written, read]).then(() => turn.finish(true), lost);
+        void run.completion.then(() => { clearTimeout(timer); controller.abort(); });
         return run;
       }
       // Notifications may precede the matching response. Do not accept a turn before requesting one.
@@ -275,11 +282,15 @@ export class CodexAdapter implements AgentAdapter {
         && !started.items.length && ['full', 'notLoaded', 'summary'].includes(token(started.itemsView)));
       turn.turnId = token(started.id);
       this.active = { rpc, owner, threadId, turn };
-      void rpc.closed.then(() => turn.evidence.finish());
+      void rpc.closed.then(clean => turn.finish(clean));
       void run.completion.then(() => { this.active = undefined; rpc.close(); });
-      rpc.notification = (method, params) => turn.receive(method, params);
+      rpc.notification = (method, params) => {
+        turn.receive(method, params);
+        if (turn.reported) rpc.drain();
+      };
       try {
         for (const [method, params] of early) turn.receive(method, params);
+        if (turn.reported) rpc.drain();
       } catch { rpc.close(); }
       return run;
     } catch (error) { rpc.close(); throw error; }

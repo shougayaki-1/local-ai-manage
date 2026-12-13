@@ -19,7 +19,7 @@ export function token(value: unknown) {
   return value;
 }
 
-// A pipe is dedicated to one supervisor binding. Never destroy or end its process streams.
+// One dedicated connection. Only half-close its input, never destroy process streams.
 const consumed = new WeakSet<Readable | Writable>();
 export function claimPipes({ stdin, stdout }: Pipes) {
   check(!consumed.has(stdin) && stdin.writable && !consumed.has(stdout) && stdout.readable && !stdout.readableEncoding, 'codex_pipe_reused');
@@ -52,10 +52,18 @@ export async function readLines({ stdout }: Pipes, receive: (frame: Obj) => void
   }
 }
 
+export const updates = new Map([
+  ['item/agentMessage/delta', 'agentMessage'], ['item/plan/delta', 'plan'],
+  ['item/commandExecution/outputDelta', 'commandExecution'], ['item/commandExecution/terminalInteraction', 'commandExecution'],
+  ['item/fileChange/outputDelta', 'fileChange'], ['item/fileChange/patchUpdated', 'fileChange'],
+  ['item/mcpToolCall/progress', 'mcpToolCall'], ['item/reasoning/summaryTextDelta', 'reasoning'],
+  ['item/reasoning/summaryPartAdded', 'reasoning'], ['item/reasoning/textDelta', 'reasoning'],
+]);
+
 // Only these notifications carry evidence or authority for this dedicated connection.
 // Ignore advisory traffic before it can consume the early-notification buffer.
 const tracked = new Set(['thread/started', 'thread/settings/updated', 'thread/environment/connected',
-  'turn/started', 'turn/completed', 'item/started', 'item/completed', 'item/agentMessage/delta', 'error']);
+  'turn/started', 'turn/completed', 'item/started', 'item/completed', ...updates.keys(), 'error']);
 
 const invalidating = new Set(['model/rerouted', 'account/login/completed', 'account/gatewayOAuth/changed',
   'modelProvider/authRecoveryStarted', 'modelProvider/authRecoveryCompleted', 'thread/reverted', 'thread/deleted',
@@ -70,24 +78,49 @@ export class Rpc {
   private seen = new Map<number, string>();
   private controller = new AbortController();
   notification: (method: string, params: Obj) => void = () => { throw new Error('codex_unbound'); };
-  private end!: () => void;
-  readonly closed = new Promise<void>(resolve => { this.end = resolve; });
+  private end!: (clean: boolean) => void;
+  private draining?: NodeJS.Timeout;
+  private eof = false;
+  readonly closed = new Promise<boolean>(resolve => { this.end = resolve; });
 
   constructor(pipes: Pipes) {
     this.pipes = pipes;
     pipes.stdin.on('error', this.close);
-    pipes.stdin.once('close', this.close);
-    void readLines(pipes, frame => this.receive(frame), this.controller.signal).then(this.close, this.close);
+    pipes.stdin.once('close', () => {
+      if (!this.draining || !pipes.stdin.writableFinished) this.close();
+    });
+    void readLines(pipes, frame => this.receive(frame), this.controller.signal).then(() => {
+      this.eof = true;
+      if (!this.draining || this.pending.size) this.close();
+      else this.tryFinish();
+    }, this.close);
   }
 
-  close = () => {
+  // A single turn owns this stdio connection. End requests, then keep reading
+  // every remaining response/notification up to a clean, newline-aligned EOF.
+  drain() {
+    if (this.draining || this.controller.signal.aborted) return;
+    this.draining = setTimeout(this.close, 15_000);
+    this.pipes.stdin.end((error?: Error | null) => {
+      if (error) this.close();
+      else this.tryFinish();
+    });
+  }
+
+  private tryFinish() {
+    if (this.eof && this.pipes.stdin.writableFinished) this.finish(true);
+  }
+
+  close = () => this.finish(false);
+
+  private finish(clean: boolean) {
     if (this.controller.signal.aborted) return;
+    clearTimeout(this.draining);
     this.controller.abort();
-    // Leave the idempotent error handler installed for late EPIPE on these dedicated pipes.
     for (const request of this.pending.values()) request.reject(new Error('codex_response_lost'));
     this.pending.clear();
-    this.end();
-  };
+    this.end(clean);
+  }
 
   private receive(frame: Obj) {
     check(!('attemptId' in frame) && !('sequence' in frame) && !('jsonrpc' in frame));
@@ -127,7 +160,7 @@ export class Rpc {
   }
 
   send(frame: Obj) {
-    check(!this.controller.signal.aborted, 'codex_disconnected');
+    check(!this.draining && !this.controller.signal.aborted, 'codex_disconnected');
     this.pipes.stdin.write(JSON.stringify(frame) + '\n');
   }
 

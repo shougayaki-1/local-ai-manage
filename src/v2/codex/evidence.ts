@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Items } from './items.ts';
 import { effective, validateThread } from './permissions.ts';
 import type { AgentEvent, Completion } from '../lifecycle.ts';
@@ -114,7 +115,8 @@ export class Turn {
   private clock: Clock;
   private errors: unknown[] = [];
   private items = new Items();
-  private execEnd?: string;
+  private terminal?: { status: string; hash: string };
+  private retries: unknown[] = [];
   private started = false;
   private thread = '';
   readonly evidence: Evidence;
@@ -141,18 +143,32 @@ export class Turn {
   }
 
   private failure(): AgentError {
-    const signals = this.items.hasStop ? [] : this.errors.map(info => signal(info, this.spec));
+    const signals = this.items.hasStop ? [] : [...this.errors, ...this.retries].map(info => signal(info, this.spec));
     return classifyAgentError(signals.every(s => s !== undefined) ? signals : [],
       'codex/turn-failed', this.spec, this.clock.now());
   }
 
-  private complete(status: unknown) {
-    check(this.started);
-    if (status === 'failed') return this.evidence.finish({ kind: 'failed', error: this.failure() });
-    if (status === 'interrupted') return this.evidence.finish({ kind: 'interrupted' });
-    check(status === 'completed' && !this.errors.length);
-    this.evidence.finish(this.items.candidate()
-      ? { kind: 'candidate', checkpointId: this.checkpoint } : { kind: 'unknown' });
+  get reported() { return !!this.terminal; }
+
+  private report(status: unknown, frame: Obj) {
+    check(this.started && (status === 'completed' || status === 'interrupted' || status === 'failed'));
+    const hash = createHash('sha256').update(JSON.stringify(frame)).digest('hex');
+    if (this.terminal) return check(this.terminal.hash === hash);
+    this.terminal = { status, hash };
+    this.items.seal();
+  }
+
+  // Only the owner of a fully drained transcript may commit the provisional report.
+  finish(clean: boolean) {
+    try {
+      check(clean && this.terminal);
+      const { status } = this.terminal;
+      if (status === 'failed') return this.evidence.finish({ kind: 'failed', error: this.failure() });
+      if (status === 'interrupted') return this.evidence.finish({ kind: 'interrupted' });
+      check(!this.errors.length);
+      this.evidence.finish(this.items.candidate()
+        ? { kind: 'candidate', checkpointId: this.checkpoint } : { kind: 'unknown' });
+    } catch { this.evidence.finish(); }
   }
 
   receive(method: string, params: Obj) {
@@ -177,32 +193,32 @@ export class Turn {
       check(turn.id === this.turnId && (!('turnId' in params) || params.turnId === this.turnId));
       this.items.reconcile(turn);
       if (method === 'turn/started') {
-        check(turn.status === 'inProgress' && turn.error === null);
+        check(!this.reported && turn.status === 'inProgress' && turn.error === null);
         this.started = true;
         return;
       }
+      if (this.reported) return this.report(turn.status, turn);
       if (turn.status === 'failed') this.errors.push(diagnostic(turn.error));
       else check(turn.error === null);
-      return this.complete(turn.status);
+      return this.report(turn.status, turn);
     }
     check(this.started && params.turnId === this.turnId);
     if (method === 'error') {
       const info = diagnostic(params.error);
       check(typeof params.willRetry === 'boolean');
-      if (!params.willRetry || signal(info, this.spec)?.kind !== 'network_error') this.errors.push(info);
-      check(this.errors.length < 32);
-    } else if (method === 'item/agentMessage/delta') {
-      check(typeof params.delta === 'string');
-      if (!this.items.delta(token(params.itemId))) return;
-    } else {
-      check(method === 'item/started' || method === 'item/completed');
+      if (params.willRetry && !this.items.answered && signal(info, this.spec)?.kind === 'network_error') {
+        // Recovery requires a subsequent new final answer and successful turn, not just a retry flag.
+        this.retries.push(info);
+      } else this.errors.push(info);
+      check(this.errors.length + this.retries.length < 32);
+    } else if (method === 'item/started' || method === 'item/completed') {
       if (!this.items.record(object(params.item), method === 'item/started' ? 'start' : 'end')) return;
-    }
+    } else if (!this.items.update(method, params)) return;
     this.progress(method);
   }
 
   exec(frame: Obj) {
-    check(!this.execEnd && !('attemptId' in frame || 'sequence' in frame || 'turnId' in frame || 'turn_id' in frame));
+    check(!this.reported && !('attemptId' in frame || 'sequence' in frame || 'turnId' in frame || 'turn_id' in frame));
     const type = token(frame.type);
     check(!('threadId' in frame) && (type === 'turn.failed' || frame.error == null));
     if (type === 'thread.started') return this.bind(frame.thread_id);
@@ -214,7 +230,7 @@ export class Turn {
     }
     check(this.started);
     if (type === 'turn.failed' || type === 'turn.completed') {
-      this.execEnd = type === 'turn.failed' ? 'failed' : 'completed';
+      this.report(type === 'turn.failed' ? 'failed' : 'completed', frame);
       return;
     }
     if (type === 'error') this.errors.push(null);
@@ -224,10 +240,5 @@ export class Turn {
       if (!this.items.record(object(frame.item), stage, true)) return;
     }
     this.progress(type);
-  }
-
-  // Single-turn exec has a finite transcript. Reject trailing data before committing.
-  execEof() {
-    this.complete(this.execEnd);
   }
 }

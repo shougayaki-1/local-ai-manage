@@ -1,5 +1,6 @@
 {"type":"thread.started","thread_id":"01900000-0000-7000-8000-000000000001"}
 {"type":"turn.started"}
-{"type":"item.started","item":{"id":"item_0","type":"command_execution"}}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"pwd","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"pwd","aggregated_output":"/fixture/worktree","exit_code":0,"status":"completed"}}
 {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"status\":\"completed\",\"safe_to_open_pr\":true}"}}
 {"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}
