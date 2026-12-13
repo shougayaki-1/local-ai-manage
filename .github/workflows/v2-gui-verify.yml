@@ -1,0 +1,122 @@
+name: v2 GUI synthetic integration acceptance (macOS)
+'on':
+  push:
+    branches: ['verify/v2-gui-proof-6be5bfc1']
+    paths: ['.github/workflows/v2-gui-verify.yml']
+permissions:
+  contents: read
+jobs:
+  macos-gui:
+    if: github.repository == 'shougayaki-1/local-ai-manage' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24.12.0'
+          package-manager-cache: false
+      - name: Integrate pinned commits locally and require full synthetic regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ $(uname -s) == Darwin && -x /usr/bin/sandbox-exec && -x /usr/sbin/sysctl && -x /bin/ps ]]
+          scratch="$(mktemp -d /private/tmp/lam-scheduler.XXXXXXXX)"
+          verdict=FAIL
+          trap 'echo "macOS GUI verdict: $verdict"; rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp" "$scratch/bin"
+          cat > "$scratch/bin/codex" <<'STUB'
+          #!/bin/sh
+          if { [ "$#" -eq 2 ] && [ "$1" = exec ] && [ "$2" = --help ]; } ||
+             { [ "$#" -eq 3 ] && [ "$1" = exec ] && [ "$2" = resume ] && [ "$3" = --help ]; }; then
+            echo '--json --output-schema'
+            exit 0
+          fi
+          : > "$0.blocked"
+          exit 126
+          STUB
+          chmod 700 "$scratch/bin/codex"
+          # Use the runner's installed Git directly, not the per-command /usr/bin/git Xcode shim.
+          git_bin="$(command -v git)"
+          if [[ "$git_bin" == /usr/bin/git ]]; then git_bin="$(xcrun --find git)"; fi
+          ln -s "$git_bin" "$scratch/bin/git"
+          env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C \
+            PATH="$scratch/bin:$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbin" \
+            /bin/bash -euo pipefail <<'VERIFY'
+          # Checkout is disposable. Never advance a branch, create a merge commit, or push.
+          base=6be5bfc177d6092d0ec768d2be43fabbbee2a526
+          integration=f5a1394300cdfb5b8e0f6f999297edc02da3465f
+          integration_tree=6bea2362b031191a8adef8ea1284f20653311155
+          test "$(git show -s --format=%P HEAD)" = "$integration"
+          test "$(git diff --name-only "$integration" HEAD)" = .github/workflows/v2-gui-verify.yml
+          git merge-base --is-ancestor "$base" "$integration"
+          git -c core.hooksPath=/dev/null checkout --detach "$integration"
+          test "$(git write-tree)" = "$integration_tree"
+          test "$(git show -s --format=%P HEAD)" = "6be5bfc177d6092d0ec768d2be43fabbbee2a526"
+          test "$(git rev-parse HEAD^^{tree})" = "fce02c931131e32a3dcf5eb60546e0c220d85a42"
+          git diff --check "$base"
+          git diff --exit-code "$base" -- .github/workflows/
+          echo "base=$base integration=$integration tree=$integration_tree"
+          node -p 'process.version + " " + process.platform + " " + process.arch'
+          check_tap() {
+            awk -v minimum="$1" -v runs="$2" '
+              /^(#|ℹ) tests / { tests += $3 }
+              /^(#|ℹ) pass / { passed += $3 }
+              /^(#|ℹ) (fail|skipped|cancelled|todo) 0$/ { zero[$2]++ }
+              END {
+                if (tests < minimum || passed != tests || zero["fail"] != runs || zero["skipped"] != runs ||
+                    zero["cancelled"] != runs || zero["todo"] != runs) exit 1
+              }
+            ' "$TMPDIR/result.tap"
+          }
+          node --experimental-strip-types --test --test-reporter=tap test/worker-supervisor.test.ts | tee "$TMPDIR/result.tap"
+          check_tap 25 1
+          npm ci --ignore-scripts --no-audit --no-fund
+          test ! -e node_modules/.bin/codex
+          npm run typecheck
+          npm run lint
+          npm run build
+          npm run build:runtime
+          # Run both Producer fixtures alone; preserve their per-child 30 second deadline.
+          failure=0
+          batch() {
+            minimum=$1
+            shift
+            node --experimental-strip-types --test --test-reporter=tap "$@" | tee "$TMPDIR/result.tap" || failure=1
+            check_tap "$minimum" 1 || failure=1
+          }
+          batch 4 test/producer.test.ts
+          rest=()
+          for file in test/*.test.ts; do
+            if [[ "$file" != test/producer.test.ts ]]; then rest+=("$file"); fi
+          done
+          batch 508 "${rest[@]}"
+          node --test --test-reporter=tap engine/care-record/*.test.mjs | tee "$TMPDIR/result.tap" || failure=1
+          check_tap 163 1 || failure=1
+          # Run the two real-store integration suites separately from the full batch.
+          node --test --test-concurrency=1 --test-reporter=tap test/integration/supervisor-adapter.test.mjs \
+            test/integration/supervisor-sqlite.test.mjs test/integration/stage2-dispatch.test.mjs | tee "$TMPDIR/result.tap" || failure=1
+          check_tap 56 1
+          node --test --test-concurrency=1 --test-reporter=tap test/integration/stage2-acceptance/*.mjs test/integration/recovery-independent.test.mjs             | tee "$TMPDIR/result.tap" || failure=1
+          check_tap 60 1 || failure=1
+          node --test --test-concurrency=1 --test-timeout=30000 --test-reporter=tap \
+            test/integration/scheduler-independent/*.test.mjs | tee "$TMPDIR/result.tap" || failure=1
+          check_tap 60 1 || failure=1
+          batch 63 test/v2-runtime-*.test.ts
+          node --test --test-concurrency=1 --test-timeout=30000 --test-reporter=tap \
+            test/integration/runtime-independent/*.test.mjs | tee "$TMPDIR/result.tap" || failure=1
+          check_tap 61 1
+          node --test --test-concurrency=1 --test-timeout=30000 --test-reporter=tap \
+            test/integration/operations-independent/*.test.mjs | tee "$TMPDIR/result.tap" || failure=1
+          check_tap 28 1
+          git diff --exit-code
+          test "$(git write-tree)" = "$integration_tree"
+          echo "verified integration tree: $integration_tree"
+          exit "$failure"
+          VERIFY
+          test ! -f "$scratch/bin/codex.blocked"
+          verdict=PASS
