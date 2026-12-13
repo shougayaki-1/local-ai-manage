@@ -19,26 +19,42 @@ export type Profile = {
   }[];
 };
 
-export function validateProfile(profile: Profile, route: RunRoute) {
+export function validateProfileBinding(profile: Profile, route: RunRoute) {
   const { agent, account, auth } = profile;
   const { backend } = route;
   check(agent.kind === 'codex' && agent.id === route.agentId && agent.availability === 'available'
     && agent.adapterVersion === 'codex-v2.4' && agent.protocolVersion === '0.172.0' && agent.binaryIdentity
     && account.providerId === route.providerId && account.ownership === 'verified'
     && account.subject && account.billingScope && profile.loginSessionId
-    && auth.status === 'authorized' && auth.agentId === agent.id && auth.accountId === account.id
+    && auth.agentId === agent.id && auth.accountId === account.id
     && backend.kind === 'remote' && backend.spend === 'included_only'
     && backend.profile.accountId === account.id && backend.profile.profileId === auth.id
     && backend.profile.namespace === auth.namespace && backend.profile.generation === auth.generation, 'codex_profile');
 }
 
-export async function identity(rpc: Rpc, profile: Profile) {
-  const account = (await rpc.request('account/read', { refreshToken: false })).account;
+export function validateProfile(profile: Profile, route: RunRoute) {
+  validateProfileBinding(profile, route);
+  check(profile.auth.status === 'authorized', 'codex_profile');
+}
+
+export async function identity(rpc: Rpc, profile: Profile, strict = false) {
+  const { account, userId, requiresOpenaiAuth } = await rpc.request('account/read', { refreshToken: false });
   check(account && object(account).type === 'chatgpt', 'codex_auth');
+  if (strict) {
+    check(requiresOpenaiAuth === true && typeof userId === 'string' && userId, 'codex_auth');
+    check(userId === profile.account.subject, 'codex_auth_drift');
+  }
   const list = await rpc.request('accountSession/list', { refreshWorkspaceMetadata: false });
+  if (strict && typeof list.activeSessionId === 'string') {
+    check(list.activeSessionId === profile.loginSessionId, 'codex_auth_drift');
+  }
   check(list.activeSessionId === profile.loginSessionId && Array.isArray(list.sessions)
     && list.sessions.length === 1, 'codex_auth');
   const session = object(list.sessions[0]);
+  if (strict && session.isActive === true && session.sessionId === list.activeSessionId
+    && typeof session.userId === 'string' && typeof session.selectedWorkspaceAccountId === 'string') {
+    check(session.userId === userId && session.selectedWorkspaceAccountId === profile.account.billingScope, 'codex_auth_drift');
+  }
   check(session.isActive === true && session.sessionId === list.activeSessionId
     && session.userId === profile.account.subject
     && session.selectedWorkspaceAccountId === profile.account.billingScope, 'codex_auth');
@@ -46,7 +62,7 @@ export async function identity(rpc: Rpc, profile: Profile) {
     subject: profile.account.subject, billingScope: profile.account.billingScope };
 }
 
-export async function catalog(rpc: Rpc) {
+export async function catalog(rpc: Rpc, includedModel?: string) {
   let cursor: string | null = null;
   const models = new Map<string, string[]>();
   const cursors = new Set<string>();
@@ -57,6 +73,7 @@ export async function catalog(rpc: Rpc) {
       const model = object(entry);
       if (model.hidden !== false) continue;
       const name = token(model.model);
+      if (includedModel === name) check(model.defaultServiceTier === null, 'codex_default_tier');
       check(!models.has(name) && Array.isArray(model.supportedReasoningEfforts));
       models.set(name, model.supportedReasoningEfforts.map(option => token(object(option).reasoningEffort)));
     }

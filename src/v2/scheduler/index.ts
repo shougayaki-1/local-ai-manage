@@ -10,7 +10,7 @@ import { isTimestamp, launchBlock, sameRoute } from '../authority.ts';
 import type { LaunchDependencies } from '../execution-ownership/coordinator.ts';
 import { assertStartInput, OwnershipGate, type RepositoryAdmission } from '../execution-ownership/gate.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
-import { reserveTask, type Execution } from '../lifecycle.ts';
+import { reserveTask, type Completion, type Execution } from '../lifecycle.ts';
 import { parseId, type Checkpoint, type QuotaObservation, type RunSpec } from '../model.ts';
 import { snapshotStartInput } from '../observations.ts';
 import type { AuditEvent } from '../ports.ts';
@@ -26,7 +26,7 @@ import { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { LaunchDeliveryError, nonReentrant, WorkerSupervisor } from '../supervisor/supervisor.ts';
 import { currentControls, ensure, Held, installed, order, project, record, slots, validAudit, validatePolicy } from './allocation.ts';
 import { compose, evaluate, preparation, prepare, projectObservations, received, repository, type Context } from './authority.ts';
-import type { Position } from './checkpoint.ts';
+import { position, type Position } from './checkpoint.ts';
 import type { Control, Dispatch, Hold, Policy, Recovered, Services, Ticket } from './ports.ts';
 import { plan, recheck, source, type Basis } from './requeue.ts';
 import { save, verifySet } from './restore.ts';
@@ -197,17 +197,82 @@ export class Scheduler {
   /** A single committed WAL snapshot, even when called during a writer callback. */
   view() { return transaction(this.#reader, () => project(this.#reader), true); }
 
+  /** Controller-only committed observation for the one-shot self-host pilot.
+   * No lease, private provider Session, transcript, or mutable writer is returned. */
+  inspectPilot(spec: RunSpec) {
+    const expected = copyData(spec);
+    return transaction(this.#reader, () => {
+      const stamp = position(this.#reader, this.#ctx.system.generation);
+      const state = project(this.#reader);
+      const repo = repository(this.#ctx.policy, expected);
+      const row = this.#reader.prepare(`SELECT d.intent,d.active,a.confirmed,c.payload
+        FROM dispatches d JOIN attempts a ON a.id=d.attempt JOIN changes c ON c.id=a.head
+        WHERE d.attempt=? AND a.task=?`).get(expected.attemptId, expected.scope.taskId);
+      const flags = state.repositories.find(x => x.id === repo.id);
+      ensure(flags, 'pilot_repository');
+      if (!row) return { stamp, paused: state.paused, repository: flags, attempt: null };
+      const execution = (JSON.parse(String(row.payload)) as { value: { execution: Execution } }).value.execution;
+      ensure(equal(execution.attempt.spec, expected), 'pilot_execution_binding');
+      const intent = JSON.parse(String(row.intent)) as LaunchIntent;
+      ensure(intent.attemptId === expected.attemptId && intent.taskId === expected.scope.taskId
+        && intent.repositoryId === repo.id && intent.reservationId === expected.reservationId, 'pilot_intent_binding');
+      return { stamp, paused: state.paused, repository: flags, attempt: {
+        intent, taskStatus: execution.task.status, attemptStatus: execution.attempt.status,
+        reservationStatus: execution.reservation.status, sessionId: execution.attempt.sessionId,
+        checkpointId: execution.task.checkpointId, conflicted: !!execution.evidenceConflict,
+        confirmed: !!row.confirmed, active: !!row.active,
+      } };
+    }, true);
+  }
+
+  /** Select only already journaled candidate content after the independent
+   * Supervisor's durable positive exit. No receipt is obtained from the Agent. */
+  pilotCompletion(spec: RunSpec) {
+    const view = this.inspectPilot(spec);
+    const attempt = view.attempt;
+    if (!attempt || attempt.conflicted || view.repository.review) return null;
+    const saved = this.#journal.read(attempt.intent);
+    if (saved?.terminal?.kind !== 'exit_confirmed' || saved.decision?.kind !== 'spent') return null;
+    const record = {intent: saved.intent, decision: saved.decision};
+    const reports = this.#journal.history(attempt.intent).filter(entry => entry.report.kind === 'complete');
+    const completion = reports[0]?.report;
+    if (completion?.kind !== 'complete' || completion.outcome.kind !== 'candidate'
+      || completion.attemptId !== spec.attemptId
+      || reports.some(entry => !equal(entry.report, completion))) return null;
+    return {intent: attempt.intent, record, completion: completion as Completion & {outcome: typeof completion.outcome},
+      stamp: view.stamp, sealed: attempt.checkpointId,
+      settled: attempt.confirmed && !attempt.active && attempt.reservationStatus === 'released'};
+  }
+
+  /** This is the detached immutable verification input after Gate confirmation,
+   * not a new outcome or approval. Conflict and snapshots are rechecked by caller. */
+  async pilotSeal(spec: RunSpec): Promise<Checkpoint | null> {
+    const attempt = this.pilotCompletion(spec);
+    if (!attempt?.settled || !attempt.sealed) return null;
+    const archive = await this.#store.readAttempt(attempt.intent);
+    const receipt = archive?.execution.journal?.commands.find(x => x.kind === 'settle' && x.checkpoint?.id === attempt.sealed);
+    if (receipt?.kind !== 'settle' || !receipt.checkpoint || archive?.gateRelease !== 'confirmed'
+      || !equal(this.pilotCompletion(spec), attempt)) return null;
+    return receipt.checkpoint;
+  }
+
+  /** No new authority: the trusted local pilot fence is checked under repository admission. */
+  controlPilot(repo: string, command: Control, audit: AuditEvent, permit: () => void) {
+    return this.#control(repo, command, audit, permit);
+  }
+
   routeFor(scope: RunSpec['scope'], stage: RunSpec['stage']) {
     return this.#ctx.services.projects.routeFor(scope, stage);
   }
 
   observe(sample: QuotaSample) { return this.#ctx.quota.observe(sample); }
 
-  async setPaused(paused: boolean, audit: AuditEvent) {
+  async setPaused(paused: boolean, audit: AuditEvent, permit?: () => void) {
     audit = auditCopy(audit);
     ensure(typeof paused === 'boolean', 'control');
     const { system } = this.#ctx;
     return this.#all('all', async () => system.write(() => {
+      permit?.();
       system.db.prepare('UPDATE scheduler SET paused=?').run(Number(paused));
       this.#audit(null, paused ? 'pause' : 'resume', audit);
     }));
@@ -229,7 +294,7 @@ export class Scheduler {
     ensure(known && ['pause', 'disable', 'resume', 'enable'].includes(command), 'control');
     const owner = { engine: 'v2' as const, epoch: known.ownerEpoch };
     return this.#deps.withAdmission(repo, async () => system.write(() => {
-      permit?.(); // Synthetic operation session, rechecked under admission.
+      permit?.(); // Scoped controller authorization, rechecked under admission.
       const current = system.db.prepare('SELECT status FROM repositories WHERE repo=?').get(repo)?.status;
       ensure(current && (current !== 'disabled' || command !== 'resume'), 'disabled');
       const stop = command === 'pause' || command === 'disable';
@@ -400,7 +465,14 @@ export class Scheduler {
         };
         const args = [key, structuredClone(spec), structuredClone(intent), structuredClone(input)] as const;
         check();
-        const handle = host.spawn(...args);
+        // Provide an exact committed 'launching' record only to a host that
+        // opts in. Passing a detached copy does not create a new launch grant.
+        const context = host.requiresBoundContext ? (() => {
+          const execution = this.#store.readClaimedExecution(intent);
+          ensure(execution && equal(execution.attempt.spec, spec), 'launch_binding');
+          return Object.freeze({ execution: structuredClone(execution), assertCurrent: check });
+        })() : undefined;
+        const handle = context ? host.spawn(...args, context) : host.spawn(...args);
         return { identity: handle.identity, acknowledged: handle.acknowledged, exited: handle.exited,
           activate() { check(); handle.activate(); }, abandon: () => handle.abandon() };
       },
