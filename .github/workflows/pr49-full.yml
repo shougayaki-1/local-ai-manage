@@ -1,0 +1,66 @@
+name: PR 49 synthetic Worker and regression (macOS)
+'on':
+  push:
+    branches: ['codex/v2-supervisor-32']
+    paths: ['.github/workflows/pr49-full.yml']
+permissions:
+  contents: read
+jobs:
+  macos-synthetic-worker:
+    if: github.repository == 'shougayaki-1/local-ai-manage' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24.12.0'
+          package-manager-cache: false
+      - name: Require all Worker tests and full regression on macOS
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          set -euo pipefail
+          [[ $(uname -s) == Darwin && -x /usr/bin/sandbox-exec && -x /usr/sbin/sysctl && -x /bin/ps ]]
+          scratch="$(mktemp -d /private/tmp/p49.XXXXXXXX)"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp" "$scratch/bin"
+          cat > "$scratch/bin/codex" <<'STUB'
+          #!/bin/sh
+          if { [ "$#" -eq 2 ] && [ "$1" = exec ] && [ "$2" = --help ]; } ||
+             { [ "$#" -eq 3 ] && [ "$1" = exec ] && [ "$2" = resume ] && [ "$3" = --help ]; }; then
+            echo '--json --output-schema'
+            exit 0
+          fi
+          : > "$0.blocked"
+          exit 126
+          STUB
+          chmod 700 "$scratch/bin/codex"
+          env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C \
+            PATH="$scratch/bin:$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbin" \
+            /bin/bash -euo pipefail <<'VERIFY'
+          node -p 'process.version + " " + process.platform + " " + process.arch'
+          check_tap() {
+            awk -v minimum="$1" -v runs="$2" '
+              /^# tests / { tests += $3 }
+              /^# pass / { passed += $3 }
+              /^# (fail|skipped|cancelled|todo) 0$/ { zero[$2]++ }
+              END {
+                if (tests < minimum || passed != tests || zero["fail"] != runs || zero["skipped"] != runs ||
+                    zero["cancelled"] != runs || zero["todo"] != runs) exit 1
+              }
+            ' "$TMPDIR/result.tap"
+          }
+          node --experimental-strip-types --test --test-reporter=tap test/worker-supervisor.test.ts | tee "$TMPDIR/result.tap"
+          check_tap 25 1
+          npm ci --ignore-scripts --no-audit --no-fund
+          test ! -e node_modules/.bin/codex
+          npm run typecheck
+          npm run lint
+          npm run build
+          NODE_OPTIONS=--test-reporter=tap npm test | tee "$TMPDIR/result.tap"
+          check_tap 476 2
+          VERIFY
+          test ! -f "$scratch/bin/codex.blocked"
