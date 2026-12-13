@@ -109,6 +109,7 @@ export function createFeed(inputs: Inputs = browser) {
     get: () => view,
     subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; },
     refresh: sync,
+    expire,
     suspend() {
       stop();
       if (view.link !== 'expired') set({ link: 'loading' });

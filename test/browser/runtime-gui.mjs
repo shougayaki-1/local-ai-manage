@@ -52,6 +52,7 @@ try {
     if (url.origin !== entry.origin || url.search || url.username || url.password) {
       problems.add('foreign origin or query data'); return route.abort();
     }
+    if (url.pathname === '/api/v2/actions') { problems.add('controls in read-only mode'); return route.abort(); }
     if (req.method() === 'POST' && url.pathname === '/api/v2/bootstrap' && exchanges === 0) exchanges++;
     else if (req.method() !== 'GET') { problems.add('unexpected write request in read-only mode'); return route.abort(); }
     return route.continue();

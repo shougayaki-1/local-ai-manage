@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import {
   Alert, Box, Button, ButtonBase, Chip, Divider, FormControlLabel, IconButton,
@@ -14,23 +14,20 @@ import { DetailDialog } from '../components/DetailDialog.tsx';
 import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
 import { NAV_ITEMS } from '../i18n/ja.ts';
 import type { NavSection, ThemeModeSetting } from '../types/v2.ts';
-import { freshness, gateState, identity, instant, poolWindow, quotaWait, reason, reconciling, reserveState, state } from './presentation.ts';
+import { agentName, approval, freshness, gateState, identity, instant, poolWindow, quotaWait, reason, reconciling, reserveState, short, state, verification } from './presentation.ts';
 import type { View } from './feed.ts';
+import { OperationContext, OperationNotice, OperationPanel, type Operator } from './OperationPanel.tsx';
 
 type Detail = { kind: 'task' | 'agent' | 'account' | 'quota' | 'issue' | 'project' | 'review'; id: string };
 type Select = (item: Detail) => void;
 type Tone = 'primary' | 'warning' | 'success' | 'error' | 'neutral';
 const projectState = { enabled: '有効', paused: '一時停止', disabled: '無効' };
 const authState = { authorized: '認証済み', expired: '認証期限切れ', denied: '認証拒否', unknown: '不明', unavailable: '利用不能' };
-const agentName = { codex: 'Codex', claude_code: 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode', unknown: '不明' };
-const verification = { passed: '合格', failed: '失敗', blocked: '検証不可', unmeasured: '未計測', stale: '古い情報' };
-const approval = { pending: '承認待ち', granted: '承認済み', rejected: '却下', revoked: '承認取消', stale: '承認の再確認が必要', unmeasured: '未計測' };
 const poolState = { available: '利用可能', limited: '利用制限中', unknown: '不明', unavailable: '利用不能' };
 const recovery = { none: '不要', review: '要確認', blocked: '復旧不可', reconciling: '照合待ち' };
 const attemptState = { reserved: '予約済み', launching: '起動中', running: '実行中', succeeded: '成功', failed: '失敗', interrupted: '中断', reconcile_required: '照合待ち' };
 const sessionState = { active: '実行中', resumable: '再開可能', invalid: '無効', unknown: '不明' };
 const statusLabel = { live: '接続済み', loading: '読み込み中', connecting: '接続中', refreshing: '再取得中', expired: '認証期限切れ', offline: '切断', invalid: '再照合中' };
-const short = (id: string) => id.slice(0, 4) + '…' + id.slice(-8);
 const projectName = (project: ProjectStatus) => project.repository ?? 'Repository ' + project.repositoryId;
 const attention = (t: TaskStatus) => ['failed', 'blocked', 'approval_required'].includes(t.status)
   || t.waitReason === 'auth_error' || t.recovery === 'review' || reconciling(t);
@@ -181,7 +178,7 @@ function Projects({ s, select }: { s: RuntimeSnapshot; select: Select }) {
   return <Group name="プロジェクト一覧"><Rows count={s.projects.length}>
     {s.projects.map(p => <Entry key={p.id} title={projectName(p)}
       tags={<Tag text={projectState[p.status]} tone={p.status === 'enabled' ? 'primary' : 'warning'} />}
-      info={<>Gate：{gateState[p.gate]} · Issue {p.issues.length}件 · ポリシー {p.policyRevision ?? '未計測'}</>}
+      info={<>Gate：{gateState[p.gate]} · Issue {p.issues.length}件 · <span className="inline-unit">ポリシー {p.policyRevision ?? '未計測'}</span></>}
       onClick={() => select({ kind: 'project', id: p.id })} />)}
   </Rows></Group>;
 }
@@ -206,9 +203,10 @@ function Reviews({ s, select }: { s: RuntimeSnapshot; select: Select }) {
   return <Group name="レビュー一覧"><Rows count={s.reviews.length}>
     {s.reviews.map(r => {
       const task = s.tasks.find(t => t.id === r.taskId)!;
-      return <Entry key={r.taskId} title={identity(s, task).label}
+      const { label, issue } = identity(s, task);
+      return <Entry key={r.taskId} title={label}
         tags={<Tag text={r.approval === 'unmeasured' ? '承認：未計測' : approval[r.approval]} tone={r.approval === 'granted' ? 'success' : 'warning'} />}
-        info={'検証：' + verification[r.verification] + ' · ' + (r.draftPrId ? '合成Draft PR作成済み' : '未公開')}
+        info={(issue?.title ? issue.title + ' · ' : '') + '検証：' + verification[r.verification] + ' · ' + (r.draftPrId ? '合成Draft PR作成済み' : '未公開')}
         sub={r.diff && <code>{r.diff.base.slice(0, 12)} → {r.diff.head.slice(0, 12)}</code>}
         onClick={() => select({ kind: 'review', id: r.taskId })} />;
     })}
@@ -225,7 +223,7 @@ function Settings({ s, themeMode, onTheme }: { s: RuntimeSnapshot; themeMode: Th
     </Group>
     <Divider />
     <Group name="接続先と観測時刻"><Facts rows={[
-      ['環境', '合成環境（ローカル）'], ['権限', '読み取り専用'], ['新規実行', s.paused ? '一時停止中' : '有効'],
+      ['環境', '合成環境（ローカル）'], ['権限', s.readOnly ? '読み取り専用' : '合成環境でのみ操作可'], ['新規実行', s.paused ? '一時停止中' : '有効'],
       ['世代', s.generation], ['revision', s.revision], ['観測時刻', instant(s.observedAt) + ' JST'], ['cursor', s.cursor],
       ['本番接続', '利用不能'], ['実アカウント', '利用不能'], ['GitHubへの公開', '利用不能'],
     ]} /></Group>
@@ -344,7 +342,10 @@ function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, 
     if (r && t) return ['レビュー · ' + identity(s, t).label, <ReviewDetail r={r} />];
   }
 }
-export function Workspace({ view, refresh }: { view: View & { snapshot: RuntimeSnapshot }; refresh: () => void }) {
+export function Workspace({ view, refresh, operator }: {
+  view: View & { snapshot: RuntimeSnapshot }; refresh: () => void; operator: Operator;
+}) {
+  const operation = useSyncExternalStore(operator.subscribe, operator.get);
   const heading = useRef<HTMLHeadingElement>(null);
   const [page, setPage] = useState<NavSection>('dashboard');
   const [detail, setDetail] = useState<Detail>();
@@ -378,8 +379,9 @@ export function Workspace({ view, refresh }: { view: View & { snapshot: RuntimeS
     globalConcurrency={null} runningCount={s.tasks.filter(t => t.status === 'running').length}
     attentionCount={s.tasks.filter(attention).length} pendingReviewCount={s.reviews.filter(r => !r.draftPrId).length}
     themeMode={mode ?? 'system'} onChangeThemeMode={setMode}
-    runtime={{ afterMobileNavigation: () => heading.current?.focus({ preventScroll: true }), status: connection, action: <Tag text="読み取り専用" /> }}>
-    <Box className="runtime" data-revision={s.revision} data-observed-at={s.observedAt} data-feed={view.link}>
+    runtime={{ afterMobileNavigation: () => heading.current?.focus({ preventScroll: true }), status: connection, action: <Tag text={s.readOnly ? '読み取り専用' : '合成操作'} tone={s.readOnly ? 'neutral' : 'primary'} /> }}>
+    <OperationContext.Provider value={{ s, operator, operation }}>
+    <Box className="runtime" data-operation={operation.stage} data-revision={s.revision} data-observed-at={s.observedAt} data-feed={view.link}>
       <header>
         <Typography ref={heading} tabIndex={-1} component="h1">{title}</Typography>
         <div className="meta">
@@ -391,13 +393,17 @@ export function Workspace({ view, refresh }: { view: View & { snapshot: RuntimeS
         </IconButton></Tooltip>
       </header>
       {warning}
+      {!detail && <OperationNotice />}
       {sections[page]}
       {detail && <DetailDialog title={detailContent?.[0] ?? '表示内容が更新されました'} onClose={() => setDetail(undefined)}>
         <Stack className="runtime-detail" spacing={2}>
           {warning}
+          <OperationNotice />
+          {detailContent && <OperationPanel target={detail} />}
           {detailContent?.[1] ?? 'このデータは現在の状態に含まれていません。'}
         </Stack>
       </DetailDialog>}
     </Box>
+    </OperationContext.Provider>
   </AppShell>;
 }

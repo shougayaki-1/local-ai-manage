@@ -4,6 +4,7 @@ import { Alert, Box, Button, CssBaseline, LinearProgress } from '@mui/material';
 import { ThemeProvider } from '@mui/material/styles';
 import { createAppTheme } from '../theme.ts';
 import { createFeed } from './feed.ts';
+import { createOperations } from './operations.ts';
 import '../style.css';
 import './runtime.css';
 
@@ -11,10 +12,12 @@ import './runtime.css';
 // a validated snapshot. An unauthenticated tab never needs that chunk.
 const Workspace = lazy(async () => ({ default: (await import('./Workspace.tsx')).Workspace }));
 const feed = createFeed();
+const operator = createOperations(feed);
 const theme = createAppTheme();
 function App() {
   const view = useSyncExternalStore(feed.subscribe, feed.get);
   useEffect(() => {
+    const disconnect = operator.start();
     const reload = () => { void feed.refresh(); };
     const visibility = () => { if (document.hidden) feed.suspend(); else reload(); };
     const restore = (event: PageTransitionEvent) => { if (event.persisted) reload(); };
@@ -26,11 +29,12 @@ function App() {
       document.removeEventListener('visibilitychange', visibility);
       window.removeEventListener('pagehide', feed.suspend);
       window.removeEventListener('pageshow', restore);
+      disconnect();
       feed.dispose();
     };
   }, []);
   if (view.snapshot) return <Suspense fallback={<LinearProgress aria-label="画面を読み込み中" />}>
-    <Workspace view={{ ...view, snapshot: view.snapshot }} refresh={feed.refresh} />
+    <Workspace view={{ ...view, snapshot: view.snapshot }} refresh={feed.refresh} operator={operator} />
   </Suspense>;
   return <Box component="main" sx={{ mx: 'auto', p: 3, maxWidth: 680 }}>
     <h1>Local AI Manage v2</h1>

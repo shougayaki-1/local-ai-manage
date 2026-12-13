@@ -71,3 +71,7 @@ export const gateState: Record<ProjectStatus['gate'], string> = {
 export const reserveState: Record<AttemptStatus['reservation'], string> = {
   reserved: '予約済み', launching: '起動中', active: '使用中', reconciling: '照合待ち', released: '解放済み',
 };
+export const agentName = { codex: 'Codex', claude_code: 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode', unknown: '不明' };
+export const short = (id: string) => id.slice(0, 4) + '…' + id.slice(-8);
+export const verification = { passed: '合格', failed: '失敗', blocked: '検証不可', unmeasured: '未計測', stale: '古い情報' };
+export const approval = { pending: '承認待ち', granted: '承認済み', rejected: '却下', revoked: '承認取消', stale: '承認の再確認が必要', unmeasured: '未計測' };
