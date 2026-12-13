@@ -12,7 +12,7 @@ import { decodeSnapshot, StatusStream, TelemetryPump } from '../src/v2/runtime-s
 import { scenario } from './fixtures/runtime-status.ts';
 import { ProjectRegistry } from '../src/v2/project-registry/index.ts';
 import { id } from './fixtures/owned.ts';
-import { audit, short, syntheticSources } from './fixtures/scheduler.ts';
+import { audit, other, short, syntheticSources, week } from './fixtures/scheduler.ts';
 
 test('create-only preview cannot open, share a reader with or overwrite a regular 36001 installation', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'preview-boundary-'));
@@ -270,3 +270,58 @@ test('same repo: launch permit remains occupied; missing proof reconciles; confi
   assert.equal(read().projects[0]!.gate, 'idle');
   assert.equal(wait(), null);
 });
+
+for (const kind of ['quota_limited', 'billing_blocked', 'unbound_pool'] as const) {
+  test('a late ' + kind + ' warning changes only the same admission scope, never the newer attempt', async t => {
+    const f = await syntheticSources({});
+    const { a, b, c, entries, policy, services } = f;
+    const h = Scheduler.synthetic(policy, { ...services, recovery: binding => ({
+      binding, currentPolicyRevision: 2, observedAt: 100, validUntil: 150, evidenceRef: 'test-recovery',
+      reason: { kind: 'human_recovery', actorId: 'test-operator' },
+    }) }, entries.map(entry => ({ project: entry.project, runtime: entry.runtime, spec: entry.plan,
+      initialTask: entry.task, account: f.accounts.snapshot(entry.profileId), alias: null, title: null })));
+    t.after(h.close);
+    const { scheduler, display } = h;
+    for (const observation of [...a.samples, ...c.samples]) scheduler.observe({ observation, remaining: 3, source: 'official' });
+    for (const entry of entries) await scheduler.control(entry.repo, 'resume', audit);
+    await scheduler.setPaused(false, audit);
+    const first = await scheduler.dispatch(a.ticket, audit);
+    assert.equal(first.kind, 'committed');
+    await f.waitForLaunch(a.plan.attemptId).promise;
+    f.finish(a.plan);
+    assert.equal((await first.done).kind, 'settled');
+    const spec = { ...a.plan, attemptId: id<'attempt'>(9899), reservationId: id<'reservation'>(9900), fence: 'second' };
+    const active = await scheduler.dispatch({ spec, previous: first.intent, priority: 1, input: a.ticket.input }, audit);
+    assert.equal(active.kind, 'committed');
+    await f.waitForLaunch(spec.attemptId).promise;
+    try {
+      const diagnosticRef = 'private-previous-report';
+      const error = kind === 'billing_blocked' ? { kind, evidence: 'structured' as const, diagnosticRef }
+        : { kind: 'quota_limited' as const, poolId: kind === 'unbound_pool' ? other : short,
+          resetsAt: 130, evidence: 'structured' as const, diagnosticRef };
+      const result = await scheduler.ingest(first.intent, [{ kind: 'complete', attemptId: a.plan.attemptId, version: 1,
+        occurredAt: 100, sequence: 1, outcome: { kind: 'failed', error } }], audit);
+      assert.equal(result.kind, 'hold');
+      const snapshot = display.read({ projects: entries.map(e => e.project.id), accounts: entries.map(e => e.account.id) });
+      assert.equal(snapshot.tasks.find(t => t.id === a.task.id)?.attempt?.id, spec.attemptId);
+      assert.equal(snapshot.tasks.find(t => t.id === c.task.id)?.waitReason, null);
+      assert.equal(snapshot.quota.find(q => q.id === other)?.status, 'available');
+      assert.equal(JSON.stringify(snapshot).includes(diagnosticRef), false);
+      const shared = snapshot.quota.find(q => q.id === short)!;
+      if (kind === 'unbound_pool') {
+        assert.equal(shared.status, 'available');
+        assert.equal(snapshot.tasks.find(t => t.id === b.task.id)?.waitReason, null);
+      } else {
+        assert.equal(shared.remaining, null);
+        assert.equal(shared.freshness, 'reconciling');
+        assert.equal(shared.status, kind === 'quota_limited' ? 'limited' : 'unavailable');
+        assert.equal(snapshot.tasks.find(t => t.id === b.task.id)?.waitReason,
+          kind === 'quota_limited' ? 'quota_wait' : 'billing_blocked');
+        if (kind === 'quota_limited') assert.equal(snapshot.quota.find(q => q.id === week)?.status, 'available');
+        const refused = await scheduler.dispatch(b.ticket, audit);
+        assert.equal(refused.kind, 'hold');
+        assert.equal(refused.reason, kind);
+      }
+    } finally { f.finish(spec); await active.done; }
+  });
+}

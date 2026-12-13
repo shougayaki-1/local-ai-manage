@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Clock } from '../ports.ts';
 import type { Execution } from '../lifecycle.ts';
 import type { Ownership } from '../execution-ownership/gate.ts';
+import { retainedWarnings } from '../scheduler/authority.ts';
 import type { Policy } from '../scheduler/ports.ts';
 import type { Position } from '../scheduler/checkpoint.ts';
 import type { Window } from '../quota-manager/window.ts';
@@ -17,9 +18,20 @@ function gate(owner: Ownership): ProjectStatus['gate'] {
   return owner.reviewRequired || owner.handoff ? 'reconciling' : owner.run?.phase ?? 'idle';
 }
 
-function quotaView(db: DatabaseSync, policy: Policy, selected: Set<string>, now: number): QuotaStatus[] {
-  const pools = policy.quota?.pools.filter(p => selected.has(p.id)) ?? [];
-  return pools.map(pool => {
+function quotaView(db: DatabaseSync, policy: Policy, routes: RouteStatus[], now: number) {
+  const pools = policy.quota?.pools.filter(p => routes.some(r => r.poolIds.includes(p.id))) ?? [];
+  // The physical window is not the whole admission decision: late warnings
+  // are quarantined separately from the ordinary measurement/reset policy.
+  const limitedPools = new Set<string>();
+  const budgets = new Set(db.prepare("SELECT DISTINCT budget FROM holds WHERE state!='unused' AND stop='billing_blocked'")
+    .all().map(row => String(row.budget)));
+  for (const warning of retainedWarnings(db)) {
+    if (warning.kind === 'billing_blocked') budgets.add(warning.budget);
+    else limitedPools.add(warning.poolId);
+  }
+  const billing = new Set<string>(policy.quota?.budgets.filter(b =>
+    budgets.has(JSON.stringify([b.providerId, b.billingScope]))).flatMap(b => b.accountIds));
+  const quota = pools.map((pool): QuotaStatus => {
     const state: Window = JSON.parse(String(db.prepare('SELECT gate FROM windows WHERE pool=?').get(pool.id)?.gate));
     const sample = state.sample;
     const signal = sample?.observation;
@@ -28,6 +40,12 @@ function quotaView(db: DatabaseSync, policy: Policy, selected: Set<string>, now:
       .get(signal?.observedAt ?? 0, pool.id)!;
     const measured = observation(now, signal ?? null);
     const held = Number(counts.held);
+    const blocked = limitedPools.has(pool.id);
+    // Sharing a physical pool need not mean sharing a billing budget. Only
+    // mark a pool wholly unavailable if ALL visible consumers are fenced.
+    const frozen = routes.filter(r => r.poolIds.includes(pool.id)).every(r => r.accountId && billing.has(r.accountId));
+    if (blocked || frozen) return { ...measured, id: pool.id, window: pool.window, remaining: null, held,
+      status: blocked ? 'limited' : 'unavailable', freshness: 'reconciling', resetsAt: null, retryAt: null };
     const conflict = state.conflict !== null;
     const unavailable = signal?.status === 'unavailable' || pool.status !== 'verified';
     const limited = Boolean(state.limit) || signal?.status === 'limited';
@@ -42,6 +60,7 @@ function quotaView(db: DatabaseSync, policy: Policy, selected: Set<string>, now:
         : remaining === null ? 'unknown' : 'available',
       resetsAt: signal?.status === 'limited' ? signal.resetsAt : null, retryAt: state.limit?.retryAt ?? null };
   });
+  return { quota, billing };
 }
 
 // The execution store keeps stream *lengths* on a compact immutable change.
@@ -174,7 +193,6 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
   }
   const accounts: AccountStatus[] = [];
   const agents: AgentStatus[] = [];
-  const pools = new Set<string>();
   for (const route of routes) {
     if (!agents.some(a => a.id === route.agentId)) {
       const agent = catalog.agents.find(a => a.id === route.agentId);
@@ -188,10 +206,9 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
       if (!prior) accounts.push(account ? { ...refresh(account, now), routes: [route] }
         : { id: route.accountId, alias: null, auth: 'unknown', providerId: route.providerId, routes: [route], ...unmeasured });
       else if (!prior.routes.some(r => JSON.stringify(r) === JSON.stringify(route))) prior.routes.push(route);
-      route.poolIds.forEach(id => pools.add(id));
     }
   }
-  const quota = quotaView(db, policy, pools, now);
+  const { quota, billing } = quotaView(db, policy, routes, now);
   // A fixture proposal is not an attempt and gives no authority. Describe
   // only a *current*, provable constraint, not a historical dispatch verdict.
   for (const task of tasks) {
@@ -202,7 +219,7 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
     const blocked = quota.find(q => issue.route?.poolIds.includes(q.id) && q.status === 'limited');
     const reason = settings.paused || project.status !== 'enabled' ? 'dispatch_paused'
       : account?.auth === 'expired' || account?.auth === 'denied' ? 'auth_error'
-      : occupied.get(project.id) ?? (blocked ? 'quota_wait' : null);
+      : occupied.get(project.id) ?? (account && billing.has(account.id) ? 'billing_blocked' : blocked ? 'quota_wait' : null);
     task.waitReason = issue.waitReason = reason;
     issue.retryAt = reason === 'quota_wait' ? blocked?.retryAt ?? null : null;
   }

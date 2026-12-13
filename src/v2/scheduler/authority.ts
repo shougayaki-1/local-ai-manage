@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { isTimestamp, sameRoute, type DispatchFacts } from '../authority.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
@@ -122,12 +123,8 @@ export function preparation(ctx: Context, spec: RunSpec) {
 // Only the exact normal completion, already folded into the ledger, goes
 // through its reset policy. A different, late failure remains quarantined.
 // Use the originating hold and *its* units, never a pool supplied by a peer.
-function signals(ctx: Context, pre: QuotaPreparation) {
-  const { route } = pre.spec;
-  const { backend } = route;
-  if (backend.kind !== 'remote') throw new Held('route');
-  const billing = JSON.stringify([route.providerId, pre.billingScope]);
-  const rows = ctx.system.db.prepare(`SELECT d.payload,d.attempt,h.state,h.budget,
+export function* retainedWarnings(db: DatabaseSync) {
+  const rows = db.prepare(`SELECT d.payload,d.attempt,h.state,h.budget,
     json_extract(c.payload,'$.value.execution.attempt.completion') AS completion,
     EXISTS (SELECT 1 FROM units u WHERE u.reservation=h.reservation
       AND u.pool=json_extract(d.payload,'$.report.outcome.error.poolId')) AS member
@@ -147,11 +144,26 @@ function signals(ctx: Context, pre: QuotaPreparation) {
       if (report.sequence === current.sequence && report.occurredAt === current.occurredAt
         && equal(report.outcome, current.outcome)) continue;
     }
-    if (failure.kind === 'billing_blocked' && row.budget === billing
-      && ['structured', 'versioned_diagnostic', 'unknown'].includes(failure.evidence)) throw new Held('billing_blocked');
+    if (failure.kind === 'billing_blocked' && ['structured', 'versioned_diagnostic', 'unknown'].includes(failure.evidence)) {
+      yield { kind: failure.kind, budget: String(row.budget) } as const;
+    }
     if (failure.kind === 'quota_limited' && row.member && failure.evidence === 'structured'
-      && (failure.resetsAt === null || isTimestamp(failure.resetsAt))
-      && backend.quotaPoolIds.includes(failure.poolId)) throw new Held('quota_limited', failure.resetsAt);
+      && (failure.resetsAt === null || isTimestamp(failure.resetsAt))) {
+      yield { kind: failure.kind, poolId: failure.poolId, retryAt: failure.resetsAt } as const;
+    }
+  }
+}
+
+function signals(ctx: Context, pre: QuotaPreparation) {
+  const { route } = pre.spec;
+  const { backend } = route;
+  if (backend.kind !== 'remote') throw new Held('route');
+  const billing = JSON.stringify([route.providerId, pre.billingScope]);
+  for (const warning of retainedWarnings(ctx.system.db)) {
+    if (warning.kind === 'billing_blocked' && warning.budget === billing) throw new Held('billing_blocked');
+    if (warning.kind === 'quota_limited' && backend.quotaPoolIds.includes(warning.poolId)) {
+      throw new Held('quota_limited', warning.retryAt);
+    }
   }
 }
 
