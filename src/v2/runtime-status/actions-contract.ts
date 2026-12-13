@@ -2,12 +2,15 @@ import type { RouteStatus } from './contract.ts';
 
 // Browser-visible data is a menu, never launch input or publication authority.
 export const actionPath = '/api/v2/actions';
+export const reviewDecisions = ['hold_review', 'release_review', 'request_changes', 'withdraw_changes'] as const;
+export type ReviewDecision = typeof reviewDecisions[number];
+export const reviewActions = ['verify', 'approve', 'publish', 'handoff', ...reviewDecisions] as const;
 export const actionKinds = ['queue', 'set_priority', 'select_project_route', 'select_issue_route', 'pause', 'resume',
-  'disable', 'enable', 'cancel', 'native_resume', 'handoff', 'reconcile', 'verify', 'approve', 'publish'] as const;
+  'disable', 'enable', 'cancel', 'native_resume', 'reconcile', ...reviewActions] as const;
 export type ActionKind = typeof actionKinds[number];
 export const actionReasons = ['invalid', 'forbidden', 'busy', 'stale', 'unsupported', 'dispatch_paused',
   'disabled', 'occupied', 'auth_error', 'quota_wait', 'billing_blocked', 'reconciling', 'route_denied',
-  'evidence_required', 'verification_required', 'review_required', 'approval_required', 'approval_expired', 'already_selected',
+  'evidence_required', 'verification_required', 'review_required', 'approval_required', 'approval_expired', 'decision_pending', 'already_selected',
   'already_complete', 'storage_unknown', 'publication_unknown'] as const;
 export type ActionReason = typeof actionReasons[number];
 
@@ -15,7 +18,7 @@ export type ReviewDiff = { base: string; head: string; digest: string; body: str
 export type Priority = 1 | 2 | 3; // Same order as Scheduler.order: high, normal, low.
 export type NextStep = 'queue' | 'configure' | 'resume_project' | 'enable_project' | 'progress'
   | 'quota_wait' | 'auth_error' | 'reconcile' | 'native_resume' | 'verify' | 'handoff'
-  | 'approve' | 'publish' | 'published' | 'blocked' | 'waiting' | 'done';
+  | 'review_held' | 'changes_requested' | 'approve' | 'publish' | 'published' | 'blocked' | 'waiting' | 'done';
 export type IndependentReview = {
   source: 'synthetic-independent-v1';
   verdict: 'accepted' | 'rejected';

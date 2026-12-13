@@ -3,12 +3,14 @@ import {
   Alert, Box, Button, Checkbox, FormControlLabel, FormLabel, Radio, RadioGroup, Stack, Typography,
 } from '@mui/material';
 import type { ReviewStatus, RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
-import type { ActionKind, ActionOption, ReviewDiff } from '../../../src/v2/runtime-status/actions-contract.ts';
+import { reviewActions, type ActionKind, type ActionOption, type ReviewDiff } from '../../../src/v2/runtime-status/actions-contract.ts';
 import { exactDiff } from '../../../src/v2/runtime-status/decode-actions.ts';
 import type { createOperations, ControlView } from './operations.ts';
 import { blocked, reviewEvidence } from './validate-operations.ts';
 import { controlLabel, operationLabel, operationReason } from './operation-labels.ts';
 import { nextAction, nextDetail, nextReason, priorityNames, reviewPath, sources, type Select, type Step } from './decisions.ts';
+import { BriefDetails, ReviewBrief } from './ReviewBrief.tsx';
+import type { CheckedArticle } from './review-materials.ts';
 import { agentName, approval, instant, short, state, verification } from './presentation.ts';
 
 export type Operator = ReturnType<typeof createOperations>;
@@ -56,6 +58,7 @@ function Control({ option, reviewed }: { option: ActionOption; reviewed: boolean
   const why = blocked(s, option, Date.now(), operation.menu);
   const lock = why !== null || option.kind === 'approve' && !reviewed;
   const confirmation = confirms[option.kind];
+  const secondary = option.kind === 'hold_review' || option.kind === 'request_changes' || option.kind === 'withdraw_changes';
   const submit = () => { if (!lock) void operator.send(option); };
   if (confirmation && confirming && !lock) return <div className="confirm">
     <span>{confirmation[0]}</span>
@@ -65,7 +68,7 @@ function Control({ option, reviewed }: { option: ActionOption; reviewed: boolean
     </div>
   </div>;
   return <div className="operation-button">
-    <Button color={danger(option.kind) ? 'error' : 'primary'} variant={danger(option.kind) || lock ? 'outlined' : 'contained'}
+    <Button color={danger(option.kind) ? 'error' : 'primary'} variant={danger(option.kind) || lock || secondary ? 'outlined' : 'contained'}
       disabled={lock} onClick={confirmation ? () => setConfirming(true) : submit}>
       {controlLabel(option, s.tasks)}
     </Button>
@@ -117,7 +120,7 @@ function Changes({ diff }: { diff: ReviewDiff }) {
 function matches(target: Target, o: ActionOption) {
   if (target.kind === 'project') return o.projectId === target.id && o.issueId === null;
   if (target.kind === 'issue') return o.issueId === target.id && (o.kind === 'queue' || o.kind === 'select_issue_route');
-  if (target.kind === 'review') return o.taskId === target.id && ['verify', 'approve', 'publish', 'handoff'].includes(o.kind);
+  if (target.kind === 'review') return o.taskId === target.id && reviewActions.some(kind => kind === o.kind);
   return o.taskId === target.id && ['cancel', 'native_resume', 'handoff', 'reconcile'].includes(o.kind);
 }
 
@@ -159,22 +162,33 @@ export function IssueProgress({ issueId, select }: { issueId: string; select: Se
   </Stack>;
 }
 
-function ReviewProgress({ review, seen }: { review: ReviewStatus; seen: boolean }) {
+function ReviewProgress({ review, seen, diff, checked }: {
+  review: ReviewStatus; seen: boolean; diff: ReviewDiff; checked?: CheckedArticle;
+}) {
   const { s, operation } = useOperations();
   const menu = operation.menu!;
   const facts = menu.advice?.find(a => a.taskId === review.taskId);
-  const proof = reviewEvidence(review, facts, s.observedAt);
+  const proof = reviewEvidence(review, facts, Math.max(s.observedAt, Date.now()));
   return <>
+    <ReviewBrief review={review} checked={checked} />
     <Path steps={reviewPath(s, menu, review, seen)} label="レビューの手順" />
     <Typography className="review-summary" variant="body2" sx={{ fontWeight: 650 }}>検証：{verification[review.verification]} · {review.approval === 'unmeasured' ? '承認：未計測' : approval[review.approval]}</Typography>
-    {proof && <details className="review-evidence">
-      <summary>合成の独立レビュー記録：{proof.verdict === 'accepted' ? '合格' : '要修正'}</summary>
+    <details className="review-evidence">
+      <summary>コード差分と検証記録を見る{checked && '（任意）'}</summary>
+      <Changes diff={diff} />
+      <small>比較元：<code>{diff.base}</code></small>
+      <small>差分の照合値：<code>{diff.digest}</code></small>
+      {proof && <>
+      <small>合成の独立レビュー記録：{proof.verdict === 'accepted' ? '合格' : '要修正'}</small>
       <small>照合元：{proof.source}</small>
       <small>対象：<code>{proof.head}</code></small>
       <small>Checkpoint：<code>{proof.checkpointId}</code></small>
       <small>検証ID：<code>{proof.verificationId}</code></small>
       <small>有効期限：{instant(proof.validUntil)} JST</small>
-    </details>}
+      <small>試験範囲：artifact-integrity は差分と変更前後の内容、copy-check は指定の文言との一致を確認します。</small>
+      </>}
+      {checked && <BriefDetails checked={checked} />}
+    </details>
   </>;
 }
 
@@ -189,12 +203,20 @@ function BoundOptions({ options, target }: { options: ActionOption[]; target: Ta
   const diff = evidence && exactDiff(s, evidence);
   const consent = items.some(o => o.kind === 'approve' && !blocked(s, o, Date.now(), operation.menu));
   const review = target.kind === 'review' ? s.reviews.find(r => r.taskId === target.id) : undefined;
+  const article = review && operation.articles?.get(review.taskId);
+  const checked = review?.brief?.status === 'verified' && review.brief.validUntil > Math.max(Date.now(), s.observedAt)
+    && review.brief.contentHash === article?.contentHash ? article : undefined;
   const active = visible.filter(o => !blocked(s, o, Date.now(), operation.menu));
   const shown = review && active.length ? active : visible;
   return <Stack className="controls" spacing={1.25}>
     <Typography component="h3" className="operation-heading">合成環境の操作</Typography>
-    {review && <ReviewProgress review={review} seen={reviewed} />}
-    {diff && <Changes diff={diff} />}
+    {review && diff && <ReviewProgress review={review} seen={reviewed} diff={diff} checked={checked} />}
+    {!review && diff && <Changes diff={diff} />}
+    {review?.disposition && <Typography variant="body2" sx={{ fontWeight: 650 }}>
+      {review.disposition === 'held' ? '保留中です。解除しても自動で承認されません。'
+        : '修正依頼を記録済みです。依頼だけでは新しい実行は始まりません。'}
+    </Typography>}
+    {consent && checked && <small>上の解説と試験結果で判断できます。コードを開く必要はありません。</small>}
     {consent && diff && <FormControlLabel control={<Checkbox checked={reviewed} onChange={(_, value) => setReviewed(value)} />}
       label="この差分と検証結果を確認しました" />}
     {shown.length > 0 && <div className="inline-actions">
@@ -210,7 +232,7 @@ function BoundOptions({ options, target }: { options: ActionOption[]; target: Ta
     {!visible.length && !routes.length && !priorities.length && <Typography variant="body2" color="text.secondary">
       {review?.draftPrId ? '合成Draft PRを作成済みです。' : 'この状態で利用できる操作はありません。'}
     </Typography>}
-    {review && <Typography variant="body2" color="text.secondary">承認はこの差分だけに適用されます。GitHubへの送信やマージは行いません。</Typography>}
+    {review && <small>{shown.some(o => o.kind === 'request_changes') && '修正依頼は記録のみです。'}承認はこの差分だけに適用され、GitHubへの送信やマージは行いません。</small>}
   </Stack>;
 }
 

@@ -66,8 +66,11 @@ function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface): Row[]
     const a = menu.advice?.find(x => x.taskId === t.id);
     const meta = '検証：' + verification[r.verification] + ' · ' + draftLabels(t.status, r.draftPrId).summary;
     return { id: t.id, title, reference: label, label: label + ' ' + title,
-      status: r.approval === 'unmeasured' ? '承認：未計測' : approval[r.approval],
-      meta, sub: r.diff ? r.diff.base.slice(0, 12) + ' → ' + r.diff.head.slice(0, 12) : undefined,
+      status: r.disposition === 'held' ? '保留中' : r.disposition === 'changes_requested' ? '修正依頼済み'
+        : r.approval === 'unmeasured' ? '承認：未計測' : approval[r.approval],
+      meta, sub: r.brief?.status === 'verified' && r.brief.validUntil > Date.now() ? '変更解説あり（合成例）'
+        : r.brief?.status === 'not_generated' ? '解説は未生成' : r.brief?.status === 'unverified' ? '解説は未検証'
+          : r.brief ? '解説は無効' : undefined,
       detail: { kind: 'review', id: t.id }, action: a ? nextAction[a.next] : 'レビューを確認' };
   });
 }
@@ -123,7 +126,7 @@ function WorkRows({ menu, surface, select, rows, reviewed, markReviews }: {
       <FormControlLabel label="すべて選択" control={<Checkbox size="small" checked={count === rows.length}
         indeterminate={count > 0 && count < rows.length}
         onChange={(_, on) => changeSelection(on ? all : [])} />} />
-      {compare ? <Typography variant="body2">{count ? count + '件を比較中 · 承認は1件ずつ' : '差分を選んで比較できます。承認は1件ずつ行います。'}</Typography> :
+      {compare ? <Typography variant="body2">{count ? count + '件を比較中 · 承認は1件ずつ' : '変更を選んで解説を比較できます。承認は1件ずつ行います。'}</Typography> :
         action ? <>
           <TextField size="small" select label="一括操作" className="multi-choice" value={action.value}
             slotProps={{ select: { native: true }, inputLabel: { shrink: true } }}

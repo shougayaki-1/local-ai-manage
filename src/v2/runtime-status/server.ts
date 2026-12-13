@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, lstatSync, realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join } from 'node:path';
-import { actionPath, type ActionKind, type ActionPort } from './actions-contract.ts';
+import { actionPath, reviewActions, type ActionKind, type ActionPort } from './actions-contract.ts';
 import { actionLane } from './action-http.ts';
 import { statusPaths, type RuntimeSnapshot } from './contract.ts';
 import { decodeSnapshot } from './decode.ts';
@@ -82,6 +82,7 @@ export async function openStatusServer(options: StatusOptions) {
   const csrf = token();
   const lane = options.actions && options.capabilities
     ? actionLane(options.actions, scope, options.capabilities, read, csrf) : undefined;
+  const materials = lane?.enabled && reviewActions.some(kind => options.capabilities?.includes(kind));
   const root = options.webRoot ? realpathSync(options.webRoot) : undefined;
   const viewers = new Set<StatusStream>();
   let previous: RuntimeSnapshot | undefined;
@@ -90,7 +91,11 @@ export async function openStatusServer(options: StatusOptions) {
     // An operations fixture may also be inspected through an explicitly
     // read-only server. Remove interactive-only facts on a validated copy;
     // neither the source nor a later operations session may be mutated here.
-    const view = !lane?.enabled && data.readOnly === false ? decodeSnapshot(data) : data;
+    const view = !materials && data.readOnly === false ? decodeSnapshot(data) : data;
+    if (!materials) for (const review of view.reviews) {
+      delete review.brief;
+      delete review.disposition;
+    }
     if (!lane?.enabled && view.readOnly === false) {
       view.readOnly = true;
       for (const project of view.projects) for (const issue of project.issues) delete issue.plan;
@@ -194,6 +199,9 @@ export async function openStatusServer(options: StatusOptions) {
         return res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ version: 1, status }));
       }
       if (!authorized(req)) return fail(401);
+      // The article and image chunks are synthetic, but do not offer them
+      // to an authenticated session without any review capability either.
+      if (!materials && /^\/assets\/(?:brief-articles|review-samples)-/.test(path)) return fail(404);
       if (!path.startsWith('/api/')) return asset(root, path, res);
       if (h['sec-fetch-site'] !== 'same-origin') return fail(403);
       if (path === statusPaths.events) return subscribe(req, res);

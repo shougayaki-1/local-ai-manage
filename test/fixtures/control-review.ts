@@ -3,13 +3,16 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import type { LaunchIntent } from '../../src/v2/launch-intent.ts';
 import { parseId, type Approval, type Checkpoint, type RunSpec, type Verification } from '../../src/v2/model.ts';
 import type { GitHubPublication, RemotePull, Target } from '../../src/v2/publication/ports.ts';
+import type { ReviewDecision } from '../../src/v2/runtime-status/actions-contract.ts';
+import { authorDraft, confirmDraft, subjectId, type StoredDisposition } from '../../src/v2/runtime-status/synthetic-brief.ts';
 import { matchingRecord, syntheticRecord } from '../../src/v2/runtime-status/synthetic-review.ts';
 import { check } from '../../src/v2/runtime-status/catalog.ts';
 import type { FixtureLedger } from '../../src/v2/runtime-status/fixture-ledger.ts';
 import { verifyDiff, type Sources, type workspace } from './control-projects.ts';
 
 type Guard = () => void;
-export type DemoFaults = { loseDraftResponse?: boolean; headChanged?: boolean; denyVerification?: boolean; missingReview?: boolean };
+export type DemoFaults = { loseDraftResponse?: boolean; headChanged?: boolean; denyVerification?: boolean; missingReview?: boolean;
+  missingBrief?: boolean; uncheckedBrief?: boolean };
 
 // The only remote installed here is an in-process fake. Its interface has no
 // merge, overwrite, credential, process, adapter or network method.
@@ -65,8 +68,29 @@ export function reviewDesk(ledger: FixtureLedger, source: Sources, projects: Ret
         check(!prior, 'already_complete');
         const verification = evidence(spec, seal, intent);
         const independent = faults.missingReview ? null : syntheticRecord(spec, seal, verification);
-        return { verification, independent, approval: null };
+        const subject = { repositoryId: intent.repositoryId, spec, seal, verification, independent,
+          artifact: ledger.artifact(intent) };
+        const draft = faults.missingBrief ? null : authorDraft(subject);
+        const brief = draft && { draft, confirmation: faults.uncheckedBrief ? null : confirmDraft(subject, draft) };
+        return { verification, independent, approval: null, brief, disposition: null };
       });
+    },
+    async decide(cursor: string, intent: LaunchIntent, permit: Guard, kind: ReviewDecision) {
+      // Recording a request is NOT handoff, dispatch or a grant. Only an
+      // explicit withdrawal/hold release lets a human consider it again.
+      await ledger.review(cursor, intent, permit, (spec, seal, prior) => {
+        const verification = evidence(spec, seal, intent);
+        check(prior && equal(verification, prior.verification), 'verification_required');
+        const independent = matchingRecord(spec, seal, verification, prior.independent);
+        const now = source.clock.now();
+        check(!faults.missingReview && independent && now < independent.validUntil, 'review_required');
+        const subject = { repositoryId: intent.repositoryId, spec, seal, verification, independent,
+          artifact: ledger.artifact(intent) };
+        const disposition: StoredDisposition | null = kind === 'release_review' || kind === 'withdraw_changes' ? null
+          : { actor: 'local-human-reviewer', target: subjectId(subject), decidedAt: now,
+            state: kind === 'hold_review' ? 'held' : 'changes_requested' };
+        return { ...prior, approval: null, disposition };
+      }, kind);
     },
     async approve(cursor: string, intent: LaunchIntent, permit: Guard) {
       await ledger.review(cursor, intent, permit, (spec, seal, prior) => {
@@ -81,7 +105,7 @@ export function reviewDesk(ledger: FixtureLedger, source: Sources, projects: Ret
         const approval: Approval = { id: parseId(randomUUID()), revision: (prior.approval?.revision ?? 0) + 1,
           scope: seal.scope, target, status: 'granted', actorId: 'local-human-reviewer', source: 'local',
           decidedAt: now, expiresAt: Math.min(now + 300_000, independent.validUntil) };
-        return { verification, independent, approval };
+        return { ...prior, approval };
       });
     },
     async publish(intent: LaunchIntent, permit: Guard) {

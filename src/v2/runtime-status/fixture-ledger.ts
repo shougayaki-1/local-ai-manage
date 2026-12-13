@@ -16,13 +16,16 @@ import type { SQLiteExecutionStore } from '../sqlite/store.ts';
 import type { SupervisorJournal } from '../supervisor/ports.ts';
 import type { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { matchingRecord } from './synthetic-review.ts';
-import { previewDiffs, type IndependentReview, type ReviewDiff } from './actions-contract.ts';
+import { briefStatus, boundDecision, type StoredBrief, type StoredDisposition } from './synthetic-brief.ts';
+import { previewDiffs, type IndependentReview, type ReviewDecision, type ReviewDiff } from './actions-contract.ts';
 import { catalogView, check, time, type CatalogEntry } from './catalog.ts';
 
 export type SavedReview = Readonly<{
   verification: Verification;
   independent: IndependentReview | null;
   approval: Approval | null;
+  brief?: StoredBrief | null;
+  disposition?: StoredDisposition | null;
 }>;
 type Guard = () => void;
 
@@ -142,7 +145,7 @@ export class FixtureLedger {
   }
 
   async review(cursor: string, intent: LaunchIntent, permit: Guard,
-    inspect: (spec: RunSpec, seal: Checkpoint, prior: SavedReview | null) => SavedReview) {
+    inspect: (spec: RunSpec, seal: Checkpoint, prior: SavedReview | null) => SavedReview, decision?: ReviewDecision) {
     await this.#deps.withAdmission(intent.repositoryId, async () => {
       const snapshot = await this.#store.read(intent.taskId);
       const history = { deps: this.#deps, journal: this.#journal };
@@ -177,6 +180,7 @@ export class FixtureLedger {
         // writer, not on stale data sampled before acquiring it. This callback
         // is synchronous and local to the disposable fixture.
         permit();
+        check(equal(saved, this.#readReview(intent)), 'stale');
         const next = structuredClone(inspect(execution.attempt.spec, seal, structuredClone(saved)));
         const { verification, independent, approval } = next;
         check(verification.checkpointId === seal.id && sameScope(verification.scope, seal.scope)
@@ -185,6 +189,24 @@ export class FixtureLedger {
         const now = time(services.clock.now());
         const record = matchingRecord(execution.attempt.spec, seal, verification, independent);
         check(!independent || record, 'review_required');
+        const subject = { repositoryId: intent.repositoryId, spec: execution.attempt.spec, seal,
+          artifact: this.artifact(intent), verification, independent };
+        if (saved) check(equal(saved.verification, verification) && equal(saved.independent, independent)
+          && equal(saved.brief, next.brief), 'stale');
+        if (!saved && next.brief) check(briefStatus(subject, next.brief, now).status !== 'stale', 'review_required');
+        if (decision) {
+          check(saved && !approval && execution.task.status !== 'publishing'
+            && (!saved.approval || saved.approval.status === 'granted' && saved.approval.expiresAt <= now)
+            && record && record.validUntil > now, 'stale');
+          const previous = saved.disposition;
+          if (previous) check(boundDecision(subject, previous, now), 'stale');
+          if (decision === 'release_review' || decision === 'withdraw_changes') {
+            check(!next.disposition && previous?.state === (decision === 'release_review' ? 'held' : 'changes_requested'), 'stale');
+          } else {
+            check(!previous && next.disposition && boundDecision(subject, next.disposition, now)
+              && next.disposition.state === (decision === 'hold_review' ? 'held' : 'changes_requested'), 'stale');
+          }
+        } else check(!next.disposition && !saved?.disposition, 'decision_pending');
         if (approval) check(record?.verdict === 'accepted' && record.validUntil > now
           && equal(saved?.independent, record) && approval.status === 'granted' && approval.expiresAt <= record.validUntil,
         'review_required');
@@ -214,6 +236,7 @@ export class FixtureLedger {
       current: (spec, seal) => {
         const saved = this.#readReview(intent);
         check(saved && spec.attemptId === intent.attemptId && seal.attemptId === intent.attemptId, 'stale');
+        check(!saved.disposition, 'decision_pending');
         const facts = current(spec, seal, saved);
         const record = matchingRecord(spec, seal, saved.verification, saved.independent);
         check(record?.verdict === 'accepted' && record.validUntil > this.#ctx.services.clock.now(), 'review_required');

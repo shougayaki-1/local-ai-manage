@@ -11,6 +11,7 @@ export const nextAction: Record<NextStep, string> = {
   queue: '開発を依頼', configure: '実行設定を選ぶ', resume_project: '再開を検討', enable_project: '有効化を検討',
   progress: '進捗を確認', quota_wait: '利用枠を確認', auth_error: '認証状況を確認', reconcile: '終了状態を再照合',
   native_resume: '再開方法を確認', verify: '差分を確認・検証', handoff: '修正を依頼', approve: '内容を確認して承認',
+  review_held: '保留中', changes_requested: '修正依頼済み',
   publish: '合成Draft PRを確認', published: '作成結果を確認', blocked: '停止理由を確認', waiting: '待機理由を確認', done: '成果を確認',
 };
 export function nextReason(a: IssueAdvice, t: TaskStatus) {
@@ -25,6 +26,8 @@ export function nextReason(a: IssueAdvice, t: TaskStatus) {
     native_resume: '中断したセッションを再開できます。',
     verify: '保存された変更に検証結果がありません。',
     handoff: '検証に失敗しました。変更内容を確認して修正を依頼できます。',
+    review_held: '判断を保留しています。解除しても承認にはなりません。',
+    changes_requested: '修正依頼を記録しました。自動で修正は始まりません。',
     approve: '検証と合成の独立レビューが済み、あなたの承認を待っています。',
     publish: t.status === 'publishing' ? '作成結果が未確認です。再作成せず照合してください。' : '承認済みの差分から合成Draft PRを作成できます。',
     published: '合成Draft PRを作成済みです。マージはできません。',
@@ -80,9 +83,9 @@ export function reviewPath(s: RuntimeSnapshot, menu: ActionMenu, r: ReviewStatus
     { name: '独立レビュー', text: independent ? (independent.verdict === 'accepted' ? '合格（合成）' : '要修正')
       : a?.independent ? '再確認が必要' : failed ? '実施不可' : '未実施',
     tone: independent?.verdict === 'accepted' ? 'done' : independent || failed || a?.independent ? 'blocked' : 'pending' },
-    { name: '承認', text: valid ? '承認済み' : ready?.kind === 'approve' ? seen ? '承認可能' : '確認待ち'
+    { name: '承認', text: r.disposition === 'held' ? '保留中' : r.disposition === 'changes_requested' ? '修正依頼済み' : valid ? '承認済み' : ready?.kind === 'approve' ? seen ? '承認可能' : '確認待ち'
       : r.approval === 'stale' || r.approval === 'revoked' || r.approval === 'granted' ? '再承認が必要' : failed ? '承認不可' : '未実施',
-    tone: valid ? 'done' : ready?.kind === 'approve' ? 'now' : failed || r.approval === 'revoked' ? 'blocked' : 'pending' },
+    tone: r.disposition ? 'blocked' : valid ? 'done' : ready?.kind === 'approve' ? 'now' : failed || r.approval === 'revoked' ? 'blocked' : 'pending' },
     { name: '合成Draft PR', text: published ? '作成済み' : task?.status === 'publishing' ? '結果未確認'
       : ready?.kind === 'publish' ? '作成可能' : '未実施',
     tone: published ? 'done' : ready?.kind === 'publish' ? 'now' : 'pending' },

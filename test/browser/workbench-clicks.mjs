@@ -124,7 +124,14 @@ async function measure(key, legacy) {
         await navigate('レビュー');
         await open('レビュー一覧', '保存ボタンの文言');
       }
-      assert.match(await scope.locator('.saved-diff').innerText(), /\+保存/);
+      const raw = scope.locator('.saved-diff');
+      assert.match(await raw.textContent(), /\+保存/);
+      if (!legacy) {
+        assert.ok(await raw.isHidden(), 'review must work without opening code');
+        const brief = scope.getByRole('group', { name: '変更内容の解説' });
+        assert.match(await brief.innerText(), /「決定」から「保存」/);
+        assert.equal(await brief.locator('img').count(), 2);
+      }
       const check = scope.getByRole('checkbox', { name: 'この差分と検証結果を確認しました' });
       assert.ok(await button(scope, 'この差分を承認').isDisabled());
       await click(check, '差分と検証結果の確認');

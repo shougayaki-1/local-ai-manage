@@ -1,4 +1,4 @@
-import { actionPath, type ActionKind, type ActionMenu, type ActionOption, type ActionReason,
+import { actionPath, reviewDecisions, type ActionKind, type ActionMenu, type ActionOption, type ActionReason,
   type ActionRequest, type ActionResult } from '../../../src/v2/runtime-status/actions-contract.ts';
 import { decodeActionMenu, decodeActionResult } from '../../../src/v2/runtime-status/decode-actions.ts';
 import { maxSnapshotBytes } from '../../../src/v2/runtime-status/decode.ts';
@@ -6,6 +6,7 @@ import type { RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts
 import type { createFeed } from './feed.ts';
 import { appliedLabel, operationReason } from './operation-labels.ts';
 import { binding, choiceKey, planBatch, preflight, type BatchItem, type BatchView } from './batch.ts';
+import { checkedArticles, type CheckedArticle } from './review-materials.ts';
 import { blocked } from './validate-operations.ts';
 
 type Notice = { severity: 'success' | 'warning' | 'error'; message: string; subject?: string };
@@ -13,6 +14,7 @@ type Stage = 'hidden' | 'loading' | 'ready' | 'unavailable' | 'sending' | 'confi
 export type ControlView = {
   stage: Stage;
   menu?: ActionMenu;
+  articles?: ReadonlyMap<string, CheckedArticle>;
   notice?: Notice;
   batch?: BatchView;
   menuVersion: number;
@@ -37,7 +39,7 @@ async function json(response: Response): Promise<unknown> {
 }
 function fingerprint(s: RuntimeSnapshot) {
   // Expiry can invalidate choices on a new observation of the same commit.
-  return JSON.stringify([s.cursor, s.reviews.map(r => [r.approval, !!r.independent && r.independent.validUntil > s.observedAt]),
+  return JSON.stringify([s.cursor, s.reviews.map(r => [r.approval, r.disposition, r.brief, !!r.independent && r.independent.validUntil > s.observedAt]),
     ...[s.accounts, s.agents, s.quota].map(xs => xs.map(x => x.freshness))]);
 }
 
@@ -51,13 +53,13 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
   let state: ControlView = { stage: 'hidden', menuVersion };
   let menuRead: AbortController | undefined, submission: AbortController | undefined;
   let signature: string | undefined, csrf: string | undefined;
-  let receipt: { kind: ActionKind; cursor: string; subject: string } | undefined;
+  let receipt: { kind: ActionKind; cursor: string; subject: string; option: ActionOption } | undefined;
   let notice: Notice | undefined;
   let batch: BatchView | undefined;
   let run: { stop: boolean } | undefined;
   const listeners = new Set<() => void>();
-  function show(stage: Stage, menu?: ActionMenu) {
-    state = { stage, menu, notice: run ? undefined : notice, batch, menuVersion };
+  function show(stage: Stage, menu?: ActionMenu, articles = menu && state.menu === menu ? state.articles : undefined) {
+    state = { stage, menu, articles, notice: run ? undefined : notice, batch, menuVersion };
     for (const listener of listeners) listener();
   }
   function forgetMenu() {
@@ -96,10 +98,12 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
       if (!token || !/^[A-Za-z0-9_-]{43}$/.test(token)) return unavailable('forbidden');
       const menu = decodeActionMenu(await json(response), s);
       if (menuRead !== reader) return;
+      const articles = s.reviews.some(r => r.brief?.status === 'verified') ? await checkedArticles(s, menu) : undefined;
+      if (menuRead !== reader) return;
       if (reader.signal.aborted) return unavailable('busy');
       csrf = token;
       menuVersion++; // also invalidate consent on same-cursor grant or observation changes
-      show('ready', menu);
+      show('ready', menu, articles);
     } catch {
       if (menuRead === reader) unavailable('stale');
     } finally { clearTimeout(timer); }
@@ -122,19 +126,29 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
         s.revision === Number(revision) && s.cursor !== receipt.cursor) {
         return unavailable('storage_unknown');
       }
-      notice = { severity: 'success', message: appliedLabel[receipt.kind], subject: receipt.subject };
+      const { kind, option } = receipt;
+      if (reviewDecisions.some(k => k === kind)) {
+        const expected = kind === 'hold_review' ? 'held' : kind === 'request_changes' ? 'changes_requested' : null;
+        const bound = s.tasks.find(t => t.id === option.taskId && t.attempt?.id === option.attemptId);
+        const review = s.reviews.find(r => r.taskId === option.taskId);
+        if (!bound || !review || s.cursor !== receipt.cursor || review.disposition !== expected) {
+          receipt = undefined;
+          return unavailable('storage_unknown');
+        }
+      }
+      notice = { severity: 'success', message: appliedLabel[kind], subject: receipt.subject };
       receipt = undefined;
     }
     if (signature !== fingerprint(s)) void load(s);
   }
   function conclude(option: ActionOption, result: ActionResult, subject: string) {
     if (result.status === 'applied' && result.cursor) {
-      receipt = { kind: option.kind, cursor: result.cursor, subject };
+      receipt = { kind: option.kind, cursor: result.cursor, subject, option };
       return;
     }
     notice = {
       subject, severity: result.status === 'held' ? 'warning' : 'error',
-      message: (result.status === 'held' ? '保留：' : '操作できませんでした。') + operationReason[result.reason ?? 'storage_unknown'],
+      message: (result.status === 'held' ? '操作未確定：' : '操作できませんでした。') + operationReason[result.reason ?? 'storage_unknown'],
     };
   }
   async function submit(option: ActionOption): Promise<ActionResult | undefined> {

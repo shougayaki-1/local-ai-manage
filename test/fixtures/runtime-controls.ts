@@ -278,7 +278,8 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {},
       const intent = run.job.intent;
       const diff = run.seal && ledger.artifact(intent);
       if (!review?.diff || !diff || review.checkpointId !== diff.checkpointId) continue;
-      const complete: Reason = review.draftPrId ? 'already_complete' : paused;
+      const unlocked: Reason = review.draftPrId ? 'already_complete' : paused;
+      const complete: Reason = unlocked ?? (review.disposition ? 'decision_pending' : null);
       const verified: Reason = review.verification === 'passed' ? complete : 'verification_required';
       const reviewed: Reason = verified ?? (review.independent?.verdict === 'accepted'
         && review.independent.validUntil > frame.observedAt ? null : 'review_required');
@@ -290,7 +291,16 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {},
       offer('approve', reviewed ?? (needsDecision ? null : 'already_complete'),
         permit => desk.approve(cursor, intent, permit), null, diff);
       offer('publish', approved, permit => desk.publish(intent, permit), null, diff);
-      if (review.verification === 'failed') offer('handoff', complete,
+      if (!review.draftPrId && task.status !== 'publishing' && review.approval !== 'granted'
+        && review.independent && (review.verification === 'passed' || review.verification === 'failed')) {
+        const kindList = review.disposition === 'held' ? ['release_review'] as const
+          : review.disposition === 'changes_requested' ? ['withdraw_changes'] as const
+          : ['request_changes', 'hold_review'] as const;
+        const why: Reason = unlocked ?? (review.independent.validUntil <= frame.observedAt ? 'review_required' : null);
+        for (const kind of kindList) offer(kind, why, permit => desk.decide(cursor, intent, permit, kind), null, diff);
+      }
+      if (review.verification === 'failed') offer('handoff',
+        review.disposition === 'changes_requested' ? unlocked : complete,
         permit => resume(entry, run, true, cursor, permit), null, diff);
     }
   };

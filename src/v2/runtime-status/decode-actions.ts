@@ -1,5 +1,5 @@
 import {
-  actionKinds, actionReasons, previewDiffs, type ActionMenu, type ActionOption, type ActionResult, type ReviewDiff,
+  actionKinds, actionReasons, previewDiffs, reviewActions, reviewDecisions, type ActionMenu, type ActionOption, type ActionResult, type ReviewDiff,
 } from './actions-contract.ts';
 import type { RouteStatus, RuntimeSnapshot } from './contract.ts';
 import { cursorPattern, maxSnapshotBytes } from './decode.ts';
@@ -64,9 +64,20 @@ function checkOption(o: ActionOption, frame: RuntimeSnapshot) {
     check(o.route);
     checkRoute(o.route);
   } else check(o.route === null);
-  if (['verify', 'approve', 'publish', 'handoff'].includes(o.kind)) {
+  if (reviewActions.some(kind => kind === o.kind)) {
     exact(o.diff, 'base head digest body checkpointId');
     check(exactDiff(frame, o));
+    const review = frame.reviews.find(r => r.taskId === o.taskId)!;
+    if (o.available && review.disposition) {
+      check(review.disposition === 'held' ? o.kind === 'release_review'
+        : o.kind === 'withdraw_changes' || o.kind === 'handoff' && review.verification === 'failed');
+    }
+    if (o.available && reviewDecisions.some(kind => kind === o.kind)) {
+      check(review.independent && review.independent.validUntil > frame.observedAt && !review.draftPrId
+        && review.approval !== 'granted' && frame.tasks.find(t => t.id === review.taskId)?.status !== 'publishing');
+      check(o.kind === 'release_review' ? review.disposition === 'held'
+        : o.kind === 'withdraw_changes' ? review.disposition === 'changes_requested' : !review.disposition);
+    }
   } else check(o.diff === null);
 }
 

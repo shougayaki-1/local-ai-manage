@@ -4,7 +4,7 @@ import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
 import { inboxRows, nextAction, nextReason, type Select } from './decisions.ts';
 import { OperationPanel, useOperations } from './OperationPanel.tsx';
 import { controlLabel } from './operation-labels.ts';
-import { freshness, gateState, instant, short, state } from './presentation.ts';
+import { freshness, gateState, identity, instant, short, state } from './presentation.ts';
 
 type Decision = ReturnType<typeof inboxRows>[number];
 
@@ -18,7 +18,7 @@ function DecisionBody({ item, select }: { item: Decision; select: Select }) {
       <Typography component="h3">{issue?.title ?? item.heading}</Typography>
       <span>{item.label}</span>
     </div>
-    <Typography variant="body2">{nextReason(advice, task)}</Typography>
+    {detail.kind !== 'review' && <Typography variant="body2">{nextReason(advice, task)}</Typography>}
     {detail.kind === 'account' && account && <Stack spacing={1} sx={{ alignItems: "flex-start" }}>
       <Typography variant="body2">{account.alias ?? short(account.id)} · {freshness[account.freshness]} · 最終観測 {instant(account.observedAt)}</Typography>
       <Typography variant="body2" color="text.secondary">合成環境ではログインや認証情報の変更はできません。</Typography>
@@ -44,12 +44,19 @@ export function ActionInbox({ select }: { select: Select }) {
   if (s.readOnly) return null;
   const menu = operation.stage === 'ready' && !operation.batch?.running && operation.menu?.cursor === s.cursor
     ? operation.menu : undefined;
-  const rows = menu?.advice && inboxRows(s, menu);
+  const waiting = menu?.advice && inboxRows(s, menu);
+  const deferred = menu?.advice?.filter(a => a.next === 'review_held' || a.next === 'changes_requested') ?? [];
+  const rows = waiting && [...waiting, ...deferred.flatMap(advice => {
+    const task = s.tasks.find(t => t.id === advice.taskId);
+    if (!task) return [];
+    return [{ ...identity(s, task), task, advice, option: undefined, detail: { kind: 'review' as const, id: task.id } }];
+  })];
   const current = rows?.find(row => row.task.id === chosen) ?? rows?.[0];
   const body = current && <DecisionBody key={current.task.id} item={current} select={select} />;
   return <section aria-label="判断待ち" className="action-inbox" aria-busy={!menu}>
     <div className="section-heading">
-      <Typography component="h2">判断待ち {rows && <Chip size="small" color={rows.length ? 'warning' : 'default'} label={rows.length + '件'} />}</Typography>
+      <Typography component="h2">判断待ち {waiting && <Chip size="small" color={waiting.length ? 'warning' : 'default'} label={waiting.length + '件'} />}
+        {!!deferred.length && <Chip size="small" label={'保留・依頼済み ' + deferred.length + '件'} />}</Typography>
       <Typography variant="body2" color="text.secondary">Action Inbox</Typography>
     </div>
     {!rows ? <Typography variant="body2" color="text.secondary">

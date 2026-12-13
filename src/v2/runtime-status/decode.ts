@@ -1,3 +1,4 @@
+import { sameBriefTarget } from './brief-catalog.ts';
 import type { RuntimeSnapshot } from './contract.ts';
 
 export const maxSnapshotBytes = 512 * 1024;
@@ -59,11 +60,19 @@ const reviewFields = { taskId: id, checkpointId: optional(id), diff: optional(ob
   approvalExpiresAt: optional(integer), draftPrId: optional(id) };
 const plainReview = object(reviewFields);
 const hash = matches(/^[a-f0-9]{64}$/);
-const reviewed = object({ ...reviewFields, independent: object({
+const independentProof = object({
   source: one('synthetic-independent-v1'), verdict: one('accepted rejected'), checkpointId: id,
   base: hash, head: hash, digest: matches(/^sha256:[a-f0-9]{64}$/), verificationId: hash, validUntil: positive,
-}) });
-const review: Rule = value => plainReview(value) || reviewed(value);
+});
+const reviewed = object({ ...reviewFields, independent: independentProof });
+const checkedBrief = object({ status: one('verified'), id: one('title link action'), contentHash: hash,
+  verificationId: hash, validUntil: positive });
+const otherBrief = object({ status: one('not_generated unverified stale') });
+const extra = { brief: (value: unknown) => checkedBrief(value) || otherBrief(value),
+  disposition: optional(one('held changes_requested')) };
+const withBrief = object({ ...reviewFields, ...extra });
+const both = object({ ...reviewFields, ...extra, independent: independentProof });
+const review: Rule = value => plainReview(value) || reviewed(value) || withBrief(value) || both(value);
 const shape = object({ schemaVersion: value => value === 1, source: one('synthetic'), readOnly: flag, generation: id,
   revision: positive, cursor: matches(cursorPattern), observedAt: integer, paused: flag, projects: list(project),
   tasks: list(task), agents: list(agent), quota: list(quota), accounts: list(account), reviews: list(review) });
@@ -80,7 +89,7 @@ function assertScope(snapshot: RuntimeSnapshot) {
   assert(noDuplicates(projects.map(item => item.repositoryId)) && noDuplicates(reviews.map(item => item.taskId)));
   const allIssues = projects.flatMap(p => p.issues);
   assert(noDuplicates(allIssues.map(i => i.id)));
-  if (snapshot.readOnly) assert(allIssues.every(i => !i.plan) && reviews.every(r => !r.independent));
+  if (snapshot.readOnly) assert(allIssues.every(i => !i.plan) && reviews.every(r => !r.independent && !r.brief && r.disposition === undefined));
   const routes = [...allIssues.map(i => i.route), ...accounts.flatMap(a => a.routes),
     ...tasks.flatMap(t => [t.attempt?.route, t.attempt?.effectiveRoute])];
   for (const r of routes) {
@@ -97,7 +106,14 @@ function assertScope(snapshot: RuntimeSnapshot) {
       && t.attempt.session.progressEvents <= t.attempt.lastSequence);
   }
   for (const r of reviews) {
-    assert(tasks.some(t => t.id === r.taskId && t.checkpointId === r.checkpointId));
+    const boundTask = tasks.find(t => t.id === r.taskId && t.checkpointId === r.checkpointId);
+    assert(boundTask);
+    if (r.brief?.status === 'verified') {
+      const boundProject = projects.find(p => p.id === boundTask.projectId);
+      assert(boundProject && sameBriefTarget(boundProject, boundTask, r, observedAt));
+    }
+    if (r.disposition) assert(r.independent && !r.draftPrId && !r.approvalExpiresAt
+      && (r.approval === 'pending' || r.approval === 'unmeasured') && boundTask.status !== 'publishing');
     const independent = r.independent;
     if (independent) {
       assert(independent.checkpointId === r.checkpointId && r.diff && independent.base === r.diff.base
@@ -126,6 +142,7 @@ function sameRevision(previous: RuntimeSnapshot, next: RuntimeSnapshot) {
       && next.observedAt >= o.validUntil) o.freshness = 'stale';
   }
   for (const r of expected.reviews) {
+    if (r.brief?.status === 'verified' && next.observedAt >= r.brief.validUntil) r.brief = { status: 'stale' };
     if (r.approval === 'granted' && r.approvalExpiresAt !== null
       && next.observedAt >= r.approvalExpiresAt) r.approval = 'stale';
   }

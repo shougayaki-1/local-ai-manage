@@ -56,6 +56,8 @@ export function issueAdvice(frame: RuntimeSnapshot, actions: readonly ActionOpti
       if (attempt.stage === 'repair' && option('native_resume')?.reason === 'unsupported') return result('blocked', true);
       return choose('native_resume', 'native_resume', true);
     }
+    if (review?.disposition === 'held') return choose('release_review', 'review_held', false);
+    if (review?.disposition === 'changes_requested') return choose('withdraw_changes', 'changes_requested', false);
     if (review?.verification === 'failed') return choose('handoff', 'handoff', true);
     if (review?.verification === 'unmeasured') return choose('verify', 'verify', true);
     if (review?.verification === 'passed') {

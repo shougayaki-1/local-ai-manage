@@ -174,3 +174,40 @@
   .runtime .work-rows>li>.MuiCheckbox-root { align-self:start }
   .runtime .work-rows>li>.work-description { padding:7px 2px }
 }
+
+/* One human-readable decision surface for Inbox, comparison and dialog. */
+.review-brief { display:grid; gap:10px; font-size:.875rem; line-height:1.6; min-width:0; overflow-wrap:anywhere; container-type:inline-size }
+.review-brief :is(p, figure, dl, dd), .controls .brief-flow { margin:0 }
+.review-brief strong { font-weight:670 }
+.brief-head { display:flex; align-items:center; gap:3px 12px; flex-wrap:wrap; color:var(--mui-palette-text-secondary); font-size:.77rem }
+.brief-head strong { font-size:.82rem; color:var(--mui-palette-primary-main) }
+.brief-lead { display:grid; grid-template-columns:minmax(0,1fr) minmax(238px, 42%); gap:12px; align-items:center }
+.brief-lead strong { display:block; font-size:1.06rem; margin-bottom:3px; line-height:1.45; text-wrap:pretty }
+.brief-lead figure { display:grid; align-content:start; justify-items:center; gap:3px }
+.brief-lead figure>div { display:flex; align-items:center; justify-content:center; gap:6px }
+.brief-lead figure span { display:grid; gap:3px; font-weight:620; font-size:.78rem; text-align:center }
+.brief-lead figure b { margin-top:1.5em; font-size:1rem; color:var(--mui-palette-text-secondary) }
+.brief-lead figure img { display:block; width:100%; max-width:144px; height:auto; border:1px solid var(--mui-palette-divider); border-radius:10px }
+.brief-lead figcaption { font-size:.72rem; color:var(--mui-palette-text-secondary); text-align:center; text-wrap:balance }
+.brief-facts { display:grid; grid-template-columns:minmax(6.5em,max-content) minmax(0,1fr); align-items:baseline; gap:4px 14px }
+.brief-facts dt { font-weight:620; font-size:.81rem; color:var(--mui-palette-text-secondary) }
+.brief-decision { display:grid; gap:2px; background:var(--mui-palette-m3-surfaceContainerLow); border-radius:12px; padding:10px 14px }
+.brief-decision span { font-size:.83rem }
+.brief-decision[data-advice=revise] { color:var(--mui-palette-m3-onWarningContainer); background:var(--mui-palette-m3-warningContainer) }
+.brief-missing { gap:2px; padding:10px 14px; border-radius:12px; background:var(--mui-palette-m3-surfaceContainerLow) }
+.runtime-detail .review-evidence summary, .controls .review-evidence summary { cursor:pointer; width:fit-content; padding:4px 0; color:var(--mui-palette-primary-main); font-size:.84rem; font-weight:620 }
+.runtime-detail .review-evidence summary:focus-visible { outline:2px solid var(--mui-palette-primary-main); outline-offset:2px }
+.controls .review-evidence[open] { padding-bottom:10px; border-bottom:1px solid var(--mui-palette-divider) }
+.controls .review-evidence[open] summary { margin-bottom:8px }
+.controls .brief-flow { padding-top:10px }
+.controls .brief-flow figcaption { font-weight:650 }
+.controls .brief-flow ol { margin:6px 0 0; padding:0; list-style:none; display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.controls .brief-flow li { display:flex; align-items:center; gap:8px }
+.controls .brief-flow li+li::before { content:'→'; color:var(--mui-palette-text-secondary) }
+@container (max-width:555px) {
+  .brief-lead { grid-template-columns:minmax(0,1fr); gap:6px }
+  .brief-lead strong { font-size:.98rem }
+  .brief-facts { grid-template-columns:1fr; gap:0 }
+  .brief-facts dd+dt { margin-top:5px }
+  .brief-decision { padding:9px 11px }
+}

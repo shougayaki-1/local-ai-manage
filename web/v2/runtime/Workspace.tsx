@@ -276,7 +276,7 @@ function TaskDetail({ s, task: t, select }: { s: RuntimeSnapshot; task: TaskStat
       <Route s={s} route={a.route} title="予約時の設定値" />
     </> : <Typography variant="body2">まだ実行予約がありません。</Typography>}
     {s.reviews.some(r => r.taskId === t.id) &&
-      <Button onClick={() => select({ kind: 'review', id: t.id })}>検証結果と差分を確認</Button>}
+      <Button onClick={() => select({ kind: 'review', id: t.id })}>変更内容と検証結果を確認</Button>}
   </>;
 }
 function AccountDetail({ s, a }: { s: RuntimeSnapshot; a: AccountStatus }) {
@@ -295,16 +295,16 @@ function PoolDetail({ q }: { q: QuotaStatus }) {
     <Observed fact={q} />
   </>;
 }
-function ReviewDetail({ r, status }: { r: ReviewStatus; status: TaskStatus['status'] }) {
+function ReviewDetail({ r, status, readOnly }: { r: ReviewStatus; status: TaskStatus['status']; readOnly: boolean }) {
   return <>
     <Facts rows={[
       ['検証結果', verification[r.verification]], ['差分の承認', approval[r.approval]],
       ['承認の有効期限', instant(r.approvalExpiresAt, '未設定')],
       ['Checkpoint', r.checkpointId ?? 'なし'], ['合成Draft PR', draftLabels(status, r.draftPrId).detail],
     ]} />
-    <Typography component="h3">差分の識別情報</Typography>
+    <details open={readOnly} className="review-evidence"><summary>差分の識別情報</summary>
     {r.diff ? <Facts rows={[['比較元', r.diff.base], ['対象HEAD', r.diff.head], ['ダイジェスト', r.diff.digest]]} />
-      : <Typography variant="body2">差分は未確認です。</Typography>}
+      : <Typography variant="body2">差分は未確認です。</Typography>}</details>
   </>;
 }
 // Keep only identity in local state. Each open detail resolves again against
@@ -343,7 +343,7 @@ function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, 
   if (kind === 'review') {
     const r = s.reviews.find(r => r.taskId === id);
     const t = s.tasks.find(t => t.id === id);
-    if (r && t) return ['レビュー · ' + identity(s, t).label, <ReviewDetail r={r} status={t.status} />];
+    if (r && t) return ['レビュー · ' + identity(s, t).label, <ReviewDetail r={r} status={t.status} readOnly={s.readOnly} />];
   }
 }
 export function Workspace({ view, refresh, operator }: {

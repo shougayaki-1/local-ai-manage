@@ -1,4 +1,5 @@
 // Browser-safe wire contract. Never import the Controller implementation here.
+import type { BriefView, Disposition } from './brief-catalog.ts';
 import type { IndependentReview, Priority } from './actions-contract.ts';
 
 // All times are epoch milliseconds. Null is absence, never zero or "verified".
@@ -90,6 +91,8 @@ export type QuotaStatus = Observation & {
   retryAt: number | null;
 };
 export type ReviewStatus = {
+  brief?: BriefView;
+  disposition?: Disposition | null;
   independent?: IndependentReview;
   taskId: string;
   checkpointId: string | null;

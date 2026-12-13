@@ -7,6 +7,8 @@ import type { Policy } from '../scheduler/ports.ts';
 import type { Position } from '../scheduler/checkpoint.ts';
 import type { Window } from '../quota-manager/window.ts';
 import { operationFixture } from '../sqlite/database.ts';
+import { briefStatus, boundDecision } from './synthetic-brief.ts';
+import { sameBriefTarget } from './brief-catalog.ts';
 import { matchingRecord } from './synthetic-review.ts';
 import type { SavedReview } from './fixture-ledger.ts';
 import { acceptedSeal } from '../session-recovery/evidence.ts';
@@ -199,7 +201,22 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
       if (task.attempt.effectiveRoute) routes.push(task.attempt.effectiveRoute);
       const recorded = interactive && db.prepare('SELECT payload FROM review_facts WHERE attempt=? ORDER BY id DESC LIMIT 1')
         .get(execution.attempt.id);
-      const review = reviewView(execution, recorded ? JSON.parse(String(recorded.payload)) : null, now);
+      const saved: SavedReview | null = recorded ? JSON.parse(String(recorded.payload)) : null;
+      const review = reviewView(execution, saved, now);
+      if (review && interactive) {
+        const artifact = db.prepare('SELECT payload FROM review_assets WHERE attempt=?').get(execution.attempt.id);
+        const seal = acceptedSeal(execution);
+        const subject = saved && seal && { repositoryId: id, spec: execution.attempt.spec, seal,
+          verification: saved.verification, independent: saved.independent,
+          artifact: artifact ? JSON.parse(String(artifact.payload)) : null };
+        review.brief = subject ? briefStatus(subject, saved?.brief, now)
+          : { status: saved?.brief ? 'stale' : 'not_generated' };
+        if (review.brief.status === 'verified' && !sameBriefTarget(item, task, review, now)) {
+          review.brief = { status: 'stale' };
+        }
+        if (saved?.disposition) check(subject && !saved.approval && boundDecision(subject, saved.disposition, now), 'stale');
+        review.disposition = saved?.disposition?.state ?? null;
+      }
       if (review) reviews.push(review);
     }
     for (const queued of waiting) {
