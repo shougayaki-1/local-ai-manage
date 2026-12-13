@@ -9,9 +9,9 @@
 | Session/Checkpoint | `SessionRecovery`、Domain/Storeのexact owner・attempt・Session・checkpoint、同一世代のnative resumeとhandoffを分ける | 実際のセッション・証跡ファイルの所在と読み取り同意、保存とバックアップ。raw transcriptや認証を移行しない。別Accountや世代では再開不可 |
 | GitHub IssueとDraft | `publication/ports.ts`・outbox、安定publish key、外部を読み直して結果喪失を照合。Canaryはfake repo/Issue | GitHubのrepo識別と最小スコープ、取得の完全性、不完全ページ・Issue取得API中のPR行・権限失効、実リモートHEADとDraft receiptの本物の観測。実公開の許可は別 |
 | 外部副作用 | observerの独立した確認、GitHub応答喪失、永続証拠とGate receipt | 直接の応答だけで「完了」としない。操作IDと現在のremote対象の応答を本人が許可した読み取りで突合。unknownは自動再送しない。実副作用は接続していない |
-| DB初期化/移行 | v2 SQLite WAL、同じtransactionで予約・資源の照合、その後の2DB以上の独立照合。隔離復元の再現 | 実stateとのdomain/ledger/journal/archive同一世代、容量、読み取り対象、整合バックアップ、実import、停止とロールバックを本人の保守枠で別承認。SQLite本体の単純コピーはしない |
+| DB初期化/移行 | #36ではDomain・Gate・Quota・Journalを統合WAL（application_id 36001）に収め、同じtransactionで予約・資源を照合。別フォルダーへの復元演習は `scheduler/restore.ts` | standalone DBやGUI fixtureを実運用に転用しない。実stateの読み取り対象、整合バックアップ、外部保存の最新PositionとSHAの照合、実import、停止とロールバックは本人の保守枠で別承認。SQLite本体の単純コピーはしない |
 | 排他的な起動 | `execution-ownership/gate.ts` のrepo identity・Run・owner epochと許可済み操作者。独立終了・遅延報告の照合 | v1の実際の入口・手動起動・復帰・同一repoへの別経路を遮断できること。共通台帳のlive設定は今回未変更 |
-| #41旧Worker producer | v2のコミット済みsnapshot/SSE・非同期時刻・低速購読の境界はGUIとともに統合 | v1旧Workerのheartbeat/telemetry出力・writeの蓄積とは別の課題。実運用から精密な負荷測定を行っておらず、v2合成GUIを理由に解消扱いしない。旧経路を本番Canaryに使う前に飽和、エラー、応答喪失、永続結果の順序を隔離fixtureで反証する |
+| #41旧Worker producer | v2のコミット済みsnapshot/SSE・非同期時刻・低速購読の境界はGUIとともに統合 | 旧CareRecord collectorはfsync前に待ち枠を空けるため、進行中1と待ち1の繰り返しを止める公開順序が未検証。旧heartbeatは固定tickを順に積む。v1の非同期snapshotは読み取り開始前の時刻を使う。v2受入との混同を避け、旧経路は今回修正していない |
 
 ## 診断コードの役割
 
