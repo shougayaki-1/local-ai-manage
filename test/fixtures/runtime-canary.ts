@@ -48,7 +48,7 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
       const work = manifests.flatMap(m => m.items).find(w => w.spec.attemptId === channel.intent.attemptId);
       check(work && key === work.seal.id && channel.intent.repositoryId === work.slot.repositoryId
         && channel.intent.taskId === work.row.task.id, 'evidence_required');
-      return { ...channel, checkpoint: structuredClone(work.seal) };
+      return { ...channel, checkpoint: processes.material(work, channel.intent).seal };
     } },
   }, [], (kind, intent) => {
     // There is no stop or launch API on the Agent. Automatic settlement can
@@ -76,7 +76,7 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
 
   async function retain(work: CanaryWork, intent: LaunchIntent) {
     const task = display.read(scope).tasks.find(t => t.id === work.row.task.id);
-    const { seal, body } = work;
+    const { seal, body } = processes.material(work, intent);
     if (task?.attempt?.id !== intent.attemptId || task.checkpointId !== seal.id
       || task.attempt.status !== 'succeeded' || !task.attempt.gateConfirmed
       || task.attempt.pendingReports || task.attempt.reservation !== 'released') return false;

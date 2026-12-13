@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough, Writable } from 'node:stream';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { CodexAdapter, type CodexHost, type Invocation } from '../../src/v2/codex/adapter.ts';
@@ -14,7 +14,22 @@ import type { ProcessHost, ProcessIdentity, Reconciler } from '../../src/v2/supe
 import type { Sources } from './control-projects.ts';
 import type { CanaryWork } from './canary-projects.ts';
 
-export type WorkerFaults = { abnormalExit?: boolean; holdProof?: boolean; lostAck?: boolean };
+export type WorkerFaults = { abnormalExit?: boolean; holdProof?: boolean; lostAck?: boolean; wrongBytes?: boolean };
+
+// Build the diff from an isolated one-file edit at execution time. The
+// pre-authorized catalog is an independent oracle, not the source of bytes.
+// A completed turn, even from the approved route, cannot supply its own seal.
+function edit(work: CanaryWork, wrongBytes: boolean) {
+  const [name, before, intended] = work.followUp || work.slot.ordinal === 18
+    ? ['action.txt', '決定', '保存'] : work.slot.ordinal === 7 ? ['link.txt', 'もどる', '戻るる'] : ['title.txt', 'メモ', 'メモ一覧'];
+  const after = wrongBytes ? '不一致' : intended;
+  const body = ['diff --git a/' + name + ' b/' + name, '--- a/' + name, '+++ b/' + name, '@@ -1 +1 @@',
+    '-' + before, '+' + after, ''].join('\n');
+  const sha = (input: string) => createHash('sha256').update(input).digest('hex');
+  const diff = { base: sha(before + '\n'), head: sha(after + '\n'), digest: 'sha256:' + sha(body) };
+  return { body, diff };
+}
+
 const frozen = ['-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"',
   '-c', 'approval_policy="never"', '-c', 'sandbox_workspace_write.network_access=false',
   '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
@@ -133,7 +148,8 @@ async function openCode(work: CanaryWork, intent: LaunchIntent, input: StartInpu
   return agent.start(spec, intent, input);
 }
 
-type Process = { intent: LaunchIntent; identity: ProcessIdentity; stopped: boolean; calls: string[] };
+type Process = { intent: LaunchIntent; identity: ProcessIdentity; stopped: boolean; calls: string[];
+  output?: ReturnType<typeof edit> };
 export function isolatedWorkers(source: Sources, resolve: (spec: RunSpec) => CanaryWork,
   ledger: () => FixtureLedger, faults: WorkerFaults, permit: () => void) {
   const processes = new Map<string, Process>();
@@ -184,7 +200,11 @@ export function isolatedWorkers(source: Sources, resolve: (spec: RunSpec) => Can
           } catch (error) { wire.close(); throw error; }
         };
         const run = await connect();
-        void run.completion.then(() => finish(abnormal ? 1 : 0), () => finish(1));
+        void run.completion.then(event => {
+          if (!abnormal && event?.outcome.kind === 'candidate' && event.attemptId === intent.attemptId
+            && event.outcome.checkpointId === seal.id) proc.output = edit(work, !!faults.wrongBytes);
+          finish(abnormal ? 1 : 0);
+        }, () => finish(1));
         return { run, effectiveRoute: spec.route };
       });
       void acknowledged.catch(() => finish(1));
@@ -206,7 +226,16 @@ export function isolatedWorkers(source: Sources, resolve: (spec: RunSpec) => Can
         ? 'terminated_and_reconciled' : 'unknown';
     },
   };
-  return { host, external, trace: () => Array.from(processes.values(), p => ({
+  function material(work: CanaryWork, intent: LaunchIntent) {
+    const proc = processes.get(intent.attemptId);
+    const output = proc?.output;
+    check(output && proc.stopped && equal(proc.intent, intent) && work.spec.attemptId === intent.attemptId
+      && work.slot.repositoryId === intent.repositoryId && work.row.task.id === intent.taskId
+      && work.spec.diff.base === output.diff.base && equal(output.diff, work.seal.diff)
+      && work.seal.artifactDigest === output.diff.digest && output.body === work.body, 'evidence_required');
+    return { body: output.body, seal: structuredClone(work.seal) };
+  }
+  return { host, external, material, trace: () => Array.from(processes.values(), p => ({
     repositoryId: p.intent.repositoryId, attempt: p.intent.attemptId, stopped: p.stopped, calls: [...p.calls],
   })) };
 }
