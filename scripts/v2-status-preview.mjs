@@ -4,18 +4,22 @@ import { openStatusServer } from '../src/v2/runtime-status/server.ts';
 import { scenario } from '../test/fixtures/runtime-status.ts';
 
 const [option, webRoot, ...extra] = process.argv.slice(2);
-if (option !== '--web' || !webRoot || extra.length || !statSync(join(webRoot, 'index.html')).isFile()) {
-  throw new Error('Build the trusted GUI first, then run with --web dist/runtime');
+const operations = extra.length === 1 && extra[0] === '--operations';
+if (option !== '--web' || !webRoot || (extra.length && !operations) || !statSync(join(webRoot, 'index.html')).isFile()) {
+  throw new Error('Build the trusted GUI first, then run with --web dist/runtime [--operations]');
 }
-const fixture = await scenario();
+const fixture = operations ? await (await import('../test/fixtures/runtime-controls.ts')).controlScenario() : await scenario();
 let local;
 try {
-  local = await openStatusServer({ display: fixture.display, scope: fixture.scope, webRoot });
+  local = await openStatusServer({ display: fixture.display, scope: fixture.scope, webRoot,
+    ...(operations ? { actions: fixture.actions, capabilities: fixture.capabilities } : {}) });
 } catch {
   await fixture.close();
   throw new Error('Unable to start the isolated preview');
 }
-const timer = setInterval(() => {
+// Read-only mode needs a changing sample. In operation mode the operator's
+// committed commands drive SSE; a synthetic timer must not invalidate choices.
+const timer = operations ? undefined : setInterval(() => {
   try { fixture.sample(); }
   catch { void stop(1); }
 }, 3000);

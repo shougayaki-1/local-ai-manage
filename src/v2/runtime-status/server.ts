@@ -2,6 +2,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, lstatSync, realpathSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join } from 'node:path';
+import { actionPath, type ActionKind, type ActionPort } from './actions-contract.ts';
+import { actionLane } from './action-http.ts';
 import { statusPaths, type RuntimeSnapshot } from './contract.ts';
 import { decodeSnapshot } from './decode.ts';
 import type { Scope } from './projection.ts';
@@ -11,6 +13,9 @@ import { StatusStream } from './stream.ts';
 export type StatusOptions = {
   display: Pick<RuntimeStatus, 'read' | 'publicStatus' | 'continuous'>;
   scope: Scope;
+  /** Both are opt-in and must come from the isolated synthetic controller. */
+  actions?: ActionPort;
+  capabilities?: readonly ActionKind[];
   webRoot?: string;
   intervalMs?: number;
   ttlMs?: number;
@@ -64,19 +69,27 @@ function asset(root: string | undefined, path: string, response: ServerResponse)
 }
 
 /**
- * A single-use local synthetic reader. No default start, public listen
- * address, disk-backed credentials, browser command endpoints or CORS.
+ * Single-use synthetic loopback preview. Read-only unless an explicit
+ * controller and grants are supplied. No disk-backed credentials or CORS.
  */
 export async function openStatusServer(options: StatusOptions) {
   const { display, intervalMs = 2000, ttlMs = 1_800_000 } = options;
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 3_600_000
     || !Number.isSafeInteger(intervalMs) || intervalMs < 1 || intervalMs > 5000) throw new Error('preview_interval');
-  const scope = structuredClone(options.scope);
+  const scope = Object.freeze({ projects: Object.freeze([...options.scope.projects]),
+    accounts: Object.freeze([...options.scope.accounts]) });
+  if (Boolean(options.actions) !== Boolean(options.capabilities)) throw new Error('preview_capabilities');
+  const csrf = token();
+  const lane = options.actions && options.capabilities
+    ? actionLane(options.actions, scope, options.capabilities, read, csrf) : undefined;
   const root = options.webRoot ? realpathSync(options.webRoot) : undefined;
   const viewers = new Set<StatusStream>();
   let previous: RuntimeSnapshot | undefined;
   function read() {
-    const frame = decodeSnapshot(display.read(scope), previous);
+    const data = display.read(scope);
+    const frame = decodeSnapshot(!lane?.enabled && data.readOnly === false ? { ...data, readOnly: true } : data, previous);
+    if (frame.projects.some(p => !scope.projects.includes(p.id))
+      || frame.accounts.some(a => !scope.accounts.includes(a.id))) throw new Error('preview_scope');
     previous = frame;
     return frame;
   }
@@ -124,17 +137,32 @@ export async function openStatusServer(options: StatusOptions) {
     tick();
   }
 
-  const server = createServer({ maxHeaderSize: 8192, requestTimeout: 10_000, headersTimeout: 5000 }, (req, res) => {
+  const server = createServer({
+    maxHeaderSize: 8192, requestTimeout: 10_000, headersTimeout: 5000, connectionsCheckingInterval: 1000,
+  }, (req, res) => {
     headers(res);
-    const fail = (status: number) => res.writeHead(status).end();
+    const fail = (status: number) => {
+      if (!req.complete) res.shouldKeepAlive = false;
+      return res.writeHead(status).end();
+    };
     const path = req.url ?? '';
     const h = req.headers;
-    if (!host || h.host !== host || req.socket.remoteAddress !== '127.0.0.1' || h.forwarded !== undefined
+    if (!host || req.headersDistinct.host?.length !== 1 || h.host !== host || req.socket.remoteAddress !== '127.0.0.1' || h.forwarded !== undefined
       || Object.keys(h).some(key => key.startsWith('x-forwarded-'))
       || h.origin !== undefined && h.origin !== origin || h.authorization !== undefined) return fail(403);
     if (!path.startsWith('/') || /[?#%\\]/.test(path)
-      || h['transfer-encoding'] !== undefined || (h['content-length'] ?? '0') !== '0') return fail(400);
+      || h['transfer-encoding'] !== undefined || ((h['content-length'] ?? '0') !== '0'
+        && !(lane && path === actionPath && req.method === 'POST'))) return fail(400);
     try {
+      if (lane && path === actionPath) {
+        if (!authorized(req)) return fail(401);
+        if (h['sec-fetch-site'] !== 'same-origin') return fail(403);
+        if (req.method === 'POST') {
+          const key = h['x-preview-csrf'];
+          if (h.origin !== origin || typeof key !== 'string' || !same(key, csrf)) return fail(403);
+        } else if (req.method !== 'GET') return fail(405);
+        return lane.serve(req, res, () => authorized(req));
+      }
       if (path === '/api/v2/bootstrap') {
         if (req.method !== 'POST') return fail(405);
         const key = h['x-preview-csrf'];
@@ -187,5 +215,6 @@ export async function openStatusServer(options: StatusOptions) {
       const done = new Promise<void>(resolve => server.close(() => resolve()));
       server.closeAllConnections();
       await done;
+      await lane?.drain();
     } };
 }
