@@ -1,6 +1,7 @@
+import { fixturePath } from './fixtures/fixture-path.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, mkdir, writeFile, readFile, rm, stat, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, realpath, mkdir, writeFile, readFile, rm, stat, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Controller } from '../src/controller.ts';
@@ -50,7 +51,7 @@ test('worker lock, unavailable state, missing confirmation, changed plan and wro
  await assert.rejects(readFile(join(f.source,'recovery.lock')),{code:'ENOENT'});await assert.rejects(stat(f.replacement),{code:'ENOENT'});
 });
 test('private paths, file permissions, symlinks, existing destination and overlap fail closed',async t=>{
- const f=await fixture(t);const original=await recoveryPlan(f.registry,f.source,f.replacement);await approve(f);await rm(f.attestationPath);await writeFile(f.attestationPath,JSON.stringify(attestation(original)),{mode:0o644});await assert.rejects(reconcileOffline(f),/file_unsafe/);
+ const f=await fixture(t);const original=await recoveryPlan(f.registry,f.source,f.replacement);await approve(f);await rm(f.attestationPath);await writeFile(f.attestationPath,JSON.stringify(attestation(original)),{mode:0o600});await chmod(f.attestationPath,0o644);assert.equal((await stat(f.attestationPath)).mode&0o777,0o644);await assert.rejects(reconcileOffline(f),/file_unsafe/);
  await rm(f.attestationPath);await symlink(join(f.source,'handoff.json'),f.attestationPath);await assert.rejects(reconcileOffline(f),/file_unsafe/);
  await assert.rejects(recoveryPlan(f.registry,f.source,join(f.worker,'nested')),/directory_unsafe/);await assert.rejects(recoveryPlan(f.registry,f.source,f.root),/directory_unsafe/);
  await mkdir(f.replacement);await assert.rejects(recoveryPlan(f.registry,f.source,f.replacement),/replacement_exists/);
@@ -78,7 +79,7 @@ test('CLI recovery plan is offline and rejects mixed execution flags before touc
  const {execFileSync}=await import('node:child_process');const f=await fixture(t);const clone=f.registry.repositories[0]!.clonePath;
  execFileSync('git',['init',clone],{stdio:'ignore'});execFileSync('git',['-C',clone,'remote','add','origin','https://github.com/test/repo.git'],{stdio:'ignore'});
  const config=join(f.root,'registry.json');await writeFile(config,JSON.stringify(f.registry),{mode:0o600});
- const args=['--experimental-strip-types',new URL('../src/cli.ts',import.meta.url).pathname,'--registry',config,'--controller-state',f.source,'--recovery-plan',f.replacement];
+ const args=['--experimental-strip-types',fixturePath('../src/cli.ts',import.meta.url),'--registry',config,'--controller-state',f.source,'--recovery-plan',f.replacement];
  const output=execFileSync(process.execPath,args,{encoding:'utf8'});const plan=JSON.parse(output);assert.equal(plan.status,'ready-for-attestation');assert.equal(plan.oldControllerLock,true);
  for(const canary of ['TOKEN_CANARY','PRIVATE_SESSION','PHI_TEXT'])assert.ok(!output.includes(canary));
  assert.throws(()=>execFileSync(process.execPath,[...args,'--execute','--github'],{stdio:'pipe'}));await assert.rejects(readFile(join(f.source,'recovery.lock')),{code:'ENOENT'});
@@ -127,7 +128,7 @@ test('replay can provision a not-yet-created destination; legacy marker without 
 
 test('resume CLI prints a private-safe plan and completes only with offline renewed approval',async t=>{
  const {execFileSync}=await import('node:child_process');const f=await fixture(t);const clone=f.registry.repositories[0]!.clonePath;execFileSync('git',['init',clone],{stdio:'ignore'});execFileSync('git',['-C',clone,'remote','add','origin','https://github.com/test/repo.git'],{stdio:'ignore'});const config=join(f.root,'registry.json');await writeFile(config,JSON.stringify(f.registry),{mode:0o600});await interruptRotation(f);
- const base=['--experimental-strip-types',new URL('../src/cli.ts',import.meta.url).pathname,'--registry',config,'--controller-state',f.source];const output=execFileSync(process.execPath,[...base,'--recovery-resume-plan',f.replacement],{encoding:'utf8'});assert.equal(JSON.parse(output).status,'ready-for-attestation');for(const canary of ['PRIVATE_SESSION','PHI_TEXT','TOKEN_CANARY'])assert.ok(!output.includes(canary));
+ const base=['--experimental-strip-types',fixturePath('../src/cli.ts',import.meta.url),'--registry',config,'--controller-state',f.source];const output=execFileSync(process.execPath,[...base,'--recovery-resume-plan',f.replacement],{encoding:'utf8'});assert.equal(JSON.parse(output).status,'ready-for-attestation');for(const canary of ['PRIVATE_SESSION','PHI_TEXT','TOKEN_CANARY'])assert.ok(!output.includes(canary));
  assert.throws(()=>execFileSync(process.execPath,[...base,'--resume-recovery',f.replacement,'--attestation',f.attestationPath,'--github'],{stdio:'pipe'}));await approveResume(f);const result=JSON.parse(execFileSync(process.execPath,[...base,'--resume-recovery',f.replacement,'--attestation',f.attestationPath],{encoding:'utf8'}));assert.equal(result.alreadyCompleted,false);assert.equal(result.dispatchPaused,true);
  const repeated=await resumeRecoveryOffline(f);assert.equal(repeated.alreadyCompleted,true);assert.equal(repeated.dispatchPaused,null);
 });

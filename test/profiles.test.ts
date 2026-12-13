@@ -1,3 +1,4 @@
+import { fixturePath } from './fixtures/fixture-path.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, realpath, mkdir, writeFile, rm, readFile } from 'node:fs/promises';
@@ -15,7 +16,7 @@ async function fixture(t:test.TestContext){const root=await realpath(await mkdte
 test('reviewed profile catalogue matches engine ids, is offline, and cannot inject commands',async()=>{
  const engine=await import(new URL('../engine/care-record/profiles.mjs',import.meta.url).href);assert.deepEqual(reviewedProfiles.map(v=>v.id),engine.profileIds);
  for(const value of ['arbitrary','../engine/evil.mjs',{},['care-record-v1']])assert.equal(isWorkerProfile(value),false);
- const cli=execFileSync(process.execPath,['--experimental-strip-types',new URL('../src/cli.ts',import.meta.url).pathname,'--profiles'],{encoding:'utf8'});assert.deepEqual(JSON.parse(cli),reviewedProfiles);
+ const cli=execFileSync(process.execPath,['--experimental-strip-types',fixturePath('../src/cli.ts',import.meta.url),'--profiles'],{encoding:'utf8'});assert.deepEqual(JSON.parse(cli),reviewedProfiles);
 });
 test('handoff and scheduler preserve selected profile across the single execution slot',async t=>{
  const f=await fixture(t);const document={version:1,registryFingerprint:registryFingerprint(f.registry),standaloneStopped:true,scope:'all-registered-workers',repositories:[{repositoryId:'test--manager',profile:'local-ai-manage-v1'}]};const handoffs=parseHandoff(document,f.registry);assert.equal(handoffs[0]?.profile,'local-ai-manage-v1');assert.throws(()=>parseHandoff({...document,repositories:[{repositoryId:'test--manager',profile:'arbitrary'}]},f.registry));

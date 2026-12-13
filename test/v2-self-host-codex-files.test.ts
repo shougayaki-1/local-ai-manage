@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -19,8 +19,9 @@ test('Codex pin checks actual bytes, execute bit and canonical private home with
   verifyHome(home);
   assert.throws(() => verifyBinary(binary, pin.toUpperCase()), /binary_unverified/);
   assert.throws(() => verifyBinary(home, pin), /binary_unverified/);
-  for (const mode of [0o600, 0o722, 0o4700]) {
+  for (const mode of [0o600, 0o722]) {
     chmodSync(binary, mode);
+    assert.equal(statSync(binary).mode & 0o7777, mode);
     assert.throws(() => verifyBinary(binary, pin), /binary_unverified/);
   }
   chmodSync(binary, 0o700);
@@ -38,4 +39,16 @@ test('Codex pin checks actual bytes, execute bit and canonical private home with
   const args = codexAppServerArguments();
   args.pop();
   assert.notDeepEqual(args, codexAppServerArguments());
+});
+
+test('Codex pin rejects a setuid fixture when the filesystem retains its mode', t => {
+  const dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'self-host-mode-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const binary = join(dir, 'fixture');
+  writeFileSync(binary, 'fixture', { mode: 0o700 });
+  const pin = 'sha256:' + createHash('sha256').update('fixture').digest('hex');
+  verifyBinary(binary, pin);
+  chmodSync(binary, 0o4700);
+  assert.equal(statSync(binary).mode & 0o7777, 0o4700, 'setuid fixture unavailable');
+  assert.throws(() => verifyBinary(binary, pin), /binary_unverified/);
 });
