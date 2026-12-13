@@ -1,4 +1,6 @@
 // Browser-safe wire contract. Never import the Controller implementation here.
+import type { IndependentReview, Priority } from './actions-contract.ts';
+
 // All times are epoch milliseconds. Null is absence, never zero or "verified".
 export type Freshness = 'current' | 'unmeasured' | 'unknown' | 'stale' | 'unavailable' | 'reconciling';
 export type Observation = {
@@ -15,6 +17,8 @@ export type RouteStatus = {
   poolIds: string[];
 };
 export type IssueStatus = {
+  /** Only for an interactive fixture, from the committed catalog, never browser input. */
+  plan?: { priority: Priority; routeSource: 'project' | 'issue' };
   id: string;
   number: number | null;
   title: string | null;
@@ -86,6 +90,7 @@ export type QuotaStatus = Observation & {
   retryAt: number | null;
 };
 export type ReviewStatus = {
+  independent?: IndependentReview;
   taskId: string;
   checkpointId: string | null;
   diff: { base: string; head: string; digest: string } | null;
