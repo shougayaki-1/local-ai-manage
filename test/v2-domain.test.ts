@@ -1367,3 +1367,129 @@ test('SQLite holds the Gate until pending evidence for the exact run is durably 
     } finally { store.close(); }
   }
 });
+
+async function inboxAttempt(t: Parameters<typeof temporaryDb>[0]) {
+  const path = temporaryDb(t);
+  const store = new SQLiteExecutionStore(path);
+  t.after(() => store.close());
+  const checks = fixtureChecks();
+  const gate = new OwnershipGate(store.ledger, checks.checks);
+  const { audit } = conformanceFixture;
+  const repo = storeIntent.repositoryId;
+  const current = { engine: storeIntent.engine, epoch: storeIntent.ownerEpoch };
+  const deps = { store, gate, withAdmission: admissionFor(path), repositoryIdFor: () => repo, dispatchFacts: () => facts };
+  store.ledger.initialize(repo, current);
+  gateValue(gate.resume(repo, current));
+  const intent = { ...storeIntent, gateRunId: gateValue(gate.reserve(repo, current)) };
+  await store.commit(0, { revision: 1, execution: reserved() }, audit);
+  await store.registerLaunchIntent(intent, 1, audit);
+  gateValue(gate.bindV2Launch(intent));
+  await store.commit(1, { revision: 2, execution: beginLaunch(reserved(), facts, intent) }, audit);
+  gateValue(await gate.releaseV2ForLaunch(intent, store, 2, () => facts, { kind: 'fresh', prompt: 'fixture' }));
+  checks.observe({ ...clear, settledRunId: intent.gateRunId });
+  const progress = { ...header, kind: 'progress', messageRef: 'ref' } as const;
+  const observation = { ...header, kind: 'quota', sequence: 2, observation: { ...quota, observedAt: 104 } } as const;
+  const message = { launch: { ...launch, launchIntent: intent }, exit: { ...exit, launchIntent: intent },
+    events: [progress, observation], completion: { ...candidate, sequence: 3, occurredAt: 105 }, checkpoint, observedAt: 109 };
+  async function apply(key: string, evidence: Parameters<typeof store.receive>[0]['evidence']) {
+    store.receive({ id: key, intent, evidence });
+    return reconcileOwnedLaunch(deps, intent, evidence, audit);
+  }
+  const settle = () => settleOwnedLaunch(deps, intent, audit);
+  const reserve = () => gate.reserve(repo, current);
+  const hold = async () => {
+    const before = store.verify();
+    assert.throws(() => store.processed('invalid'), /unrecorded_evidence/);
+    assert.equal((await settle()).ok, false);
+    assert.equal(store.ledger.cleared(repo, intent.gateRunId), null);
+    assert.equal((await store.readAttempt(intent))?.gateRelease, 'pending');
+    assert.equal(reserve().ok, false);
+    assert.deepEqual(store.verify(), before);
+    const restored = new SQLiteExecutionStore(temporaryDb(t));
+    try {
+      restored.importSnapshot(before);
+      restored.importSnapshot(before);
+      assert.deepEqual(restored.pending(), store.pending());
+      assert.throws(() => restored.processed('invalid'), /unrecorded_evidence/);
+      assert.deepEqual(restored.verify(), before);
+      const forged = structuredClone(before);
+      forged.entries.push({ change: { kind: 'processed', id: 'invalid' }, append: [] });
+      assert.throws(() => restored.importSnapshot(forged), /unrecorded_evidence/);
+      assert.deepEqual(restored.verify(), before);
+    } finally { restored.close(); }
+  };
+  return { store, gate, repo, intent, apply, message, settle, reserve, hold };
+}
+
+for (const wrong of ['event clock', 'quota clock', 'completion clock', 'completion in events', 'event in completion'] as const) {
+  test('SQLite refuses an unreplayable duplicate in the Inbox: ' + wrong, async t => {
+    const { apply, message, hold } = await inboxAttempt(t);
+    await apply('good', message);
+    const invalid = {
+      'event clock': { ...message, observedAt: 100 },
+      'quota clock': { ...message, observedAt: 103 },
+      'completion clock': { ...message, observedAt: 104 },
+      'completion in events': { ...message, completion: null, events: [...message.events, message.completion as never] },
+      'event in completion': { ...message, completion: message.events[0] as never },
+    }[wrong];
+    await assert.rejects(apply('invalid', invalid), /event_timestamp|quota_binding|event_kind/);
+    await hold();
+  });
+}
+
+for (const wrong of ['id', 'attempt', 'unsealed', 'unrelated'] as const) {
+  test('SQLite does not acknowledge a retained but unaccepted seal: ' + wrong, async t => {
+    const { store, apply, message, hold } = await inboxAttempt(t);
+    const invalid = {
+      id: { ...checkpoint, id: id<'checkpoint'>(783) },
+      attempt: { ...checkpoint, attemptId: id<'attempt'>(784) },
+      unsealed: { ...checkpoint, status: 'invalid' as never },
+      unrelated: { ...checkpoint, scope: { ...scope, projectId: id<'project'>(785) } },
+    }[wrong];
+    const pending = await apply('invalid', { ...message, checkpoint: invalid });
+    assert.equal(pending.reservation.status, 'reconciling');
+    assert.throws(() => store.processed('invalid'), /unrecorded_evidence/);
+    if (wrong === 'id') {
+      assert.equal((await apply('good', message)).reservation.status, 'released');
+    } else {
+      // The existing permanent identity rule still forbids rebinding the same ID.
+      await assert.rejects(apply('good', message), /checkpoint_binding/);
+    }
+    await hold();
+  });
+}
+
+test('SQLite accepts split deliveries, later clocks and exact seals even after a late conflict', async t => {
+  const { store, gate, repo, apply, message, settle, reserve } = await inboxAttempt(t);
+  const { checkpoint: seal, ...completion } = message;
+  await apply('completion', { ...completion, exit: null });
+  store.processed('completion');
+  await apply('candidate', { ...completion, checkpoint: seal, exit: null });
+  assert.throws(() => store.processed('candidate'), /unrecorded_evidence/);
+  await apply('exit', message);
+  await apply('retry', { ...message, observedAt: 113 });
+  assert.throws(() => store.processed('candidate'), /missing_gate_receipt/);
+  gateValue(await settle());
+  for (const key of ['candidate', 'exit', 'retry']) store.processed(key);
+  assert.deepEqual(store.pending(), []);
+  assert.equal((await apply('late', { ...completion, completion: complete({ kind: 'interrupted' }, 3) })).evidenceConflict, true);
+  await apply('original', message);
+  store.processed('late');
+  store.processed('original');
+  assert.deepEqual(store.pending(), []);
+  assert.ok(gateValue(gate.status(repo)).reviewRequired);
+  assert.equal(reserve().ok, false);
+  store.verify();
+});
+
+test('SQLite replays complete evidence with a later valid clock through the next reservation', async t => {
+  const { store, apply, message, settle, reserve } = await inboxAttempt(t);
+  await apply('first', message);
+  await apply('retry', { ...message, observedAt: 113 });
+  gateValue(await settle());
+  store.processed('first');
+  store.processed('retry');
+  assert.deepEqual(store.pending(), []);
+  gateValue(reserve());
+  store.verify();
+});

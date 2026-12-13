@@ -54,6 +54,15 @@ snapshot() は単一の読取 transaction 内で全表の再構築に必要な�
 * #32 は正確な LaunchIntent に一回起動と遅延起動の不可逆な取消、boot・process tree・外部結果の証明を束縛する。Supervisor 側の journal を先に永続化し、Domain 登録済みの意図ごとに receive({ id, intent, evidence }) へ転送する。pending() を両世代の起動前に確認する。欠番や不正バッチは送信側で保持・分割して再提出する。Gate の保留、Domain 証跡と必要な解放確認を再読取してから processed(id) を呼ぶ。途中停止なら同じ ID で再開する。inbox は OS 起動許可を発行しない。Gate 枠の解放に先立ち、同一 Run の未処理報告がすべて Domain に保存済みかを確認する。最終報告自体は未処理のままでよい。processed は報告内容と、通常解放なら Domain の confirmed を要求する。不正な報告は自動破棄しない。#32 と接続する際には不正バッチの隔離・手動解決、送信側 journal と SQLite の再送、spawn 前後・子孫残存の障害試験が残る。
 * Domain 解放、Gate の枠解放と receipt、Domain の confirmed は別々に commit する。bind 前は登録済み両予約と取消証跡、独立した Gate 観測が必要。receipt のみ確定した場合は settleOwnedLaunch を再実行する。矛盾時は起動停止を維持し、解放後は Pause と手動照合を先に記録する。過去の claim や receipt を使った再起動、自動解除は行わない。
 
+### Inbox の受信と Domain 反映を区別する
+
+`receive` は報告の保全であり、内容が Domain に適用されたことを保証しない。fa24a28 では同じイベントが既に存在すると、発生前の観測時刻や events と completion の入れ違いを含む別の配信まで処理済みにできた。また、解放に失敗した settle に残る Checkpoint も採用済みと判定していた。その結果、無効な報告が残ったまま Gate を解放し、次の予約へ進めた。
+
+* `assertRecorded` は Gate 解放直前・processed・履歴再生で共通。正確な LaunchIntent と起動・終了報告を照合し、イベントと完了を配信ごとの observedAt で既存の純粋な Domain Reducer に再提示する。同じ実行を**無変更で返す**ものだけが反映済み。イベント発生後でも quota の観測前なら拒否する。新しい ID の正当な後着、矛盾として既に保全された同一内容は再送できる。この検査では Domain に書き込まない。
+* 完了イベント単独と Checkpoint 付き配信を分ける。前者は反映後に処理できるが、後者は当該 Attempt の解放済み candidate が採用した sealed Checkpoint に限る。確定した outcome と Task の ID、Attempt、全内容を照合する。`save` は同一 ID を異なる値に再束縛できないため、採用 ID と一致する保存済み seal は一意。後着矛盾でコマンドが追記されても採用済みの seal を見失わず、手動保留は維持する。
+* 未反映分は `unrecorded_evidence` として Inbox に残し、Gate receipt と新規予約を止める。解放前検査は confirmed のみを要求しない。通常解放後の processed は引き続き confirmed を要求する。送信元の Journal ACK はその後に行う。矛盾・ID 再利用を消去や時限解除で解決しない。
+* schema・公開ポートの変更はない。正当な履歴と未処理分は復元可能。旧実装が誤って処理済みにした履歴の再生は拒否するため、原本を保全し、送信元の証跡と照合する。`node --test test/v2-domain.test.ts` は実 SQLite でこれらの異常、解放失敗時の rollback、再 import、正常な再送と次の予約を検査する。
+
 ## バックアップと復元
 
 1. 管理用プロセスで書込元を確認し、移行時は両世代を Pause・fence する。稼働中の SQLite ファイル単体のコピーは避ける。次の例はビルド後の ESM で、管理者が用意した絶対パスを引数に使う。

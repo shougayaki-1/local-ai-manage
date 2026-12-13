@@ -6,10 +6,11 @@ import { isTimestamp } from '../authority.ts';
 import { assertExecutionUpdate } from '../execution-store-invariants.ts';
 import { matchesExecution, sameLaunchIntent } from '../launch-intent.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
-import { advanceTask, projectReservation, requeueTask } from '../lifecycle.ts';
+import { advanceTask, projectReservation, recordAgentEvent, requeueTask, settleExecution } from '../lifecycle.ts';
 import type { Execution, TaskCommand } from '../lifecycle.ts';
 import { parseId } from '../model.ts';
 import type { Id, Session } from '../model.ts';
+import { checkpointShape } from '../observations.ts';
 import type { AttemptRelease, AuditEvent, ExecutionSnapshot, ExecutionStore } from '../ports.ts';
 import type { Ownership } from '../execution-ownership/gate.ts';
 import type { ReconciliationEvidence } from '../execution-ownership/coordinator.ts';
@@ -67,6 +68,35 @@ function auditValid(event: AuditEvent) {
   parseId(event.requestId);
   check(typeof event.actorId === 'string' && event.actorId && typeof event.reason === 'string' && event.reason
     && isTimestamp(event.eventAt) && isTimestamp(event.observedAt) && event.eventAt <= event.observedAt, 'invalid_audit');
+}
+
+// A settle command can record an unsuccessful seal attempt. Only a released
+// candidate identifies the accepted ID. save() also binds each checkpoint ID
+// to one immutable value, even across late reports and archive replay.
+function acceptedCheckpoint(e: Execution, { checkpoint, completion }: ReconciliationEvidence) {
+  if (checkpoint === undefined) return true;
+  const outcome = e.attempt.completion?.outcome;
+  return e.reservation.status === 'released' && outcome?.kind === 'candidate'
+    && checkpointShape(checkpoint) && checkpoint.attemptId === e.attempt.id
+    && checkpoint.id === outcome.checkpointId && checkpoint.id === e.task.checkpointId
+    && (completion === null || completion.outcome.kind === 'candidate' && completion.outcome.checkpointId === checkpoint.id)
+    && e.journal?.commands.some(cmd => cmd.kind === 'settle' && equal(cmd.checkpoint, checkpoint));
+}
+
+// Reuse Domain validation, including the observation clock, quota and the
+// distinction between event and completion slots. Only an exact replay is a
+// no-op. On disputed Attempts the reducer checks the full retained history.
+function recordedEvents(e: Execution, evidence: ReconciliationEvidence) {
+  const { events = [], completion, observedAt } = evidence;
+  try {
+    return isTimestamp(observedAt) && Array.isArray(events)
+      && events.every(event => recordAgentEvent(e, event, observedAt) === e)
+      && (completion === null || completion?.kind === 'complete'
+        && settleExecution(e, completion, null, observedAt) === e)
+      && acceptedCheckpoint(e, evidence);
+  } catch {
+    return false;
+  }
 }
 
 export class SQLiteExecutionStore implements ExecutionStore {
@@ -235,13 +265,11 @@ export class SQLiteExecutionStore implements ExecutionStore {
   private assertRecorded({ intent, evidence }: Pending, requireConfirmation = true) {
     const prior = this.prior(intent.attemptId);
     const e = prior?.execution;
-    const { launch, exit, completion, events = [], checkpoint } = evidence;
+    const { launch, exit } = evidence;
     check(e && equal(e.launchIntent, intent)
-      && (launch === null || e.launchReports?.some(item => equal(item, launch)))
-      && (exit === null || e.exitReports?.some(item => equal(item, exit)))
-      && (completion === null || e.events?.some(item => equal(item, completion)))
-      && Array.isArray(events) && events.every(event => e.events?.some(item => equal(item, event)))
-      && (!checkpoint || e.journal?.commands.some(cmd => cmd.kind === 'settle' && equal(cmd.checkpoint, checkpoint))),
+      && (launch === null || equal(launch?.launchIntent, intent) && e.launchReports?.some(item => equal(item, launch)))
+      && (exit === null || equal(exit?.launchIntent, intent) && e.exitReports?.some(item => equal(item, exit)))
+      && recordedEvents(e, evidence),
     'unrecorded_evidence');
     if (requireConfirmation && e.reservation.status === 'released' && !e.evidenceConflict) {
       check(prior.confirmed, 'missing_gate_receipt');
