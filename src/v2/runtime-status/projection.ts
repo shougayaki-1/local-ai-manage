@@ -117,6 +117,7 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
   const tasks: TaskStatus[] = [];
   const reviews: ReviewStatus[] = [];
   const routes: RouteStatus[] = [];
+  const occupied = new Map<string, 'occupied' | 'reconciling'>();
   const allowed = policy.repositories.filter(p => scope.projects.includes(p.projectId));
   check(allowed.length && allowed.length === scope.projects.length, 'display_forbidden');
   const committed = db.prepare(`SELECT t.revision,c.payload,x.payload AS evidence,a.confirmed,a.blocked,d.active,
@@ -141,11 +142,20 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
       policyRevision: info?.policyRevision ?? null, status: repo.status as ProjectStatus['status'],
       gate: gate(owner), issues: info?.issues ?? [] };
     projects.push(item);
+    // A released *launch permit* still owns the repo. Only a cleared run
+    // and completed dispatch settlement remove the occupancy constraint.
+    if (owner.reviewRequired || owner.handoff) occupied.set(projectId, 'reconciling');
+    else if (owner.run) occupied.set(projectId, 'occupied');
     check(tasks.length + committed.length + waiting.length <= 256, 'display_limit');
     for (const row of committed) {
       const execution = executionSummary(db, row);
       const task = taskView(db, execution, row);
       check(task.projectId === projectId && task.attempt);
+      if (row.active === 1) {
+        const unresolved = execution.attempt.completion || execution.exitEvidence || task.recovery !== 'none'
+          || task.attempt.reservation === 'released' || occupied.get(projectId) === 'reconciling';
+        occupied.set(projectId, unresolved ? 'reconciling' : 'occupied');
+      }
       if (!item.issues.some(i => i.id === task.issueId)) item.issues.push({
         id: task.issueId, number: null, title: null, route: null, waitReason: null, retryAt: null,
       });
@@ -192,8 +202,7 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
     const blocked = quota.find(q => issue.route?.poolIds.includes(q.id) && q.status === 'limited');
     const reason = settings.paused || project.status !== 'enabled' ? 'dispatch_paused'
       : account?.auth === 'expired' || account?.auth === 'denied' ? 'auth_error'
-      : project.gate === 'reconciling' ? 'reconciling' : project.gate === 'reserved' ? 'occupied'
-      : blocked ? 'quota_wait' : null;
+      : occupied.get(project.id) ?? (blocked ? 'quota_wait' : null);
     task.waitReason = issue.waitReason = reason;
     issue.retryAt = reason === 'quota_wait' ? blocked?.retryAt ?? null : null;
   }

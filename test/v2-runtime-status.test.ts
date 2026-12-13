@@ -10,7 +10,9 @@ import { SchedulerDatabase } from '../src/v2/sqlite/database.ts';
 import { RuntimeStatus } from '../src/v2/runtime-status/store.ts';
 import { decodeSnapshot, StatusStream, TelemetryPump } from '../src/v2/runtime-status/index.ts';
 import { scenario } from './fixtures/runtime-status.ts';
-import { short, syntheticSources } from './fixtures/scheduler.ts';
+import { ProjectRegistry } from '../src/v2/project-registry/index.ts';
+import { id } from './fixtures/owned.ts';
+import { audit, short, syntheticSources } from './fixtures/scheduler.ts';
 
 test('create-only preview cannot open, share a reader with or overwrite a regular 36001 installation', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'preview-boundary-'));
@@ -228,4 +230,43 @@ test('legacy worker diagnostic only: deferred fs leaves at most one extra reserv
   t.diagnostic('legacy extra reservation before durable completion: ' + Number(beforeOpen !== whileWriting));
   await Promise.all([update, whileWriting]);
   await source.close();
+});
+
+test('same repo: launch permit remains occupied; missing proof reconciles; confirmed history no longer blocks', async t => {
+  const f = await syntheticSources({});
+  const { a, entries } = f;
+  const issueId = id<'issue'>(9801);
+  const second = { ...a.task, id: id<'task'>(9802), issueId };
+  const worktree = { ...a.plan.worktree, identity: 'second-worktree' };
+  const spec = { ...a.plan, scope: { ...a.plan.scope, issueId, taskId: second.id }, worktree };
+  const issue = { ...a.project.issues[0]!, id: issueId, externalId: '55555', number: 2, worktree };
+  const project = { ...a.project, issues: [...a.project.issues, issue] };
+  const projects = new ProjectRegistry(entries.map(e => e.profile), { read: () => a.observation }, f.clock);
+  for (const entry of entries) projects.register(entry === a ? project : entry.project);
+  const shared = { project, runtime: a.runtime, account: f.accounts.snapshot(a.profileId), alias: null, title: null };
+  const h = Scheduler.synthetic(f.policy, { ...f.services, projects }, [
+    { ...shared, spec: a.plan, initialTask: a.task }, { ...shared, spec, initialTask: second },
+  ]);
+  t.after(h.close);
+  for (const observation of a.samples) h.scheduler.observe({ observation, remaining: 5, source: 'official' });
+  await h.scheduler.control(a.repo, 'resume', audit);
+  await h.scheduler.setPaused(false, audit);
+  const read = () => h.display.read({ projects: [project.id], accounts: [a.account.id] });
+  const wait = () => read().tasks.find(task => task.id === second.id)!.waitReason;
+  assert.equal(wait(), null);
+  const job = await h.scheduler.dispatch(a.ticket, audit);
+  assert.equal(job.kind, 'committed');
+  await Promise.race([f.waitForLaunch(a.plan.attemptId).promise, job.done]);
+  assert.equal(read().projects[0]!.gate, 'released');
+  assert.equal(wait(), 'occupied');
+  f.controls.proof = false;
+  f.finish(a.plan);
+  assert.equal((await job.done).kind, 'hold');
+  assert.equal(wait(), 'reconciling');
+  assert.equal(read().projects[0]!.issues.find(i => i.id === issueId)!.waitReason, 'reconciling');
+  f.controls.proof = true;
+  assert.equal((await h.scheduler.recover(job.intent, audit)).kind, 'settled');
+  assert.equal(read().tasks.find(task => task.id === a.task.id)!.attempt!.gateConfirmed, true);
+  assert.equal(read().projects[0]!.gate, 'idle');
+  assert.equal(wait(), null);
 });
