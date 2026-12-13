@@ -238,6 +238,9 @@ try {
   assert.equal(intents.size - postCount, 2);
   assert.deepEqual(await result.locator('[data-result]').evaluateAll(nodes => nodes.map(n => n.dataset.result)),
     ['applied', 'unknown', 'stopped', 'stopped']);
+  const unsent = result.locator('[data-result=stopped]');
+  assert.equal(await unsent.filter({ hasText: '直前の結果を確認できないため、送信を止めました。' }).count(), 2);
+  assert.doesNotMatch(await unsent.first().innerText(), /対象の状態が変わりました/);
   await shots('lost-response');
   const lost = await frame();
   for (const n of [10, 11]) assert.equal(task(lost, n).status, 'running');

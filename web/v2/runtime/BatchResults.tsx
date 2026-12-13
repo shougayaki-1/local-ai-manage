@@ -9,6 +9,7 @@ export function BatchResults() {
   const batch = operation.batch;
   if (!batch) return null;
   const { running, results, kind } = batch;
+  const unconfirmed = !running && results.some(item => item.state === 'unknown');
   const summary = Object.entries(labels).map(([code, label]) => {
     const count = results.filter(r => r.state === code).length;
     return count > 0 ? label + ' ' + count + '件' : null;
@@ -22,7 +23,9 @@ export function BatchResults() {
     <ul tabIndex={0} aria-label="項目ごとの結果">{results.map(r => <li key={r.id} data-result={r.state}>
       <span>{r.label}</span>
       <strong>{labels[r.state]}</strong>
-      {r.reason && <span>{operationReason[r.reason]}</span>}
+      {r.state === 'stopped' && unconfirmed
+        ? <span>直前の結果を確認できないため、送信を止めました。</span>
+        : r.reason && <span>{operationReason[r.reason]}</span>}
     </li>)}</ul>
   </section>;
 }
