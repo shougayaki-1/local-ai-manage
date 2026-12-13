@@ -14,6 +14,11 @@ import type { OwnershipGate, RepositoryAdmission } from './gate.ts';
 export interface LaunchDependencies {
   readonly gate: OwnershipGate;
   readonly store: ExecutionStore;
+  /** The same synchronous Inbox receives deliveries and verifies replays at settlement. */
+  readonly inbox?: {
+    receive(item: { id: string; intent: LaunchIntent; evidence: ReconciliationEvidence }): void;
+    processed(id: string): void;
+  };
   readonly repositoryIdFor: (projectId: Id<'project'>) => string | null;
   readonly dispatchFacts: (intent: LaunchIntent) => DispatchFacts;
   /** Serialize admission and Domain/controls mutations by canonical repository across supervisors. */
@@ -156,6 +161,7 @@ export async function settleOwnedLaunch(deps: LaunchDependencies, intent: Launch
   const now = Date.now();
   return deps.gate.settleV2(intent, {
     store: deps.store,
+    inbox: deps.inbox,
     withAdmission: deps.withAdmission,
     matchesRepository: record => deps.repositoryIdFor(record.execution.task.projectId) === intent.repositoryId,
     audit: audit ?? {

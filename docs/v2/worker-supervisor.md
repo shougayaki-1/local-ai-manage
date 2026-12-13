@@ -29,6 +29,14 @@ ps の単発観測だけでは再親化してグループを離れた子孫を�
 - ingest は認証済みの復旧元専用。Adapter の通常入力は consume に限定する。送信元は journal 保存が確認されるまで再送可能な状態を保つ。consume は各 progress 系イベントの保存と反映を待って次を取得し、独立の完了を先に受けた場合は欠番の解消後に再送する。バッチの一部が拒否されても他の報告は個別に処理する。replay は一巡で残った ID を返す。無限に再試行しない。
 - Gate の手動保留と Domain の履歴更新は別 commit。両方が成功するまで ACK を書かない。途中で応答が消えたら同じ報告を再送し、既存 reducer の重複排除を使う。未反映の間は両世代の開始経路で保留する。Gate を迂回する起動経路は設けない。
 
+### #48 fa24a28 と配信を完了する手順
+
+同じ SQLiteExecutionStore を `deps.store` と `deps.inbox` に、同じ Store の ledger と `supervisorChecks(base, journal)` を Gate に渡す。Store 自身が Inbox を実装している場合、省略時も Store を使用し、別オブジェクトの指定は拒否する。同期メソッドは commit まで成功を返してはならない。全 writer は `nonReentrant(admissionFor(domainPath))` を共有し、各 API の外で admission を二重取得しない。
+
+1. **Received**：Journal に保存する。Inbox 受信だけでは Domain に反映されていない。原報告を削除しない。
+2. **Applied**：`recover` または `replay` で反映する。未 ACK が残っても Domain が released なら `settleOwnedLaunch(deps, intent, audit)` を呼ぶ。Journal の書込を排他し、全未 ACK の binding・内容・順序・採用済み seal と独立終了証明を確認する。別 Run の保留、欠番、矛盾、証明不足では解放しない。#48 の受信内容と Domain 履歴も照合してから Gate receipt、Domain confirmed の順に確定する。
+3. **Acknowledged**：`supervisor.replay(intent, audit)` で Inbox processed、その後 Journal ACK を確定する。実行中の進捗など、Gate 確認が不要な報告は反映後に処理できる。解放済みでも未 ACK があれば次の予約・起動・移管は保留。confirmed、当該 Run の Inbox 未処理0・Journal 未 ACK 0、repo の保留なしを確認する。
+
 ## 障害時の手順
 
 最初に現 owner で Pause し、両台帳と journal を再読取する。drain は Pause と未解決分の照合を一巡し、実行中の Worker を強制終了しない。watch は呼び出し元の取得周期で観測し、Telemetry.tick は flush 完了まで追加周期を捨てる。読取完了後の時計で未来時刻と期限を検査する。heartbeat の欠落や期限切れは調査の契機に限る。
@@ -41,6 +49,9 @@ ps の単発観測だけでは再親化してグループを離れた子孫を�
 | live | 元の Supervisor が監視を続ける。明示的な cancel だけが停止要求を記録して送信する。停止要求の成功で解放しない。 |
 | orphan、子孫残留、制御パイプ喪失 | 所有権を引き継がず、Pause を維持する。元の隔離境界で停止を確認し、recover を再実行する。 |
 | 空の inventory | 外部の終了証明と保存状態が一致したときだけ exit_confirmed を作る。完了、実効 Route、Checkpoint が不足すれば再取得する。 |
+| Journal 保存済み、Inbox 受信前または Domain commit 前後 | 同じ ID・内容・観測時刻で replay。受信済みか不明でも新しい ID を作らない。Domain への重複適用は無変更となる。 |
+| Domain released、Gate receipt 前または receipt 後に confirmed 未確定 | settleOwnedLaunch を再実行する。既存 receipt は再作成せず、対応する Attempt の確認だけを進める。 |
+| confirmed 後、processed または ACK の前後 | replay して未完了分だけを処理する。ACK 済みの証跡も history に残す。再送しても合わない ID・内容・seal は保留する。 |
 | 遅延・矛盾・欠番 | journal の pending と履歴を比較し、欠番を補って replay。Gate 解放・移管後も旧 Attempt に提出する。別 Run に触れず、手動保留は人の照合まで維持する。 |
 
-[実プロセス試験](../../test/worker-supervisor.test.ts) は Node 24.12 の macOS で `node --test test/worker-supervisor.test.ts` を実行する。実プロセスには自己終了期限を設定し、後処理でグループの消滅を検査する。別プロセスの異常終了試験は journal を再オープンし、Domain と Gate の障害注入には既存の Fake と一時台帳を使う。[SQLite 復旧試験](../../test/supervisor-recovery.test.ts) も実行する。#25 との一時統合試験は監査報告に記載。#28 の実 Adapter を含む試験は未実施。
+[実プロセス試験](../../test/worker-supervisor.test.ts) は Node 24.12 の macOS で `node --test test/worker-supervisor.test.ts` を実行する。実プロセスには自己終了期限を設定し、後処理でグループの消滅を検査する。別プロセスの異常終了試験は journal を再オープンし、Domain と Gate の障害注入には既存の Fake と一時台帳を使う。[SQLite 復旧試験](../../test/supervisor-recovery.test.ts) も実行する。#48 との一時統合試験は `sh test/integration/supervisor-sqlite.sh`（前提と修正前の再現は監査報告を参照）。#28 の実 Adapter を含む試験は未実施。

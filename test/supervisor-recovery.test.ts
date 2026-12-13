@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
@@ -12,7 +13,8 @@ import { supervisorChecks } from '../src/v2/supervisor/delivery.ts';
 import type { ProcessHost, Reconciler } from '../src/v2/supervisor/ports.ts';
 import { SQLiteSupervisorJournal } from '../src/v2/supervisor/sqlite-journal.ts';
 import { LaunchDeliveryError, nonReentrant, WorkerSupervisor } from '../src/v2/supervisor/supervisor.ts';
-import { checkpoint, complete, gateValue, header, ownedFixture } from './fixtures/owned.ts';
+import { clear } from './fixtures/execution-ownership.ts';
+import { checkpoint, complete, gateValue, header, id, ownedFixture } from './fixtures/owned.ts';
 
 const progress = (sequence: number) => ({ ...header, kind: 'progress', messageRef: 'ref', sequence } as const);
 const input = { kind: 'fresh', prompt: 'fixture' } as const;
@@ -272,4 +274,164 @@ test('unbound cancellation and unexpected exit retain both reports and hold the 
   assert.equal(execution.evidenceConflict, true);
   assert.equal(execution.exitReports?.length, 2);
   assert.notEqual(execution.reservation.status, 'released');
+});
+
+// A strict transport double. The independent #48 worktree test uses its real SQLite Inbox.
+async function awaitingConfirmation(t: TestContext) {
+  const f = setup(t);
+  const { intent, audit } = f;
+  await f.start();
+  let confirmed = false;
+  const inbox = {
+    receive() {},
+    processed() { if (!confirmed) throw new Error('missing_gate_receipt'); },
+  };
+  const deps = { ...f.deps, inbox };
+  const supervisor = new WorkerSupervisor({ ...f, deps });
+  const completion = complete({ kind: 'interrupted' }, 2);
+  await supervisor.ingest(intent, [f.started, progress(1), completion], audit);
+  await supervisor.recover(intent, audit);
+  assert.equal((await f.state()).reservation.status, 'released');
+  assert.deepEqual(f.journal.pending(intent).map(item => item.report), [f.started, progress(1), completion, f.exited]);
+  const settle = async () => {
+    const result = await settleOwnedLaunch(deps, intent, audit);
+    confirmed = (await f.store.readAttempt(intent))?.gateRelease === 'confirmed';
+    return result;
+  };
+  return { ...f, supervisor, settle };
+}
+
+test('Applied permits only settlement; admission and handoff stay closed through the final ACK', async t => {
+  const f = await awaitingConfirmation(t);
+  const { intent, audit, journal, currentOwner, gate } = f;
+  const repo = intent.repositoryId;
+  const pending = journal.pending(intent);
+  for (const evidence of [{ ...clear, processes: 'unknown' as const }, { ...clear, fenced: [] },
+    { ...clear, externalState: 'unknown' as const }]) {
+    f.checks.observe(evidence);
+    assert.equal((await f.settle()).ok, false);
+    assert.equal(gateValue(gate.launchState(intent)).cleared, null);
+  }
+  f.checks.observe(clear);
+  gateValue(await f.settle());
+  gateValue(await f.settle());
+  assert.deepEqual(journal.pending(intent), pending);
+  assert.deepEqual(gate.reserve(repo, currentOwner), { ok: false, reason: 'unreconciled' });
+  gateValue(gate.pause(repo, currentOwner));
+  assert.deepEqual(gate.resume(repo, currentOwner), { ok: false, reason: 'unreconciled' });
+  const handoff = gateValue(gate.beginHandoff(repo, currentOwner));
+  assert.deepEqual(gate.reconcile(repo, handoff), { ok: false, reason: 'unreconciled' });
+  assert.deepEqual(await f.supervisor.replay(intent, audit), []);
+  gateValue(gate.reconcile(repo, handoff));
+  assert.equal(journal.history(intent).length, pending.length + 1);
+  assert.equal(f.launches.length, 1);
+});
+
+for (const mismatch of ['gap', 'payload', 'attempt', 'epoch', 'repository', 'terminal', 'seal'] as const) {
+  test('a single Journal-only mismatch prevents settlement of all deliveries: ' + mismatch, async t => {
+    const f = await awaitingConfirmation(t);
+    const { intent, journal } = f;
+    const report = {
+      gap: progress(4),
+      payload: { ...progress(1), messageRef: 'changed' },
+      attempt: { ...progress(1), attemptId: id<'attempt'>(999) },
+      epoch: { ...f.started, ownerEpoch: 'previous' },
+      repository: { ...f.exited, launchIntent: { ...intent, repositoryId: '999' } },
+      terminal: f.canceled,
+      seal: complete({ kind: 'interrupted' }, 2),
+    }[mismatch];
+    journal.transaction(intent, tx => tx.append({
+      id: 'last', report, observedAt: 110, ...(mismatch === 'seal' && { checkpoint }),
+    }));
+    assert.deepEqual(await f.settle(), { ok: false, reason: 'unreconciled' });
+    assert.equal(gateValue(f.gate.launchState(intent)).cleared, null);
+    assert.equal(journal.pending(intent).length, 5);
+  });
+}
+
+test('candidate cannot ACK a different seal kept in an earlier unsuccessful settle command', async t => {
+  const f = setup(t);
+  const { intent, supervisor, journal, audit } = f;
+  await f.start();
+  const candidate = complete({ kind: 'candidate', checkpointId: checkpoint.id });
+  const other = { ...checkpoint, artifactDigest: 'different-sealed-artifact' };
+  await supervisor.ingest(intent, [candidate], audit, other);
+  // Submit a different seal before exit. Both reports must survive until one is adopted.
+  await supervisor.ingest(intent, [candidate], audit, checkpoint);
+  await supervisor.recover(intent, audit);
+  assert.equal((await f.state()).reservation.status, 'released');
+  assert.deepEqual(journal.pending(intent).map(item => item.checkpoint), [checkpoint]);
+  assert.equal((await settleOwnedLaunch(f.deps, intent, audit)).ok, false);
+  assert.equal(gateValue(f.gate.launchState(intent)).cleared, null);
+});
+
+test('a second journal writer cannot enter between proof and ledger commit', async t => {
+  const f = await awaitingConfirmation(t);
+  const writer = new DatabaseSync(f.path, { timeout: 0 });
+  t.after(() => writer.close());
+  let blocked = false;
+  f.db.faults.beforeCommit = () => {
+    assert.throws(() => writer.exec('BEGIN IMMEDIATE'), /locked/);
+    blocked = true;
+  };
+  gateValue(await f.settle());
+  assert.equal(blocked, true);
+  writer.exec('BEGIN IMMEDIATE; ROLLBACK');
+});
+
+test('journal append after Domain read but before acquiring the receipt fence blocks clear', async t => {
+  const f = await awaitingConfirmation(t);
+  const read = f.store.readAttempt.bind(f.store);
+  f.store.readAttempt = async intent => {
+    const record = await read(intent);
+    f.store.readAttempt = read;
+    f.journal.transaction(intent, tx => tx.append({ id: 'late', report: f.canceled, observedAt: 111 }));
+    return record;
+  };
+  assert.deepEqual(await f.settle(), { ok: false, reason: 'unreconciled' });
+  assert.equal(gateValue(f.gate.launchState(f.intent)).cleared, null);
+});
+
+for (const mode of ['complete', 'quota'] as const) {
+  test('an identical ' + mode + ' with impossible observation time is not Applied', async t => {
+    const f = setup(t);
+    const { intent, journal, supervisor, audit } = f;
+    const quota = { ...header, kind: 'quota',
+      observation: { ...f.goodFacts.backend.observations[0]!, observedAt: 109 } } as const;
+    const completion = complete({ kind: 'interrupted' }, 2);
+    await f.start();
+    await supervisor.ingest(intent, [quota, completion], audit);
+    await supervisor.recover(intent, audit);
+    assert.equal((await f.state()).reservation.status, 'released');
+    journal.transaction(intent, tx => tx.append({ id: 'clock',
+      report: mode === 'quota' ? quota : completion, observedAt: mode === 'quota' ? 108 : completion.occurredAt - 1 }));
+    assert.deepEqual(await supervisor.replay(intent, audit), ['clock']);
+    assert.equal((await settleOwnedLaunch(f.deps, intent, audit)).ok, false);
+    assert.equal(gateValue(f.gate.launchState(intent)).cleared, null);
+  });
+}
+
+test('a pre-bind revocation cannot verify a different Attempt on the same Run', async t => {
+  const f = setup(t);
+  const { intent, gate } = f;
+  await f.supervisor.cancel(intent, f.audit);
+  gateValue(gate.verifyUnboundCancellation(intent));
+  assert.equal(gate.verifyUnboundCancellation({ ...intent, attemptId: id<'attempt'>(999) }).ok, false);
+  assert.equal(gate.bindV2Launch(intent).ok, false);
+  await assert.rejects(f.start());
+  gateValue(await settleOwnedLaunch(f.deps, intent, f.audit));
+  assert.equal(f.launches.length, 0);
+});
+
+test('when Store is the Inbox, a second Inbox cannot bypass its envelope checks', async t => {
+  const f = await awaitingConfirmation(t);
+  const pending = f.journal.pending(f.intent);
+  let checks = 0;
+  Object.assign(f.store, { receive() { checks++; }, processed() {} });
+  assert.deepEqual(await f.settle(), { ok: false, reason: 'unavailable' });
+  assert.equal(gateValue(f.gate.launchState(f.intent)).cleared, null);
+  assert.deepEqual(f.journal.pending(f.intent), pending);
+  // Omitting the alias still verifies all envelopes against the Store itself.
+  gateValue(await settleOwnedLaunch(f.deps, f.intent, f.audit));
+  assert.equal(checks, pending.length);
 });
