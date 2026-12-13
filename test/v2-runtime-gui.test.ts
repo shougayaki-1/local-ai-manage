@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { RuntimeSnapshot } from '../src/v2/runtime-status/contract.ts';
 import { createFeed } from '../web/v2/runtime/feed.ts';
-import { freshness, poolWindow, quotaWait, reason, reconciling } from '../web/v2/runtime/presentation.ts';
+import { freshness, gateState, poolWindow, quotaWait, reason, reconciling, reserveState } from '../web/v2/runtime/presentation.ts';
 
 function empty(revision: number, observedAt = 100) {
   const generation = '195cac02-91f5-4a88-bc57-783808f2fb5f';
@@ -209,4 +209,12 @@ test('Queued proposals can wait on a shared pool or reconciliation without inven
   assert.equal(reconciling({ ...waiting, waitReason: 'reconciling' }), true);
   assert.equal(poolWindow('week'), '週間枠');
   assert.equal(poolWindow('6h'), '6h');
+});
+
+test('Launch permission still occupies the Gate; a released Domain reservation is not a Gate receipt', () => {
+  assert.equal(gateState.released, '起動許可済み（占有中）');
+  assert.notEqual(gateState.released, gateState.idle);
+  assert.notEqual(gateState.released, reserveState.released);
+  assert.equal(reserveState.released, '解放済み');
+  assert.equal(gateState.idle, '予約なし');
 });

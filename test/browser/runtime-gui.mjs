@@ -150,12 +150,25 @@ try {
       await row.focus(); await page.keyboard.press('Enter');
       const dialog = page.getByRole('dialog');
       await dialog.getByText('Project ID', { exact: true }).waitFor();
+      await dialog.getByText('起動許可済み（占有中）', { exact: true }).waitFor();
       await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'hidden' });
       assert.ok(await row.evaluate(node => node === document.activeElement), 'Escape restores keyboard focus');
       await open('ダッシュボード', width);
       await page.getByRole('region', { name: '利用枠', exact: true }).getByRole('button').first().click();
       await dialog.getByText('Pool ID', { exact: true }).waitFor();
       await dialog.getByRole('button', { name: '閉じる', exact: true }).click();
+    }
+    if (width === 390) {
+      const menu = page.getByRole('button', { name: 'ナビゲーションを開く' });
+      const item = page.getByRole('navigation').getByRole('button', { name: /^セッション/ });
+      await menu.focus(); await page.keyboard.press('Enter');
+      await item.focus(); await page.keyboard.press('Enter');
+      await page.waitForFunction(() => document.activeElement.tagName === 'H1');
+      assert.equal(await page.getByRole('tooltip').count(), 0);
+      await menu.focus(); await page.keyboard.press('Enter');
+      await item.focus(); await page.keyboard.press('Escape');
+      await page.getByRole('navigation').waitFor({ state: 'hidden' });
+      assert.ok(await menu.evaluate(button => document.activeElement === button));
     }
     await page.emulateMedia({ colorScheme: 'light' });
     await mode('system');

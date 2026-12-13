@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import Alert from '@mui/material/Alert';
 import AppBar from '@mui/material/AppBar';
@@ -41,7 +41,7 @@ interface ShellLayout {
 
 type AppShellProps = ShellLayout & (
   | { runtime?: never; onToggleGlobalPause: () => void; globalConcurrency: number }
-  | { runtime: { action: ReactNode; status: string }; onToggleGlobalPause?: never; globalConcurrency: number | null }
+  | { runtime: { afterMobileNavigation: () => void; action: ReactNode; status: string }; onToggleGlobalPause?: never; globalConcurrency: number | null }
 );
 
 const NAV_ICON_NAMES: Record<NavSection, string> = {
@@ -94,11 +94,13 @@ export function AppShell({
   const isDesktop = useMediaQuery(theme.breakpoints.up('md'));
   const [desktopOpen, setDesktopOpen] = useState(true);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const mobileSelection = useRef(false);
   const [themeAnchor, setThemeAnchor] = useState<HTMLElement | null>(null);
 
   const handleSelectNav = (id: NavSection) => {
     onSelectNav(id);
     if (!isDesktop) {
+      mobileSelection.current = mobileOpen;
       setMobileOpen(false);
     }
   };
@@ -498,7 +500,7 @@ export function AppShell({
       >
         <Toolbar sx={{ minHeight: '64px !important', gap: { xs: 0.5, sm: 1.25 }, px: { xs: 1, sm: 2.5 } }}>
           {!isDesktop && (
-            <Tooltip title="メニューを開く">
+            <Tooltip title="メニューを開く" disableFocusListener={Boolean(runtime)}>
               <IconButton
                 color="inherit"
                 size="small"
@@ -693,7 +695,13 @@ export function AppShell({
             variant="temporary"
             open={mobileOpen}
             onClose={() => setMobileOpen(false)}
-            ModalProps={{ keepMounted: true }}
+            ModalProps={{
+              keepMounted: true,
+              onTransitionExited: () => {
+                if (mobileSelection.current) runtime?.afterMobileNavigation();
+                mobileSelection.current = false;
+              },
+            }}
             sx={{
               '& .MuiDrawer-paper': {
                 width: 268,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Alert, Box, Button, ButtonBase, Chip, Divider, FormControlLabel, IconButton,
@@ -14,14 +14,13 @@ import { DetailDialog } from '../components/DetailDialog.tsx';
 import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
 import { NAV_ITEMS } from '../i18n/ja.ts';
 import type { NavSection, ThemeModeSetting } from '../types/v2.ts';
-import { freshness, identity, instant, poolWindow, quotaWait, reason, reconciling, state } from './presentation.ts';
+import { freshness, gateState, identity, instant, poolWindow, quotaWait, reason, reconciling, reserveState, state } from './presentation.ts';
 import type { View } from './feed.ts';
 
 type Detail = { kind: 'task' | 'agent' | 'account' | 'quota' | 'issue' | 'project' | 'review'; id: string };
 type Select = (item: Detail) => void;
 type Tone = 'primary' | 'warning' | 'success' | 'error' | 'neutral';
 const projectState = { enabled: '有効', paused: '一時停止', disabled: '無効' };
-const gateState = { idle: '空き', reserved: '予約中', released: '解放済み', reconciling: '照合待ち' };
 const authState = { authorized: '認証済み', expired: '認証期限切れ', denied: '認証拒否', unknown: '不明', unavailable: '利用不能' };
 const agentName = { codex: 'Codex', claude_code: 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode', unknown: '不明' };
 const verification = { passed: '合格', failed: '失敗', blocked: '検証不可', unmeasured: '未計測', stale: '古い情報' };
@@ -30,7 +29,6 @@ const poolState = { available: '利用可能', limited: '利用制限中', unkno
 const recovery = { none: '不要', review: '要確認', blocked: '復旧不可', reconciling: '照合待ち' };
 const attemptState = { reserved: '予約済み', launching: '起動中', running: '実行中', succeeded: '成功', failed: '失敗', interrupted: '中断', reconcile_required: '照合待ち' };
 const sessionState = { active: '実行中', resumable: '再開可能', invalid: '無効', unknown: '不明' };
-const reserveState = { reserved: '予約済み', launching: '起動中', active: '使用中', reconciling: '照合待ち', released: '解放済み' };
 const statusLabel = { live: '接続済み', loading: '読み込み中', connecting: '接続中', refreshing: '再取得中', expired: '認証期限切れ', offline: '切断', invalid: '再照合中' };
 const short = (id: string) => id.slice(0, 4) + '…' + id.slice(-8);
 const projectName = (project: ProjectStatus) => project.repository ?? 'Repository ' + project.repositoryId;
@@ -102,7 +100,7 @@ function TaskRows({ s, tasks, select, sessions = false }: { s: RuntimeSnapshot; 
       const info = t.stopReason ?? t.waitReason;
       return <Entry key={t.id} title={label} tags={<Tag text={state[t.status]} tone={taskTone(t)} />}
         info={info ? [issue?.title, reason(info)].filter(Boolean).join(' · ') : issue?.title}
-        sub={<>{session && <>{sessions && <code>{session.id} · </code>}進捗 {session.progressEvents}件 · </>}
+        sub={<>{session && <>{sessions && <code>{short(session.id)} · </code>}進捗 {session.progressEvents}件 · </>}
           {route ? <>{route.model ?? 'モデル未計測'} · {route.effort ?? '推論強度未計測'}</>
             : attempt ? '実行モデル未計測' : '起動前'}</>}
         onClick={() => select({ kind: 'task', id: t.id })} />;
@@ -209,7 +207,7 @@ function Reviews({ s, select }: { s: RuntimeSnapshot; select: Select }) {
     {s.reviews.map(r => {
       const task = s.tasks.find(t => t.id === r.taskId)!;
       return <Entry key={r.taskId} title={identity(s, task).label}
-        tags={<Tag text={approval[r.approval]} tone={r.approval === 'granted' ? 'success' : 'warning'} />}
+        tags={<Tag text={r.approval === 'unmeasured' ? '承認：未計測' : approval[r.approval]} tone={r.approval === 'granted' ? 'success' : 'warning'} />}
         info={'検証：' + verification[r.verification] + ' · ' + (r.draftPrId ? '合成Draft PR作成済み' : '未公開')}
         sub={r.diff && <code>{r.diff.base.slice(0, 12)} → {r.diff.head.slice(0, 12)}</code>}
         onClick={() => select({ kind: 'review', id: r.taskId })} />;
@@ -263,7 +261,7 @@ function TaskDetail({ s, task: t, select }: { s: RuntimeSnapshot; task: TaskStat
       <Typography component="h3">Attempt {a.number}</Typography>
       <Facts rows={[
         ['Attempt ID', a.id], ['工程', { plan: '計画', implement: '実装', repair: '修正' }[a.stage]], ['実行状態', attemptState[a.status]],
-        ['予約', reserveState[a.reservation]], ['Gate確認', a.gateConfirmed ? '確認済み' : '未確認'],
+        ['Domainの予約', reserveState[a.reservation]], ['Gate解放の確認', a.gateConfirmed ? '確認済み' : '未確認'],
         ['最新の連番', a.lastSequence], ['未処理の報告', a.pendingReports + '件'],
       ]} />
       <Typography component="h3">セッション</Typography>
@@ -347,6 +345,7 @@ function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, 
   }
 }
 export function Workspace({ view, refresh }: { view: View & { snapshot: RuntimeSnapshot }; refresh: () => void }) {
+  const heading = useRef<HTMLHeadingElement>(null);
   const [page, setPage] = useState<NavSection>('dashboard');
   const [detail, setDetail] = useState<Detail>();
   const { mode, setMode } = useColorScheme();
@@ -379,10 +378,10 @@ export function Workspace({ view, refresh }: { view: View & { snapshot: RuntimeS
     globalConcurrency={null} runningCount={s.tasks.filter(t => t.status === 'running').length}
     attentionCount={s.tasks.filter(attention).length} pendingReviewCount={s.reviews.filter(r => !r.draftPrId).length}
     themeMode={mode ?? 'system'} onChangeThemeMode={setMode}
-    runtime={{ status: connection, action: <Tag text="読み取り専用" /> }}>
+    runtime={{ afterMobileNavigation: () => heading.current?.focus({ preventScroll: true }), status: connection, action: <Tag text="読み取り専用" /> }}>
     <Box className="runtime" data-revision={s.revision} data-observed-at={s.observedAt} data-feed={view.link}>
       <header>
-        <Typography component="h1">{title}</Typography>
+        <Typography ref={heading} tabIndex={-1} component="h1">{title}</Typography>
         <div className="meta">
           <Box component="span" sx={{ display: { sm: 'none' } }}>{connection}</Box>
           <span>rev. {s.revision}</span><time dateTime={new Date(s.observedAt).toISOString()}>{instant(s.observedAt)} JST</time>

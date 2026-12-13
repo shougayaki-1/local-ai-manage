@@ -11,7 +11,8 @@
 }
 .runtime .section-heading { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center }
 .runtime header { display:grid; grid-template-columns:minmax(0, 1fr) auto auto; align-items:center; gap:8px }
-.runtime h1 { font-size: clamp(1.5rem,2.1vw,1.95rem); font-weight: 670; letter-spacing: .002em }
+.runtime h1:focus-visible { outline:2px solid var(--mui-palette-primary-main); outline-offset:3px; border-radius:6px }
+.runtime h1 { width:fit-content; max-width:100%; font-size: clamp(1.5rem,2.1vw,1.95rem); font-weight: 670; letter-spacing: .002em }
 .runtime h2 { font-size: 1.05rem; font-weight: 670; letter-spacing: .005em }
 .runtime .meta { display: flex; gap: 10px; flex-wrap: wrap; color: var(--mui-palette-text-secondary); align-items: center; font-size: .8rem }
 .runtime section { display: grid; gap: 10px; min-width: 0; align-content: start }

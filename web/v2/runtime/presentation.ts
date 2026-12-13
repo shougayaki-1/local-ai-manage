@@ -1,4 +1,4 @@
-import type { Freshness, RuntimeSnapshot, TaskStatus } from '../../../src/v2/runtime-status/contract.ts';
+import type { AttemptStatus, Freshness, ProjectStatus, RuntimeSnapshot, TaskStatus } from '../../../src/v2/runtime-status/contract.ts';
 
 export const freshness: Record<Freshness, string> = {
   current: '最新', unknown: '不明', unavailable: '利用不能', unmeasured: '未計測',
@@ -60,4 +60,14 @@ export const poolWindow = (value: string | null) => {
   if (value === 'short') return '短期枠';
   if (value === 'daily' || value === 'day') return '日次枠';
   return value;
+};
+
+// A released *launch* is a consumed, still-occupied permission. Only a
+// cleared ownership run leaves the Gate idle. By contrast the reservation
+// belongs to the Domain, where "released" does mean it has been freed.
+export const gateState: Record<ProjectStatus['gate'], string> = {
+  idle: '予約なし', reserved: '予約中（占有中）', released: '起動許可済み（占有中）', reconciling: '照合待ち',
+};
+export const reserveState: Record<AttemptStatus['reservation'], string> = {
+  reserved: '予約済み', launching: '起動中', active: '使用中', reconciling: '照合待ち', released: '解放済み',
 };
