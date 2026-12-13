@@ -38,6 +38,10 @@ jobs:
           exit 126
           STUB
           chmod 700 "$scratch/bin/codex"
+          # Use the runner's installed Git directly, not the per-command /usr/bin/git Xcode shim.
+          git_bin="$(command -v git)"
+          if [[ "$git_bin" == /usr/bin/git ]]; then git_bin="$(xcrun --find git)"; fi
+          ln -s "$git_bin" "$scratch/bin/git"
           env -i HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C \
             PATH="$scratch/bin:$(dirname "$(command -v node)"):/usr/bin:/bin:/usr/sbin:/sbin" \
             /bin/bash -euo pipefail <<'VERIFY'
@@ -60,7 +64,22 @@ jobs:
           npm run typecheck
           npm run lint
           npm run build
-          npm test | tee "$TMPDIR/result.tap"
-          check_tap 476 2
+          # Run both Producer fixtures alone; preserve their per-child 30 second deadline.
+          failure=0
+          batch() {
+            minimum=$1
+            shift
+            node --experimental-strip-types --test --test-reporter=tap "$@" | tee "$TMPDIR/result.tap" || failure=1
+            check_tap "$minimum" 1 || failure=1
+          }
+          batch 4 test/producer.test.ts
+          rest=()
+          for file in test/*.test.ts; do
+            if [[ "$file" != test/producer.test.ts ]]; then rest+=("$file"); fi
+          done
+          batch 324 "${rest[@]}"
+          node --test --test-reporter=tap engine/care-record/*.test.mjs | tee "$TMPDIR/result.tap" || failure=1
+          check_tap 163 1 || failure=1
+          exit "$failure"
           VERIFY
           test ! -f "$scratch/bin/codex.blocked"
