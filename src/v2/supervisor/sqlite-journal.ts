@@ -1,3 +1,5 @@
+import { participate, SchedulerDatabase } from '../sqlite/database.ts';
+import { schema } from './schema.ts';
 import { closeSync, lstatSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -5,17 +7,6 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { sameLaunchIntent, validLaunchIntent } from '../launch-intent.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
 import type { Delivery, RecordState, SupervisorJournal } from './ports.ts';
-
-const schema = `
-CREATE TABLE launches(attempt TEXT PRIMARY KEY, repo TEXT NOT NULL, run TEXT NOT NULL,
-  state TEXT NOT NULL, UNIQUE(repo,run)) STRICT;
-CREATE TABLE deliveries(position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,
-  attempt TEXT NOT NULL REFERENCES launches(attempt), payload TEXT NOT NULL,
-  ack INTEGER NOT NULL DEFAULT 0 CHECK(ack IN (0,1))) STRICT;
-CREATE INDEX history ON deliveries(attempt,position);
-CREATE INDEX pending ON deliveries(attempt,position) WHERE ack=0;
-PRAGMA application_id=32001;
-PRAGMA user_version=1;`;
 
 function definition(db: DatabaseSync) {
   return db.prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all();
@@ -52,11 +43,20 @@ function check(state: RecordState, prior?: RecordState) {
     || terminal.reservationId !== intent.reservationId)) throw new Error('journal_terminal');
 }
 
-// A dedicated file. Never initialize a missing journal while reopening an existing installation.
+// Dedicated file or verified integrated connection. Never recreate a missing journal on reopen.
 export class SQLiteSupervisorJournal implements SupervisorJournal {
   private readonly db: DatabaseSync;
+  readonly #project?: (intent: LaunchIntent, item: Delivery) => void;
 
-  constructor(path: string, mode: 'create' | 'open' = 'open') {
+  constructor(path: string | SchedulerDatabase, mode: 'create' | 'open' = 'open',
+    project?: (intent: LaunchIntent, item: Delivery) => void) {
+    if (path instanceof SchedulerDatabase) {
+      if (mode !== 'open') throw new Error('journal_version');
+      this.db = path.db;
+      this.#project = project;
+      this.verify();
+      return;
+    }
     const directory = lstatSync(dirname(path));
     if (!directory.isDirectory() || directory.uid !== process.getuid?.() || directory.mode & 0o077) {
       throw new Error('journal_directory');
@@ -151,8 +151,13 @@ export class SQLiteSupervisorJournal implements SupervisorJournal {
   transaction<T>(intent: LaunchIntent, action: (entry: JournalEntry) => T): T {
     intent = structuredClone(intent);
     const db = this.db;
-    db.exec('BEGIN IMMEDIATE');
+    return participate(db, 'journal', () => this.apply(intent, action));
+  }
+
+  private apply<T>(intent: LaunchIntent, action: (entry: JournalEntry) => T): T {
+    const db = this.db;
     let active = true;
+    const project = this.#project;
     const guard = () => { if (!active) throw new Error('transaction_closed'); };
     try {
       const prior = this.read(intent);
@@ -178,6 +183,9 @@ export class SQLiteSupervisorJournal implements SupervisorJournal {
             return;
           }
           db.prepare('INSERT INTO deliveries(id,attempt,payload) VALUES (?,?,?)').run(item.id, intent.attemptId, payload);
+          // The scheduler's restrictive projection shares this commit, so a
+          // crash before Inbox delivery cannot leave stale sibling capacity.
+          project?.(structuredClone(intent), structuredClone(item));
           appended.push(structuredClone(item));
         },
         acknowledge(id) {
@@ -193,11 +201,7 @@ export class SQLiteSupervisorJournal implements SupervisorJournal {
       }
       if (state.terminal && !prior?.terminal && !appended.some(item => equal(item.report, state.terminal)
         && db.prepare('SELECT 1 FROM deliveries WHERE id=? AND ack=0').get(item.id))) throw new Error('terminal_delivery');
-      db.exec('COMMIT');
       return result;
-    } catch (error) {
-      if (db.isTransaction) db.exec('ROLLBACK');
-      throw error;
     } finally {
       active = false;
     }

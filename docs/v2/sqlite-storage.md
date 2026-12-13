@@ -1,5 +1,7 @@
 # SQLite 実行履歴と復元手順 (#25)
 
+[Scheduler #36](scheduler.md) は新規専用カタログでのみ台帳を同居させる。既存ファイルへの暗黙の移行や部分復元は禁止。
+
 対象は develop/v2 の [Domain](domain-model.md)、[Ownership](execution-ownership.md)、[設計監査](execution-audit.md)。v1 の起動経路、運用 DB とサービス設定は変更しない。Node 24.12.0 の node:sqlite で実装し、追加依存はない。この Node では ExperimentalWarning が出る。同期処理なので大きな履歴の検証や移行は専用プロセスで行う。
 
 ## ファイルと schema

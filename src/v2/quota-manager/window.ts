@@ -48,9 +48,14 @@ function recover(window: Window, observation: QuotaObservation, remaining: numbe
     && observation.observedAt >= window.limit.retryAt && now < observation.validUntil) window.limit = null;
 }
 
-/** The Account/Agent streams carry status only. They can lower, never create, capacity. */
-export function ingest(window: Window, pool: QuotaPool, sample: QuotaSample, now: number, statusOnly = false) {
+export type Reading = 'status' | 'measured' | 'skew';
+
+/** Status and skewed observations can lower, never create, capacity. Keep a
+ * skewed count only for conflict detection until a trusted measurement. */
+export function ingest(window: Window, pool: QuotaPool, sample: QuotaSample, now: number, mode: Reading | boolean = false) {
   validateSample(sample);
+  const reading = typeof mode === 'boolean' ? (mode ? 'status' : 'measured') : mode;
+  const statusOnly = reading !== 'measured';
   const { observation } = sample;
   const prior = window.sample?.observation ?? null;
   requireQuota(observation.poolId === pool.id && observation.topologyRevision === pool.revision, 'quota_topology');
@@ -60,12 +65,18 @@ export function ingest(window: Window, pool: QuotaPool, sample: QuotaSample, now
     if (!isDeepStrictEqual(prior, observation)) {
       window.conflict = prior.sequence;
       if (observation.status === 'limited') restrict(window, pool.id, observation.resetsAt, now);
-    } else if (!statusOnly && window.statusOnly) {
-      window.sample = sample;
-      window.statusOnly = false;
-      recover(window, observation, sample.remaining, now);
-      return true;
-    } else if (!statusOnly && sample.remaining !== window.sample?.remaining) window.conflict = prior.sequence;
+    } else if (reading !== 'status') {
+      if ((!window.statusOnly || window.sample?.remaining !== null) && sample.remaining !== window.sample?.remaining) {
+        window.conflict = prior.sequence;
+      } else if (window.statusOnly) {
+        window.sample = sample;
+        if (!statusOnly) {
+          window.statusOnly = false;
+          recover(window, observation, sample.remaining, now);
+          return true;
+        }
+      }
+    }
     return false;
   }
   if (acceptQuotaObservation(prior, observation, now) !== observation || prior && observation.observedAt < prior.observedAt) {
@@ -76,7 +87,7 @@ export function ingest(window: Window, pool: QuotaPool, sample: QuotaSample, now
   window.statusOnly = statusOnly;
   window.conflict = null;
   if (observation.status === 'limited') restrict(window, pool.id, observation.resetsAt, now);
-  else recover(window, observation, sample.remaining, now);
+  else if (!statusOnly) recover(window, observation, sample.remaining, now);
   return true;
 }
 
@@ -90,6 +101,6 @@ export function windowBlock(window: Window, now: number, required: number): Bloc
   const { observation, remaining } = window.sample;
   if (observation.observedAt > now || observation.validUntil <= now) return blocked('stale');
   if (observation.status !== 'available') return blocked('unavailable');
-  if (remaining === null) return blocked('capacity_unknown');
+  if (window.statusOnly || remaining === null) return blocked('capacity_unknown');
   return remaining < required ? blocked('capacity') : null;
 }

@@ -5,17 +5,18 @@ import { isTimestamp, sameRoute } from '../authority.ts';
 import { assertExecutionUpdate } from '../execution-store-invariants.ts';
 import type { QuotaObservation } from '../model.ts';
 import type { AttemptRelease, Clock } from '../ports.ts';
-import { blocked, preparation, requireQuota, validatePolicy, validatePreparation } from './contract.ts';
+import { blocked, preparation, requireQuota, validatePolicy, validatePreparation, validateSample } from './contract.ts';
 import type { Blocked, BlockReason, QuotaFacts, QuotaPolicy, QuotaPreparation, QuotaRequest, QuotaSample } from './contract.ts';
+import type { SchedulerDatabase } from '../sqlite/database.ts';
 import { Ledger } from './database.ts';
 import { emptyWindow, ingest, restrict, windowBlock } from './window.ts';
-import type { Window } from './window.ts';
+import type { Reading, Window } from './window.ts';
 
 export type { Blocked, BlockReason, QuotaFacts, QuotaPolicy, QuotaPreparation, QuotaRequest, QuotaSample };
 
 type Prepared = { kind: 'prepared'; replay: boolean };
-type Granted<K extends 'reserved' | 'authorized'> = { kind: K; facts: QuotaFacts };
-type Decision = Blocked | Prepared | Granted<'reserved'> | Granted<'authorized'>;
+type Granted<K extends 'reserved' | 'authorized' | 'projected'> = { kind: K; facts: QuotaFacts };
+type Decision = Blocked | Granted<'projected'> | Prepared | Granted<'reserved'> | Granted<'authorized'>;
 
 function gate(db: DatabaseSync, poolId: string): Window {
   return JSON.parse(String(db.prepare('SELECT gate FROM windows WHERE pool=?').get(poolId)?.gate));
@@ -52,7 +53,7 @@ function fingerprint(execution: AttemptRelease['execution']) {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-function record(db: DatabaseSync, policy: QuotaPolicy, sample: QuotaSample, now: number, statusOnly: boolean) {
+function record(db: DatabaseSync, policy: QuotaPolicy, sample: QuotaSample, now: number, reading: Reading) {
   const o = sample.observation;
   const pool = policy.pools.find(p => p.id === o.poolId);
   requireQuota(pool, 'quota_topology');
@@ -66,13 +67,13 @@ function record(db: DatabaseSync, policy: QuotaPolicy, sample: QuotaSample, now:
     }
     return false;
   }
-  const changed = ingest(window, pool, sample, now, statusOnly);
+  const changed = ingest(window, pool, sample, now, reading);
   save(db, pool.id, window);
   return changed;
 }
 
 function project(db: DatabaseSync, policy: QuotaPolicy, observation: QuotaObservation, now: number) {
-  return record(db, policy, { observation, remaining: null, source: 'official' }, now, true);
+  return record(db, policy, { observation, remaining: null, source: 'official' }, now, 'status');
 }
 
 function align(db: DatabaseSync, policy: QuotaPolicy, pre: QuotaPreparation, expected: readonly QuotaObservation[], now: number) {
@@ -139,7 +140,7 @@ export class QuotaManager {
   readonly #ledger: Ledger;
   readonly #clock: Clock;
 
-  constructor(path: string, clock: Clock) {
+  constructor(path: string | SchedulerDatabase, clock: Clock) {
     this.#ledger = new Ledger(path);
     this.#clock = clock;
   }
@@ -166,11 +167,20 @@ export class QuotaManager {
 
   observe(input: QuotaSample) {
     const sample = snapshot(input);
-    return this.#ledger.write(db => {
+    if (this.#ledger.integrated) validateSample(sample);
+    const result = this.#ledger.write(db => {
       const now = clockAt(db, this.#clock);
-      requireQuota(now !== null, 'quota_clock');
-      return record(db, configuration(db), sample, now, false);
+      if (now !== null) return record(db, configuration(db), sample, now, 'measured');
+      if (this.#ledger.integrated) {
+        const high = Number(db.prepare('SELECT high FROM control').get()?.high);
+        // Even "available" may be a lower balance than the old reading.
+        // Retain the sequence and any count, never spend it on a skewed clock.
+        record(db, configuration(db), sample, high, 'skew');
+      }
+      return null;
     });
+    requireQuota(result !== null, 'quota_clock');
+    return result;
   }
 
   /** Forward normalized runtime evidence as soon as received, not only at successful exit. */
@@ -178,6 +188,13 @@ export class QuotaManager {
     const observation = snapshot(input);
     return this.#ledger.write(db => {
       const now = clockAt(db, this.#clock);
+      // An integrated status-only report cannot grant units or reset a
+      // restriction. Keep the negative evidence on a slow reporting client
+      // without lowering the ledger's clock. Admission and numeric grants
+      // still require a fresh local read at or above this high-water mark.
+      if (now === null && this.#ledger.integrated) {
+        return project(db, configuration(db), observation, Number(db.prepare('SELECT high FROM control').get()?.high));
+      }
       requireQuota(now !== null, 'quota_clock');
       return project(db, configuration(db), observation, now);
     });
@@ -187,6 +204,11 @@ export class QuotaManager {
   pending(): { preparation: QuotaPreparation; gateRunId: string | null }[] {
     return this.#ledger.write(db => db.prepare("SELECT binding,run FROM holds WHERE state='held' ORDER BY rowid")
       .all().map(row => ({ preparation: JSON.parse(String(row.binding)), gateRunId: row.run as string | null })));
+  }
+
+  /** Check current observations for #37 planning. Never create or consume a reservation. */
+  preview(request: QuotaPreparation, expected: readonly QuotaObservation[]): Granted<'projected'> | Blocked {
+    return this.#admit('preview', request, expected) as Granted<'projected'> | Blocked;
   }
 
   prepare(request: QuotaPreparation, expectedObservations?: readonly QuotaObservation[]): Prepared | Blocked {
@@ -206,7 +228,24 @@ export class QuotaManager {
     return this.#admit('launch', request, expectedObservations) as Granted<'authorized'> | Blocked;
   }
 
-  #admit(operation: 'prepare' | 'bind' | 'reserve' | 'launch', input: QuotaRequest | QuotaPreparation,
+  /** Post-commit veto only: no projection, credit, hold or writer lock.
+   * The Scheduler owns one coherent read snapshot for all these checks. */
+  checkHeld(pre: QuotaPreparation, run: string, expected: readonly QuotaObservation[]): Granted<'authorized'> | Blocked {
+    const { db, integrated } = this.#ledger;
+    requireQuota(integrated && db.isTransaction, 'quota_boundary');
+    const now = this.#clock.now();
+    if (!isTimestamp(now) || !db.prepare('SELECT 1 FROM control WHERE high<=?').get(now)) return blocked('clock');
+    const hold = db.prepare("SELECT binding FROM holds WHERE reservation=? AND run=? AND state='held'")
+      .get(pre.spec.reservationId, run);
+    if (!hold || !isDeepStrictEqual(JSON.parse(String(hold.binding)), pre)) return blocked('binding');
+    const result = assess(db, configuration(db), pre, true, now);
+    if (result.kind === 'blocked') return result;
+    if (expected.length !== result.facts.observations.length || !result.facts.observations.every(o =>
+      expected.some(value => isDeepStrictEqual(o, value)))) return blocked('observation_mismatch');
+    return { kind: 'authorized', facts: result.facts };
+  }
+
+  #admit(operation: 'preview' | 'prepare' | 'bind' | 'reserve' | 'launch', input: QuotaRequest | QuotaPreparation,
     expectedObservations?: readonly QuotaObservation[]): Decision {
     let pre: QuotaPreparation;
     let expected: readonly QuotaObservation[] | undefined;
@@ -214,11 +253,11 @@ export class QuotaManager {
     try {
       const copy = snapshot(input);
       if ('intent' in copy) {
-        if (operation === 'prepare') return blocked('binding');
+        if (operation === 'prepare' || operation === 'preview') return blocked('binding');
         pre = preparation(copy);
         run = copy.intent.gateRunId;
       } else {
-        if (operation !== 'prepare') return blocked('binding');
+        if (operation !== 'prepare' && operation !== 'preview') return blocked('binding');
         pre = copy;
       }
       validatePreparation(pre);
@@ -239,6 +278,7 @@ export class QuotaManager {
         .all(reservationId, attemptId, repositoryId, run);
       const hold = prior[0];
       if (hold) {
+        if (operation === 'preview') return blocked('binding');
         if (prior.length !== 1 || !isDeepStrictEqual(JSON.parse(String(hold.binding)), pre)
           || hold.run !== null && hold.run !== run) return blocked('binding');
         if (hold.state !== 'held') return blocked('settled');
@@ -261,6 +301,7 @@ export class QuotaManager {
       if (!aligned) return blocked('observation_mismatch');
       const result = assess(db, policy, pre, !!hold, now);
       if (result.kind === 'blocked') return result;
+      if (operation === 'preview') return { kind: 'projected', facts: result.facts };
       if (!hold) {
         db.prepare(`INSERT INTO holds(reservation,attempt,task,repo,run,binding,budget,cost,state,created)
           VALUES(?,?,?,?,?,?,?,?,'held',?)`).run(reservationId, attemptId, scope.taskId, repositoryId,

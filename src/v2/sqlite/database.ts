@@ -1,5 +1,11 @@
+import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
+import { schema as quotaSchema } from '../quota-manager/schema.ts';
+import { schema as supervisorSchema } from '../supervisor/schema.ts';
+import { schedulerSchema } from '../scheduler/schema.ts';
+import { manifestSchema, position, seal, verifyManifest, type Position } from '../scheduler/checkpoint.ts';
 import { DatabaseSync } from 'node:sqlite';
-import { realpathSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { RepositoryAdmission } from '../execution-ownership/gate.ts';
 
@@ -37,10 +43,10 @@ function catalog(db: DatabaseSync) {
   return db.prepare('SELECT type,name,tbl_name,sql FROM main.sqlite_schema ORDER BY type,name').all();
 }
 
-function reference() {
+function reference(schemaSql: string) {
   const db = new DatabaseSync(':memory:');
   try {
-    db.exec(migration1);
+    db.exec(schemaSql);
     const schema = catalog(db);
     db.exec('ANALYZE');
     return { plain: JSON.stringify(schema), analyzed: JSON.stringify(catalog(db)),
@@ -48,14 +54,20 @@ function reference() {
   } finally { db.close(); }
 }
 
-const expected = reference();
+const expected = reference(migration1);
+const parts = migration1 + quotaSchema + supervisorSchema + schedulerSchema;
+const names = new Set(reference(parts).tables);
+const integratedSql = parts + manifestSchema([...names]);
+const integrated = reference(integratedSql);
+const generations = new WeakMap<DatabaseSync, string>();
 export const tables = Object.freeze(expected.tables);
 
-function validateSchema(db: DatabaseSync) {
+function validateSchema(db: DatabaseSync, scheduler = generations.has(db)) {
+  const catalogRef = scheduler ? integrated : expected;
   const definition = JSON.stringify(catalog(db));
-  if (definition !== expected.plain && definition !== expected.analyzed
+  if (definition !== catalogRef.plain && definition !== catalogRef.analyzed
     || db.prepare('PRAGMA user_version').get()?.user_version !== 1
-    || db.prepare('PRAGMA application_id').get()?.application_id !== 25001
+    || db.prepare('PRAGMA application_id').get()?.application_id !== (scheduler ? 36001 : 25001)
     || db.prepare('PRAGMA foreign_keys').get()?.foreign_keys !== 1
     || db.prepare('PRAGMA synchronous').get()?.synchronous !== 2
     || db.prepare('PRAGMA trusted_schema').get()?.trusted_schema !== 0) {
@@ -74,8 +86,10 @@ export function transaction<T>(db: DatabaseSync, action: () => T, deferred = fal
       validateSchema(db);
       if (db.prepare('PRAGMA journal_mode').get()?.journal_mode !== mode) throw new Error('wal_unavailable');
     }
-    const result = action();
-    if (result instanceof Promise) throw new Error('async_transaction');
+    const generation = generations.get(db);
+    const before = generation ? position(db, generation) : null;
+    const result = synchronous(action);
+    if (before) seal(db, names, before);
     db.exec('COMMIT');
     return result;
   } catch (error) {
@@ -120,7 +134,7 @@ export function openDatabase(path: string) {
 }
 
 // Only the independent lock file spans awaits. A process exit releases its SQLite lock.
-export function admissionFor(path: string): RepositoryAdmission {
+export function admissionFor(path: string, tryNow = false): RepositoryAdmission {
   const base = realpathSync(path);
   return async (repo, action) => {
     if (!/^[1-9][0-9]*$/.test(repo)) throw new Error('repository_id');
@@ -131,7 +145,7 @@ export function admissionFor(path: string): RepositoryAdmission {
           lock.exec('BEGIN IMMEDIATE');
           break;
         } catch (error) {
-          if ((error as { errcode?: number }).errcode !== 5) throw error;
+          if (tryNow || (error as { errcode?: number }).errcode !== 5) throw error;
           await delay(5 + Math.random() * 10);
         }
       }
@@ -141,3 +155,117 @@ export function admissionFor(path: string): RepositoryAdmission {
     }
   };
 }
+
+function synchronous<T>(action: () => T): T {
+  const result = action();
+  if (result && typeof (result as { then?: unknown }).then === 'function') {
+    void Promise.resolve(result).catch(() => {});
+    throw new Error('async_transaction');
+  }
+  return result;
+}
+
+type Role = 'authorization' | 'scheduler' | 'journal' | 'gate' | 'inbox' | 'quota';
+const active = new WeakMap<DatabaseSync, Role>();
+const permitted: Record<Role, readonly Role[]> = {
+  scheduler: ['gate', 'quota'], journal: ['inbox', 'gate', 'quota'], gate: ['authorization'], authorization: ['quota'], quota: [], inbox: [],
+};
+
+// Only the integrated database can enlist a synchronous participant. Do not
+// infer authority to join from db.isTransaction (e.g., an unrelated callback).
+// The outer operation owns the only BEGIN/COMMIT. The Gate converts exceptions
+// to denials, so participant failure must roll back its own partial effects.
+export function participate<T>(db: DatabaseSync, role: Role, operation: () => T): T {
+  if (!generations.has(db)) return transaction(db, operation);
+  const parent = active.get(db);
+  const run = () => {
+    active.set(db, role);
+    try { return synchronous(operation); }
+    finally {
+      if (parent) active.set(db, parent);
+      else active.delete(db);
+    }
+  };
+  if (!parent) return transaction(db, run);
+  if (!permitted[parent].includes(role) || !db.isTransaction) throw new Error('scheduler_reentry');
+  db.exec('SAVEPOINT participant');
+  try {
+    const result = run();
+    db.exec('RELEASE participant');
+    return result;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK TO participant; RELEASE participant');
+    throw error;
+  }
+}
+
+function privateFile(path: string, create: boolean) {
+  const directory = lstatSync(dirname(path));
+  if (!directory.isDirectory() || directory.uid !== process.getuid?.() || directory.mode & 0o077) {
+    throw new Error('scheduler_directory');
+  }
+  if (create) closeSync(openSync(path, 'wx', 0o600));
+  const file = lstatSync(path);
+  if (!file.isFile() || file.nlink !== 1 || file.uid !== directory.uid || file.mode & 0o077) throw new Error('scheduler_file');
+}
+
+/** Only the controller owns this connection. Never expose it to a worker or caller of the Scheduler. */
+export class SchedulerDatabase {
+  readonly db: DatabaseSync;
+  readonly generation: string;
+
+  constructor(path: string, mode: 'create' | Position) {
+    privateFile(path, mode === 'create');
+    const db = this.db = new DatabaseSync(path, { timeout: 5000 });
+    const generation = this.generation = mode === 'create' ? randomUUID() : mode.generation;
+    try {
+      db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF');
+      transaction(db, () => {
+        if (mode === 'create') {
+          db.exec(integratedSql);
+          db.prepare('INSERT INTO scheduler_stamp VALUES(1,?,0,?,?)').run(generation, '0'.repeat(64), '0'.repeat(64));
+        }
+        validateSchema(db, true);
+        const stamp = position(db, generation);
+        if (mode !== 'create' && (!Number.isSafeInteger(mode.revision) || mode.revision < 1
+          || stamp.revision < mode.revision
+          || db.prepare('SELECT root FROM scheduler_commits WHERE revision=?').get(mode.revision)?.root !== mode.root)) {
+          throw new Error('scheduler_rollback');
+        }
+        verifyManifest(db, names, stamp);
+      }, true);
+      if (db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode !== 'wal') throw new Error('wal_unavailable');
+      modes.set(db, 'wal');
+      generations.set(db, generation);
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  // Separate committed reader: view() must never see the writer's uncommitted rows,
+  // not even if an observation callback asks for a view during admission.
+  reader(path: string) {
+    const db = new DatabaseSync(path, { timeout: 5000, readOnly: true });
+    try {
+      db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF');
+      modes.set(db, 'wal');
+      generations.set(db, this.generation);
+      transaction(db, () => position(db, this.generation), true);
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  assertBooking() {
+    if (active.get(this.db) !== 'scheduler' || !this.db.isTransaction) throw new Error('scheduler_transaction');
+  }
+
+  write<T>(action: () => T): T { return participate(this.db, 'scheduler', action); }
+
+  position() { return transaction(this.db, () => position(this.db, this.generation), true); }
+}
+
+export { privateFile };

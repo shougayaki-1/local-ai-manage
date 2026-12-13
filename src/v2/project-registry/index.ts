@@ -44,7 +44,7 @@ export interface ProjectPort {
 
 type Registered = { project: Project; profile: Profile };
 type ProjectFacts = Pick<DispatchFacts, 'now' | 'approvedRoute' | 'observedWorktree' | 'observedDiff'
-  | 'projectPaused' | 'projectEnabled' | 'requiredApprovals'>;
+  | 'projectPaused' | 'projectEnabled' | 'requiredApprovals'> & Readonly<{ projectValidUntil: number }>;
 
 export class ProjectRegistry {
   readonly #catalog: readonly Profile[];
@@ -197,7 +197,7 @@ export class ProjectRegistry {
   launch(input: RunSpec): ProjectFacts {
     const spec = copyData(input);
     const { current, now, profile, route } = this.#check('launch', spec, spec.diff);
-    return { now, projectEnabled: true, projectPaused: false, approvedRoute: route,
+    return { now, projectValidUntil: current.validUntil, projectEnabled: true, projectPaused: false, approvedRoute: route,
       observedWorktree: structuredClone(current.worktree), observedDiff: spec.diff,
       requiredApprovals: profile.implement.map(category => ({ operation: 'implement', category, diff: spec.diff })) };
   }

@@ -1,5 +1,7 @@
 # #34 利用枠の観測と永続予約
 
+[Scheduler #36](scheduler.md) の新規統合 DB では hold と Domain 予約を同一 transaction で確定する。単独 DB の契約は変更しない。
+
 [QuotaManager](../../src/v2/quota-manager/index.ts) は**指定されたリモートルートの可否**だけを扱う。
 利用可能な別アカウント、モデル、従量課金サービスを探さない。Worker の起動、Task の再キュー、
 人間の承認、プロバイダーへのアクセスは行わない。ローカル推論には既存の MachineCapacity を使う。
