@@ -30,8 +30,19 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
   let guard: Guard | undefined;
   const authorized = () => { check(guard, 'forbidden'); guard(); };
   const processes = isolatedWorkers(source, projects.resolve, () => fixture.ledger, faults, authorized);
+  let recovery: { intent: LaunchIntent; permit: Guard } | undefined;
   const fixture = await Scheduler.controlFixture(source.policy, {
-    ...source.services, host: processes.host, external: processes.external, projects: projects.projects,
+    ...source.services, host: processes.host, projects: projects.projects,
+    external: { async verify(record) {
+      const command = recovery;
+      if (command) {
+        check(equal(command.intent, record.intent), 'forbidden');
+        command.permit();
+      }
+      const proof = await processes.external.verify(record);
+      command?.permit();
+      return proof;
+    } },
     runtime(spec) { authorized(); return projects.find(spec).runtime; },
     feed: { async seal(channel, key) {
       const work = manifests.flatMap(m => m.items).find(w => w.spec.attemptId === channel.intent.attemptId);
@@ -42,6 +53,7 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
   }, [], (kind, intent) => {
     // There is no stop or launch API on the Agent. Automatic settlement can
     // record a witnessed exit even after the requesting browser disconnects.
+    if (recovery) { check(equal(recovery.intent, intent), 'forbidden'); recovery.permit(); }
     check(kind === 'reconcile' && manifests.some(m => m.slot.repositoryId === intent.repositoryId
       && m.items.some(w => w.spec.attemptId === intent.attemptId && w.row.task.id === intent.taskId)), 'forbidden');
   });
@@ -153,7 +165,10 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
         if (held.has(attempt.id)) {
           offer('reconcile', null, async permit => {
             permit();
-            check((await scheduler.recover(intent, note())).kind === 'settled', 'reconciling');
+            check(!recovery, 'busy');
+            recovery = { intent, permit };
+            try { check((await scheduler.recover(intent, note())).kind === 'settled', 'reconciling'); }
+            finally { recovery = undefined; }
             held.delete(attempt.id);
             check(await retain(work, intent), 'evidence_required');
           }, work);
@@ -162,7 +177,12 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
         if (project.gate !== 'idle' || !attempt.gateConfirmed || attempt.pendingReports || attempt.reservation !== 'released') continue;
         const review = frame.reviews.find(r => r.taskId === task.id);
         const diff = ledger.artifact(intent);
-        if (!review?.diff || !diff || review.checkpointId !== diff.checkpointId || review.draftPrId) continue;
+        if (!review?.diff || !diff || review.checkpointId !== diff.checkpointId) continue;
+        if (review.draftPrId) {
+          // Keep evidence inspectable; this disabled choice cannot re-run verification.
+          offer('verify', 'already_complete', async () => { throw Error('already_complete'); }, work, diff);
+          continue;
+        }
         if (review.verification === 'unmeasured') {
           offer('verify', null, permit => desk.verify(cursor, intent, permit), work, diff);
           continue;

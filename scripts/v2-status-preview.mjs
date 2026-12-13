@@ -4,11 +4,12 @@ import { openStatusServer } from '../src/v2/runtime-status/server.ts';
 import { scenario } from '../test/fixtures/runtime-status.ts';
 
 const [option, webRoot, ...extra] = process.argv.slice(2);
-const operations = extra.length === 1 && extra[0] === '--operations';
+const canary = extra.length === 1 && extra[0] === '--canary';
+const operations = canary || extra.length === 1 && extra[0] === '--operations';
 if (option !== '--web' || !webRoot || (extra.length && !operations) || !statSync(join(webRoot, 'index.html')).isFile()) {
-  throw new Error('Build the trusted GUI first, then run with --web dist/runtime [--operations]');
+  throw new Error('Build the trusted GUI first, then run with --web dist/runtime [--operations | --canary]');
 }
-const fixture = operations
+const fixture = canary ? await (await import('../test/fixtures/runtime-canary.ts')).canaryScenario() : operations
   ? await (await import('../test/fixtures/runtime-controls.ts')).controlScenario(Date.now, {}, { workbench: true })
   : await scenario();
 let local;

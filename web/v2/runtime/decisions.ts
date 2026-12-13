@@ -11,7 +11,7 @@ export const nextAction: Record<NextStep, string> = {
   launch_issue: '実行設定を確認', queue: '開発を依頼', configure: '実行設定を選ぶ', resume_project: '再開を検討', enable_project: '有効化を検討',
   progress: '進捗を確認', quota_wait: '利用枠を確認', auth_error: '認証状況を確認', reconcile: '終了状態を再照合',
   native_resume: '再開方法を確認', verify: '差分を確認・検証', handoff: '修正を依頼', approve: '内容を確認して承認',
-  review_held: '保留中', changes_requested: '修正依頼済み',
+  request_changes: '指摘を確認', review_held: '保留中', changes_requested: '修正依頼済み',
   publish: '合成Draft PRを確認', published: '作成結果を確認', blocked: '停止理由を確認', waiting: '待機理由を確認', done: '成果を確認',
 };
 export function nextReason(a: IssueAdvice, t: TaskStatus) {
@@ -27,6 +27,7 @@ export function nextReason(a: IssueAdvice, t: TaskStatus) {
     native_resume: '中断したセッションを再開できます。',
     verify: '保存された変更に検証結果がありません。',
     handoff: '検証に失敗しました。変更内容を確認して修正を依頼できます。',
+    request_changes: '検証に失敗しました。変更解説と指摘内容を確認してください。',
     review_held: '判断を保留しています。解除しても承認にはなりません。',
     changes_requested: '修正依頼を記録しました。自動で修正は始まりません。',
     approve: '検証と合成の独立レビューが済み、あなたの承認を待っています。',

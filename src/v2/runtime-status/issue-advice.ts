@@ -33,7 +33,7 @@ export function issueAdvice(frame: RuntimeSnapshot, actions: readonly ActionOpti
     if (task.recovery === 'review') return result('blocked', true);
     // Only the explicit evidence-recheck port signals a human decision.
     // A transient "reconciling" status alone must not generate an Inbox item.
-    if (task.recovery === 'reconciling' || task.status === 'reconcile_required') {
+    if (available('reconcile') || task.recovery === 'reconciling' || task.status === 'reconcile_required') {
       return available('reconcile') ? choose('reconcile', 'reconcile', true) : result('waiting');
     }
     if (attempt && ['reserved', 'launching', 'running'].includes(attempt.status)) return result('progress');
@@ -58,7 +58,8 @@ export function issueAdvice(frame: RuntimeSnapshot, actions: readonly ActionOpti
     }
     if (review?.disposition === 'held') return choose('release_review', 'review_held', false);
     if (review?.disposition === 'changes_requested') return choose('withdraw_changes', 'changes_requested', false);
-    if (review?.verification === 'failed') return choose('handoff', 'handoff', true);
+    if (review?.verification === 'failed') return !option('handoff') && available('request_changes')
+      ? choose('request_changes', 'request_changes', true) : choose('handoff', 'handoff', true);
     if (review?.verification === 'unmeasured') return choose('verify', 'verify', true);
     if (review?.verification === 'passed') {
       if (independent?.verdict !== 'accepted' || independent.validUntil <= frame.observedAt) return result('blocked');

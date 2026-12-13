@@ -20,7 +20,7 @@ export type ReviewDiff = { base: string; head: string; digest: string; body: str
 export type Priority = 1 | 2 | 3; // Same order as Scheduler.order: high, normal, low.
 export type NextStep = 'queue' | 'launch_issue' | 'configure' | 'resume_project' | 'enable_project' | 'progress'
   | 'quota_wait' | 'auth_error' | 'reconcile' | 'native_resume' | 'verify' | 'handoff'
-  | 'review_held' | 'changes_requested' | 'approve' | 'publish' | 'published' | 'blocked' | 'waiting' | 'done';
+  | 'review_held' | 'request_changes' | 'changes_requested' | 'approve' | 'publish' | 'published' | 'blocked' | 'waiting' | 'done';
 export type IndependentReview = {
   source: 'synthetic-independent-v1';
   verdict: 'accepted' | 'rejected';
