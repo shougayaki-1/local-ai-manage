@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from 'react';
+import { createContext, useContext, useLayoutEffect, useRef, useState } from 'react';
 import {
   Alert, Box, Button, Checkbox, FormControlLabel, FormLabel, Radio, RadioGroup, Stack, Typography,
 } from '@mui/material';
@@ -23,11 +23,21 @@ type Target = { kind: string; id: string };
 export function OperationNotice() {
   const { s, operation, operator } = useOperations();
   const { notice, stage } = operation;
+  const alert = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // Submitting removes the focused control. Keep Escape/Tab inside
+    // the detail dialog rather than dropping focus onto the document.
+    const node = alert.current;
+    if (node?.closest('[role="dialog"]') && notice && (stage === 'ready' || stage === 'unavailable')) {
+      node.focus({ preventScroll: true });
+      node.scrollIntoView({ block: 'nearest' });
+    }
+  }, [notice, stage]);
   if (s.readOnly || stage === 'hidden') return null;
   if (stage === 'sending') return <Alert role="status" severity="info">操作を送信中です。</Alert>;
   if (stage === 'confirming') return <Alert role="status" severity="info">保存された状態を照合しています。</Alert>;
   if (!notice) return null;
-  return <Alert role={notice.severity === 'success' ? 'status' : 'alert'} severity={notice.severity}
+  return <Alert ref={alert} tabIndex={-1} role={notice.severity === 'success' ? 'status' : 'alert'} severity={notice.severity}
     onClose={stage === 'unavailable' ? undefined : operator.dismiss} closeText="通知を閉じる">{notice.subject && <strong>{notice.subject}： </strong>}{notice.message}</Alert>;
 }
 
@@ -77,7 +87,7 @@ function Choice({ options }: { options: ActionOption[] }) {
         const name = account?.alias ?? (r.accountId ? short(r.accountId) : '未指定');
         const tool = agent ? agentName[agent.kind] + ' ' + short(r.agentId) : short(r.agentId);
         return <FormControlLabel key={o.id} value={o.id} control={<Radio size="small" />} disabled={!!why}
-          label={<span className="choice-label"><strong>アカウント：{name} · エージェント：{tool}</strong>
+          label={<span className="choice-label"><strong>アカウント：{name}<span className="agent-choice">エージェント：{tool}</span></strong>
             <span>モデル：<code>{r.model}</code> · 推論強度：<code>{r.effort}</code></span>
             {why && <small>{operationReason[why]}</small>}</span>} />;
       })}
@@ -114,6 +124,7 @@ function BoundOptions({ options, target }: { options: ActionOption[]; target: Ta
   const [reviewed, setReviewed] = useState(false);
   const routes = options.filter(o => o.kind === 'select_project_route' || o.kind === 'select_issue_route');
   const items = options.filter(o => !routes.includes(o));
+  const visible = items.filter(o => o.reason !== 'already_complete');
   const evidence = items.find(o => o.diff);
   const diff = evidence && exactDiff(s, evidence);
   const consent = items.some(o => o.kind === 'approve' && !blocked(s, o));
@@ -125,10 +136,10 @@ function BoundOptions({ options, target }: { options: ActionOption[]; target: Ta
     {review && diff && <Typography variant="body2" sx={{ fontWeight: 650 }}>検証：{verification[review.verification]} · {review.approval === 'unmeasured' ? '承認：未計測' : approval[review.approval]}</Typography>}
     {consent && diff && <FormControlLabel control={<Checkbox checked={reviewed} onChange={(_, value) => setReviewed(value)} />}
       label="この差分と検証結果を確認しました" />}
-    {items.length > 0 && <div className="inline-actions">
-      {items.map(o => <Control key={o.id} option={o} reviewed={reviewed} />)}
+    {visible.length > 0 && <div className="inline-actions">
+      {visible.map(o => <Control key={o.id} option={o} reviewed={reviewed} />)}
     </div>}
-    {!options.length && <Typography variant="body2" color="text.secondary">
+    {!visible.length && !routes.length && <Typography variant="body2" color="text.secondary">
       {review?.draftPrId ? '合成Draft PRを作成済みです。' : 'この状態で利用できる操作はありません。'}
     </Typography>}
     {target.kind === 'review' && <Typography variant="body2" color="text.secondary">承認はこの差分だけに適用されます。GitHubへの送信やマージは行いません。</Typography>}

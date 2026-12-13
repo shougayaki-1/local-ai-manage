@@ -1,40 +1,22 @@
 // End-to-end, loopback only. The synthetic preview is a child process. Its
 // one-use URL is never written to the report or passed in command arguments.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
+import { localPreview } from './local-preview.mjs';
 import { chromium } from 'playwright';
 
 const output = process.env.RUNTIME_GUI_SCREENSHOTS;
 if (output) await mkdir(output, { recursive: true });
-const preview = spawn(process.execPath, ['scripts/v2-status-preview.mjs', '--web', 'dist/runtime'], {
-  stdio: ['ignore', 'pipe', 'ignore'],
-});
-const lines = createInterface({ input: preview.stdout });
+const preview = localPreview();
 const problems = new Set();
 const sections = [
   ['dashboard', 'ダッシュボード'], ['projects', 'プロジェクト'], ['issues', 'Issue'], ['sessions', 'セッション'],
   ['agents', 'エージェント'], ['reviews', 'レビュー'], ['settings', '設定'],
 ];
 let browser;
-async function launchUrl() {
-  let timeout;
-  try {
-    const first = await Promise.race([
-      once(lines, 'line'), once(preview, 'exit').then(() => { throw Error('Synthetic preview stopped before bootstrap'); }),
-      new Promise((_, reject) => { timeout = setTimeout(() => reject(Error('Preview launch timed out')), 30000); }),
-    ]);
-    const url = new URL(first[0]);
-    if (url.hostname !== '127.0.0.1' || url.protocol !== 'http:' || !url.hash || !url.port || url.search || url.username || url.password)
-      throw Error('Expected a loopback-only, one-use preview');
-    return url;
-  } finally { clearTimeout(timeout); }
-}
 try {
-  const entry = await launchUrl();
+  const entry = await preview.launchUrl();
   browser = await chromium.launch({ executablePath: process.env.RUNTIME_GUI_CHROMIUM });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce', locale: 'ja-JP' });
   const page = await context.newPage();
@@ -204,11 +186,5 @@ try {
   console.log('PASS: local authenticated launch, live snapshot and SSE, no fixture fallback or external requests.');
 } finally {
   if (browser) await browser.close();
-  lines.close();
-  if (preview.exitCode === null && preview.signalCode === null) {
-    const exit = once(preview, 'exit');
-    preview.kill();
-    const [code] = await exit;
-    assert.equal(code, 0, 'Synthetic fixture must close cleanly');
-  }
+  await preview.close();
 }

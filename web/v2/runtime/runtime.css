@@ -73,7 +73,9 @@
 .controls .chooser { display:grid; justify-items:start; gap:8px; min-width:0 }
 .controls .choice-label { display:grid; gap:2px; font-size:.86rem; line-height:1.6; padding-block:6px }
 .controls .MuiFormControlLabel-root { max-width:100%; margin-right:0 }
-.controls .MuiFormControlLabel-label.Mui-disabled { color:var(--mui-palette-text-secondary) }
+.controls .Mui-disabled .choice-label, .controls .MuiButton-root.Mui-disabled { color:var(--mui-palette-text-secondary) }
+.controls .agent-choice { display:inline-block; margin-left:1em }
+@media(max-width:600px) { .controls .agent-choice { display:block; margin-left:0 } }
 .controls .saved-diff { max-width:100%; margin:10px 0; border:1px solid var(--mui-palette-divider); border-radius:12px; padding-block:8px; background:var(--mui-palette-m3-surfaceContainerLowest); font-size:.84rem; white-space:pre-wrap; overflow-wrap:anywhere }
 .controls .saved-diff span { display:block; padding:1px 12px; min-height:1.3em }
 .controls .saved-diff span:last-child:empty { display:none }
