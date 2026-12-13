@@ -1,6 +1,11 @@
 import { isDeepStrictEqual as equal } from 'node:util';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { catalogView, type CatalogEntry } from '../runtime-status/catalog.ts';
+import { RuntimeStatus } from '../runtime-status/store.ts';
 import type { DatabaseSync } from 'node:sqlite';
-import { isTimestamp, launchBlock } from '../authority.ts';
+import { isTimestamp, launchBlock, sameRoute } from '../authority.ts';
 import type { LaunchDependencies } from '../execution-ownership/coordinator.ts';
 import { assertStartInput, OwnershipGate, type RepositoryAdmission } from '../execution-ownership/gate.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
@@ -28,6 +33,8 @@ import { save, verifySet } from './restore.ts';
 export type { Control, Dispatch, Hold, Policy, Recovered, RecoveryDecision, Runtime, Services, Ticket } from './ports.ts';
 export type { Position } from './checkpoint.ts';
 export { restoreBackup, type Backup } from './restore.ts';
+
+const synthetic = Symbol('disposable-preview');
 
 type Grant = { intent: LaunchIntent; basis?: Basis; execution: Execution };
 
@@ -86,10 +93,37 @@ export class Scheduler {
   // the call that received the successful booking commit, never after reopen.
   readonly #launches = new Map<string, Grant>();
 
-  constructor(path: string, mode: 'create' | Position, input: Policy, services: Services) {
+  /** Isolated synthetic harness only. No path, database or restore argument. */
+  static synthetic(policy: Policy, services: Services, entries: readonly CatalogEntry[] = []) {
+    const dir = mkdtempSync(join(tmpdir(), 'lam-synthetic-status-'));
+    try {
+      const input = structuredClone(entries);
+      for (const { spec } of input) {
+        ensure(sameRoute(services.projects.routeFor(spec.scope, spec.stage), spec.route), 'fixture_route');
+      }
+      const scheduler = new Scheduler(join(dir, 'demo.sqlite'), 'create', policy, services, { id: synthetic, input });
+      const { system, policy: installed } = scheduler.#ctx;
+      let display: RuntimeStatus;
+      try { display = new RuntimeStatus(scheduler.#reader, system.generation, installed, services.clock); }
+      catch (error) { scheduler.close(); throw error; }
+      let closed = false;
+      return { scheduler, display, close() {
+        if (closed) return;
+        closed = true;
+        try { scheduler.close(); }
+        finally { rmSync(dir, { recursive: true, force: true }); }
+      } };
+    } catch (error) {
+      rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  constructor(path: string, mode: 'create' | Position, input: Policy, services: Services,
+    profile?: { id: typeof synthetic; input: readonly CatalogEntry[] }) {
     const policy = copyData(input);
     validatePolicy(policy);
-    const system = new SchedulerDatabase(path, mode);
+    const system = new SchedulerDatabase(path, mode, profile?.id === synthetic);
     const db = system.db;
     try {
       const quota = new QuotaManager(system, services.clock);
@@ -103,6 +137,10 @@ export class Scheduler {
           ensure(isTimestamp(now), 'clock');
           db.prepare('INSERT INTO scheduler VALUES(1,?,1,?)').run(JSON.stringify(policy), now);
           if (policy.quota) quota.configure(policy.quota);
+          if (profile?.id === synthetic && profile.input.length) {
+            const metadata = catalogView(profile.input, policy, now);
+            db.prepare('INSERT INTO display_catalog VALUES(1,?,?)').run(JSON.stringify(metadata), now);
+          }
           for (const repo of policy.repositories) {
             ensure(services.projects.repositoryIdFor(repo.projectId) === repo.id, 'repository');
             store.ledger.initialize(repo.id, { engine: 'v2', epoch: repo.ownerEpoch });
@@ -125,10 +163,16 @@ export class Scheduler {
     }
   }
 
-  close() { this.#reader.close(); this.#ctx.system.db.close(); }
+  close() {
+    try { this.#reader.close(); }
+    finally { this.#ctx.system.db.close(); }
+  }
 
   position() { return this.#ctx.system.position(); }
-  backup(path: string) { return save(this.#ctx.system, path, this.#ctx.policy); }
+  backup(path: string) {
+    ensure(!this.#ctx.system.isSynthetic, 'preview_create_only');
+    return save(this.#ctx.system, path, this.#ctx.policy);
+  }
 
   /** A single committed WAL snapshot, even when called during a writer callback. */
   view() { return transaction(this.#reader, () => project(this.#reader), true); }
