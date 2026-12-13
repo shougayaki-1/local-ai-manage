@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import { exerciseReadiness, type ExerciseTarget, type ServiceObservation } from '../src/v2/service-prep/readiness.ts';
 
 const target = {
-  exerciseId: 'fixture-run-1', repoId: 'fixtures/local-project', worktreeId: 'worktree-1',
-  ownerEpoch: 7, accountId: 'fake-account-1', authGeneration: 2, model: 'fake-model', effort: 'exact',
+  exerciseId: 'fixture-run-1', repoId: '192', worktreeId: 'worktree-1',
+  ownerEpoch: '00000000-0000-4000-8000-000000000007',
+  accountId: 'fake-account-1', authGeneration: 2, model: 'fake-model', effort: 'exact',
   inputStamp: 'fixture-bundle-3',
 } as const satisfies ExerciseTarget;
 const prepared = {
@@ -12,7 +13,7 @@ const prepared = {
   codex: { officialProtocol: 'app-server', status: 'verified',
     accountId: target.accountId, authGeneration: 2, model: target.model, effort: target.effort },
   worker: { synthetic: true, launchLocked: true, descendants: 'none', outflow: 'bounded' },
-  custody: { repoId: target.repoId, worktreeId: target.worktreeId, ownerEpoch: 7, v1Excluded: true,
+  custody: { repoId: target.repoId, worktreeId: target.worktreeId, ownerEpoch: target.ownerEpoch, v1Excluded: true,
     sessionBinding: 'matched', inputStamp: target.inputStamp },
   remote: { repoId: target.repoId, synthetic: true, scope: 'same', receipt: 'verified' },
   storage: { synthetic: true, inputStamp: target.inputStamp, coordinatedBackup: 'same-generation', restored: 'exact' },
@@ -55,7 +56,8 @@ test('unknown or running children and unbounded producer pressure both stop the 
 
 test('a prior ownership epoch, v1 access and an unverified session are not interchangeable', async () => {
   const a = await plan({ ...prepared,
-    custody: { ...prepared.custody, ownerEpoch: 6, v1Excluded: false, sessionBinding: 'unverified' } });
+    custody: { ...prepared.custody, ownerEpoch: '00000000-0000-4000-8000-000000000006',
+      v1Excluded: false, sessionBinding: 'unverified' } });
   assert.deepEqual(a.blockers, ['ownership-unverified', 'session-unverified']);
 });
 
@@ -115,4 +117,13 @@ test('input and probe metadata read faults return only the safe unavailable reas
   const malformed = { ...target, get exerciseId(): string { throw Error('not for display'); } };
   const response = await exerciseReadiness(malformed, { kind: 'disposable-exercise', async inspect() { return prepared; } }, () => 15);
   assert.deepEqual(response.blockers, ['unavailable']);
+});
+
+test('use opaque Gate epochs and canonical repository IDs rather than converting old identities', async () => {
+  const probe = { kind: 'disposable-exercise' as const, async inspect() { return prepared; } };
+  for (const a of [
+    { ...target, ownerEpoch: 7 as unknown as string },
+    { ...target, repoId: 'owner/repository' },
+    { ...target, authGeneration: 0 },
+  ]) assert.deepEqual((await exerciseReadiness(a, probe, () => 15)).blockers, ['invalid-target']);
 });

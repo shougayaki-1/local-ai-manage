@@ -1,3 +1,5 @@
+import type { LaunchIntent } from '../launch-intent.ts';
+
 /** Preflight observations for an explicitly disposable exercise.
  * This does not create a LaunchIntent, transfer ownership, or enable a port.
  * Callers must still use AccountManager, Scheduler, Supervision and Publication. */
@@ -5,7 +7,7 @@ export type ExerciseTarget = Readonly<{
   exerciseId: string;
   repoId: string;
   worktreeId: string;
-  ownerEpoch: number;
+  ownerEpoch: LaunchIntent['ownerEpoch'];
   accountId: string;
   authGeneration: number;
   model: string;
@@ -36,7 +38,7 @@ export type ServiceObservation = (Readonly<{
   custody: Readonly<{
     repoId: string;
     worktreeId: string;
-    ownerEpoch: number;
+    ownerEpoch: LaunchIntent['ownerEpoch'];
     v1Excluded: boolean;
     sessionBinding: 'fresh' | 'matched' | 'unverified';
     inputStamp: string;
@@ -90,9 +92,11 @@ export async function exerciseReadiness(input: ExerciseTarget, probe: Preparatio
     const target = Object.freeze({ exerciseId: input.exerciseId, repoId: input.repoId, worktreeId: input.worktreeId,
       ownerEpoch: input.ownerEpoch, accountId: input.accountId, authGeneration: input.authGeneration,
       model: input.model, effort: input.effort, inputStamp: input.inputStamp });
-    if (!opaque(target.exerciseId) || !opaque(target.repoId) || !opaque(target.worktreeId) || !opaque(target.accountId)
+    if (!opaque(target.exerciseId) || !opaque(target.repoId) || !/^[1-9][0-9]*$/.test(target.repoId)
+      || !opaque(target.worktreeId) || !opaque(target.accountId)
       || !opaque(target.model) || !opaque(target.effort) || !opaque(target.inputStamp)
-      || !integer(target.authGeneration) || !integer(target.ownerEpoch)) return report(['invalid-target']);
+      || !integer(target.authGeneration) || target.authGeneration === 0
+      || !opaque(target.ownerEpoch)) return report(['invalid-target']);
     if (probe?.kind !== 'disposable-exercise') return report(['not-a-fixture']);
     const s = structuredClone(await probe.inspect(target));
     if (s?.value !== 'fixture') return report(['not-a-fixture']);
