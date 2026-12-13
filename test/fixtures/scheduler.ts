@@ -20,7 +20,7 @@ export const audit = { requestId: id<'request'>(600), actorId: 'test-controller'
 const machineId = id<'machine'>(699);
 export const short = id<'quotaPool'>(700), week = id<'quotaPool'>(701), other = id<'quotaPool'>(702);
 
-function fixture(n: number, epoch?: number) {
+function fixture(n: number, epoch?: number, canary = false) {
   // Keep the historical eight fixture identities. Reserve a disjoint UUID
   // block per additional project so an Issue cannot alias another Task etc.
   const serial = n < 8 ? n : 1000 + (n - 8) * 100;
@@ -31,9 +31,12 @@ function fixture(n: number, epoch?: number) {
   const namespace = 'profile-' + n;
   const task = { ...queued, id: id<'task'>(740 + serial), projectId: id<'project'>(750 + serial), issueId: id<'issue'>(760 + serial) };
   const provider = { id: spec.route.providerId, enabled: true, revision: 1, kind: 'remote' as const };
-  const route = { ...spec.route, ...(n === 7 ? { model: 'synthetic-pro', effort: 'high' } : {}), agentId, backend: { kind: 'remote' as const, spend: 'included_only' as const,
+  const route = { ...spec.route, ...(n === 7 || canary ? { model: 'synthetic-pro', effort: 'high' } : {}), agentId, backend: { kind: 'remote' as const, spend: 'included_only' as const,
     profile: { accountId, profileId, generation: 1, namespace }, quotaPoolIds: n >= 2 ? [other] : [short, week] } };
-  const agent = { id: agentId, kind: 'codex' as const, adapterVersion: '1', protocolVersion: '1', binaryIdentity: 'binary',
+  const kind = canary && (n === 1 || n === 18) ? 'opencode' as const : 'codex' as const;
+  const codex = canary && kind === 'codex';
+  const agent = { id: agentId, kind, adapterVersion: codex ? 'codex-v2.4' : '1',
+    protocolVersion: codex ? '0.172.0' : '1', binaryIdentity: 'binary',
     availability: 'available' as const, revision: 1 };
   const plan = { ...spec, route, scope: { ...spec.scope, projectId: task.projectId, taskId: task.id, issueId: task.issueId },
     attemptId: id<'attempt'>(770 + serial), reservationId: id<'reservation'>(780 + serial), sessionNamespace: namespace,
@@ -51,6 +54,9 @@ function fixture(n: number, epoch?: number) {
     agent, provider, approvals: [], observedAt: 90, validUntil: 190, capabilities: [
       { ...capability, route }, { ...capability, route, id: id<'capability'>(800 + serial), operation: 'native_resume' },
     ] };
+  if (canary) Object.assign(runtime, { capabilities: [{ ...capability, route,
+    adapterVersion: agent.adapterVersion, protocolVersion: agent.protocolVersion,
+    evidenceRef: 'synthetic/' + (codex ? n === 7 ? 'exec' : 'app-server' : 'opencode') }] });
   const samples: QuotaObservation[] = route.backend.quotaPoolIds.map(poolId => ({
     poolId, topologyRevision: 1, sequence: 1, status: 'available', observedAt: 90, validUntil: 150 }));
   if (epoch !== undefined) {
@@ -73,6 +79,7 @@ type Options = {
   providerSlots?: number;
   paused?: boolean;
   workbench?: boolean;
+  canary?: boolean;
 };
 
 export function query(path: string, sql: string) {
@@ -84,12 +91,14 @@ export function query(path: string, sql: string) {
 /** Same isolated ports for lifecycle tests and the read-only runtime preview. */
 export async function syntheticSources(options: Options, previewClock?: () => number, interactive = false) {
   const epoch = previewClock?.();
-  const a = fixture(0, epoch), b = fixture(1, epoch), c = fixture(2, epoch);
+  const load = (n: number) => fixture(n, epoch, options.canary);
+  const a = load(0), b = load(1), c = load(2);
   const entries = [a, b, c];
-  if (previewClock) entries.push(...[3, 4, 5, 6].map(n => fixture(n, epoch)));
-  if (previewClock && interactive) {
-    entries.push(fixture(7, epoch));
-    if (options.workbench) for (let n = 8; n <= 18; ++n) entries.push(fixture(n, epoch));
+  if (options.canary) entries.push(...[4, 7, 18].map(load));
+  else if (previewClock) entries.push(...[3, 4, 5, 6].map(load));
+  if (!options.canary && previewClock && interactive) {
+    entries.push(load(7));
+    if (options.workbench) for (let n = 8; n <= 18; ++n) entries.push(load(n));
   }
   const isolated = entries.slice(2).map(item => item.account.id);
   let now = 100;
@@ -101,12 +110,12 @@ export async function syntheticSources(options: Options, previewClock?: () => nu
     read: project => entries.find(item => item.task.projectId === project)?.observation ?? null,
   }, clock);
   for (const item of entries) {
-    projects.register(item.project);
+    if (!options.canary) projects.register(item.project);
     const { account, agent, profileId, plan } = item;
     accounts.register({ account, agent, profileId, namespace: plan.sessionNamespace, method: 'official_cli' });
     credentials.responses.set(profileId, probe => ({ probe, observedAt: clock.now(),
       validUntil: epoch === undefined ? 200 : epoch + 3_600_000, isolated: true,
-      model: 'available', effort: 'supported', authorization: item === entries[4] ? 'expired' : 'authorized',
+      model: 'available', effort: 'supported', authorization: item.repo === '105' ? 'expired' : 'authorized',
       observations: item.samples, identity: {
         status: 'verified', providerId: account.providerId, billingScope: account.billingScope, subject: account.subject,
       } }));

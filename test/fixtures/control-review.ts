@@ -4,7 +4,7 @@ import type { LaunchIntent } from '../../src/v2/launch-intent.ts';
 import { parseId, type Approval, type Checkpoint, type RunSpec, type Verification } from '../../src/v2/model.ts';
 import type { GitHubPublication, RemotePull, Target } from '../../src/v2/publication/ports.ts';
 import type { ReviewDecision } from '../../src/v2/runtime-status/actions-contract.ts';
-import { authorDraft, confirmDraft, subjectId, type StoredDisposition } from '../../src/v2/runtime-status/synthetic-brief.ts';
+import { authorDraft, briefStatus, confirmDraft, subjectId, type Subject, type StoredBrief, type StoredDisposition } from '../../src/v2/runtime-status/synthetic-brief.ts';
 import { matchingRecord, syntheticRecord } from '../../src/v2/runtime-status/synthetic-review.ts';
 import { check } from '../../src/v2/runtime-status/catalog.ts';
 import type { FixtureLedger } from '../../src/v2/runtime-status/fixture-ledger.ts';
@@ -49,7 +49,9 @@ function fakeHub(faults: DemoFaults) {
   return { github, counters };
 }
 
-export function reviewDesk(ledger: FixtureLedger, source: Sources, projects: ReturnType<typeof workspace>, faults: DemoFaults) {
+export function reviewDesk(ledger: FixtureLedger, source: Sources,
+  projects: Pick<ReturnType<typeof workspace>, 'find' | 'registry'>, faults: DemoFaults,
+  generate?: (subject: Subject, generation: number, now: number) => StoredBrief) {
   const { github, counters } = fakeHub(faults);
   function evidence(spec: RunSpec, seal: Checkpoint, intent: LaunchIntent): Verification {
     check(spec.attemptId === intent.attemptId && intent.taskId === spec.scope.taskId && !faults.headChanged, 'stale');
@@ -70,8 +72,16 @@ export function reviewDesk(ledger: FixtureLedger, source: Sources, projects: Ret
         const independent = faults.missingReview ? null : syntheticRecord(spec, seal, verification);
         const subject = { repositoryId: intent.repositoryId, spec, seal, verification, independent,
           artifact: ledger.artifact(intent) };
-        const draft = faults.missingBrief ? null : authorDraft(subject);
-        const brief = draft && { draft, confirmation: faults.uncheckedBrief ? null : confirmDraft(subject, draft) };
+        let brief: StoredBrief | null = null;
+        if (!faults.missingBrief) {
+          if (generate) {
+            if (independent) brief = generate(subject, projects.find(spec).task.generation, source.clock.now());
+          } else {
+            const draft = authorDraft(subject);
+            if (draft) brief = { draft, confirmation: confirmDraft(subject, draft) };
+          }
+        }
+        if (brief && faults.uncheckedBrief) brief = { ...brief, confirmation: null };
         return { verification, independent, approval: null, brief, disposition: null };
       });
     },
@@ -99,6 +109,8 @@ export function reviewDesk(ledger: FixtureLedger, source: Sources, projects: Ret
         const { requiredApprovals, now } = projects.registry.publication(spec, seal.diff);
         const independent = matchingRecord(spec, seal, verification, prior.independent);
         check(!faults.missingReview && independent?.verdict === 'accepted' && now < independent.validUntil, 'review_required');
+        if (generate) check(briefStatus({ repositoryId: intent.repositoryId, spec, seal, verification,
+          independent, artifact: ledger.artifact(intent) }, prior.brief, now).status === 'verified', 'review_required');
         const target = requiredApprovals[0];
         check(requiredApprovals.length === 1 && target?.category === 'permission' && target.operation === 'publish'
           && (!prior.approval || prior.approval.status === 'granted' && prior.approval.expiresAt <= now), 'stale');
@@ -115,6 +127,9 @@ export function reviewDesk(ledger: FixtureLedger, source: Sources, projects: Ret
         const verification = evidence(spec, seal, intent);
         check(saved.approval && equal(verification, saved.verification) && verification.verdict === 'passed',
           'verification_required');
+        if (generate) check(briefStatus({ repositoryId: intent.repositoryId, spec, seal, verification,
+          independent: saved.independent, artifact: ledger.artifact(intent) }, saved.brief, source.clock.now()).status === 'verified',
+        'review_required');
         return { ...authorization, publisherId: '99123', activeGeneration: projects.find(spec).task.generation,
           verification, approvals: [saved.approval] };
       });

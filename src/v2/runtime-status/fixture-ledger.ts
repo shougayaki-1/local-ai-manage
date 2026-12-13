@@ -13,7 +13,7 @@ import { position } from '../scheduler/checkpoint.ts';
 import { acceptedSeal, confirmed, readBound } from '../session-recovery/evidence.ts';
 import { operationFixture } from '../sqlite/database.ts';
 import type { SQLiteExecutionStore } from '../sqlite/store.ts';
-import type { SupervisorJournal } from '../supervisor/ports.ts';
+import type { ProcessIdentity, SupervisorJournal } from '../supervisor/ports.ts';
 import type { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { matchingRecord } from './synthetic-review.ts';
 import { briefStatus, boundDecision, type StoredBrief, type StoredDisposition } from './synthetic-brief.ts';
@@ -116,6 +116,19 @@ export class FixtureLedger {
       && launch.ok && launch.value.cleared?.launchPermitted && equal(launch.value.cleared.intent, intent)
       && evidence?.terminal?.kind === 'exit_confirmed' && !this.#journal.pending(intent).length
       && !this.#journal.unresolved(intent.repositoryId).length, 'reconciling');
+  }
+
+  // Read-only bootstrap material for the disposable in-process adapter. It
+  // cannot claim or restore a permit. No method is wired to the HTTP port.
+  async launching(intent: LaunchIntent, identity: ProcessIdentity) {
+    const snapshot = await this.#store.readAttempt(intent);
+    const decision = this.#journal.read(intent)?.decision;
+    const execution = snapshot?.execution;
+    check(decision?.kind === 'spent' && !decision.death && !decision.stopRequested
+      && equal(decision.process, identity) && execution?.launchClaimed && !execution.evidenceConflict
+      && execution.reservation.status === 'launching' && execution.attempt.status === 'launching'
+      && equal(execution.launchIntent, intent) && execution.task.attemptId === intent.attemptId, 'stale');
+    return structuredClone(execution);
   }
 
   async retainArtifact(intent: LaunchIntent, seal: Checkpoint, body: string) {
