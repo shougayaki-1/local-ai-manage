@@ -40,9 +40,11 @@ try {
   const page = await context.newPage();
   page.setDefaultTimeout(10000);
   page.on('pageerror', () => problems.add('pageerror'));
-  let expectExpiry = false;
+  let injectedStatus = 0, exchanges = 0;
   page.on('console', message => {
-    if (message.type() === 'error' && !(expectExpiry && message.text().includes('401'))) problems.add('console error');
+    if (message.type() === 'error' && !(injectedStatus && message.text().includes(String(injectedStatus)))) {
+      problems.add('console error');
+    }
   });
   await context.route('**/*', route => {
     const req = route.request();
@@ -50,12 +52,15 @@ try {
     if (url.origin !== entry.origin || url.search || url.username || url.password) {
       problems.add('foreign origin or query data'); return route.abort();
     }
+    if (req.method() === 'POST' && url.pathname === '/api/v2/bootstrap' && exchanges === 0) exchanges++;
+    else if (req.method() !== 'GET') { problems.add('unexpected write request in read-only mode'); return route.abort(); }
     return route.continue();
   });
   try { await page.goto(entry.href, { waitUntil: 'domcontentloaded' }); }
   catch { throw Error('Local bootstrap could not be opened'); }
   await page.locator('[data-feed="live"]').waitFor();
   assert.equal(page.url() === entry.origin + '/', true, 'Fragment is removed by bootstrap');
+  assert.equal(exchanges, 1, 'Only the isolated start page may POST once');
   const revision = async () => Number(await page.locator('[data-revision]').getAttribute('data-revision'));
   const observedAt = async () => Number(await page.locator('[data-observed-at]').getAttribute('data-observed-at'));
   const first = await revision();
@@ -88,6 +93,23 @@ try {
     }));
     assert.ok(result.overflow <= 1 && !result.unnamed && result.headings === 1 && !result.fixture && !result.external, JSON.stringify(result));
   }
+  async function chipContrast() {
+    const min = await page.locator('main .MuiChip-root').evaluateAll(chips => {
+      const luminance = color => {
+        const [r, g, b] = color.match(/[\d.]+/g).slice(0, 3).map(channel => {
+          const x = Number(channel) / 255;
+          return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+        });
+        return r * 0.2126 + g * 0.7152 + b * 0.0722;
+      };
+      return Math.min(...chips.map(node => {
+        const { color, backgroundColor } = getComputedStyle(node);
+        const fg = luminance(color), bg = luminance(backgroundColor);
+        return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05);
+      }));
+    });
+    assert.ok(Number.isFinite(min) && min >= 4.5, 'Status text contrast must be at least 4.5:1');
+  }
   async function capture(name) {
     if (output) await page.screenshot({ path: join(output, name + '.png'), animations: 'disabled' });
   }
@@ -99,7 +121,7 @@ try {
   ].every(([family, text]) => document.fonts.check('16px "' + family + '"', text) &&
       [...document.fonts].some(face => face.family.replaceAll('"', '') === family && face.status === 'loaded'))),
   'Local fonts and icon glyphs must load');
-  for (const title of ['共有枠で実行中', '共有枠の空き待ち', 'レビュー待ち', '独立枠で実行中', '再認証待ち']) {
+  for (const title of ['共有枠で実行中', '共有枠の空き待ち', 'レビュー待ち', '独立枠で実行中', '再認証待ち', '終了の照合待ち', '一時停止中']) {
     await page.getByRole('region', { name: 'Issue一覧' }).locator('small').filter({ hasText: title }).first().waitFor();
   }
   const search = page.getByRole('searchbox', { name: 'Issueを検索' });
@@ -120,6 +142,7 @@ try {
       await mode(scheme);
       for (const [key, label] of sections) {
         await open(label, width); await fits();
+        if (key === 'dashboard' || key === 'agents') await chipContrast();
         if (width === 1440 || width === 390) await capture([key, width, scheme].join('-'));
       }
       await open('プロジェクト', width);
@@ -145,9 +168,18 @@ try {
   await page.getByRole('button', { name: '最新の状態を取得' }).click();
   await page.locator('[data-feed="live"]').waitFor();
   assert.ok(await revision() >= previous, 'Manual refresh cannot cause rollback');
+  // Interrupt one authenticated lookup, then resume the real loopback GET
+  // and event stream. Never return replacement data from a test double.
+  injectedStatus = 503;
+  await page.route('**/api/v2/snapshot', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
+  await page.getByRole('button', { name: '最新の状態を取得' }).click();
+  await page.locator('[data-feed="offline"]').getByText(/最後に確認できた情報/).waitFor();
+  const floor = await revision();
+  await page.locator('[data-feed="live"]').waitFor();
+  assert.ok(await revision() >= floor, 'Recovered feed must not rewind');
   // A synthetic failed re-authorization must clear the current view, not
   // silently substitute the #38 fixture or redisplay the last privileged data.
-  expectExpiry = true;
+  injectedStatus = 401;
   await page.route('**/api/v2/snapshot', route => route.fulfill({ status: 401, body: '' }));
   await page.getByRole('button', { name: '最新の状態を取得' }).click();
   await page.getByText(/認証が切れました/).waitFor();
@@ -159,5 +191,10 @@ try {
 } finally {
   if (browser) await browser.close();
   lines.close();
-  if (preview.exitCode === null) preview.kill();
+  if (preview.exitCode === null && preview.signalCode === null) {
+    const exit = once(preview, 'exit');
+    preview.kill();
+    const [code] = await exit;
+    assert.equal(code, 0, 'Synthetic fixture must close cleanly');
+  }
 }
