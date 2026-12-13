@@ -5,8 +5,10 @@ export const actionPath = '/api/v2/actions';
 export const reviewDecisions = ['hold_review', 'release_review', 'request_changes', 'withdraw_changes'] as const;
 export type ReviewDecision = typeof reviewDecisions[number];
 export const reviewActions = ['verify', 'approve', 'publish', 'handoff', ...reviewDecisions] as const;
-export const actionKinds = ['queue', 'set_priority', 'select_project_route', 'select_issue_route', 'pause', 'resume',
+export const workbenchKinds = ['queue', 'set_priority', 'select_project_route', 'select_issue_route', 'pause', 'resume',
   'disable', 'enable', 'cancel', 'native_resume', 'reconcile', ...reviewActions] as const;
+export const canaryKinds = ['register_project', 'fetch_issues', 'enqueue_issue', 'launch_issue'] as const;
+export const actionKinds = [...workbenchKinds, ...canaryKinds] as const;
 export type ActionKind = typeof actionKinds[number];
 export const actionReasons = ['invalid', 'forbidden', 'busy', 'stale', 'unsupported', 'dispatch_paused',
   'disabled', 'occupied', 'auth_error', 'quota_wait', 'billing_blocked', 'reconciling', 'route_denied',
@@ -16,7 +18,7 @@ export type ActionReason = typeof actionReasons[number];
 
 export type ReviewDiff = { base: string; head: string; digest: string; body: string; checkpointId: string };
 export type Priority = 1 | 2 | 3; // Same order as Scheduler.order: high, normal, low.
-export type NextStep = 'queue' | 'configure' | 'resume_project' | 'enable_project' | 'progress'
+export type NextStep = 'queue' | 'launch_issue' | 'configure' | 'resume_project' | 'enable_project' | 'progress'
   | 'quota_wait' | 'auth_error' | 'reconcile' | 'native_resume' | 'verify' | 'handoff'
   | 'review_held' | 'changes_requested' | 'approve' | 'publish' | 'published' | 'blocked' | 'waiting' | 'done';
 export type IndependentReview = {

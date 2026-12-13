@@ -1,8 +1,9 @@
 import {
-  actionKinds, actionReasons, previewDiffs, reviewActions, reviewDecisions, type ActionMenu, type ActionOption, type ActionResult, type ReviewDiff,
+  actionKinds, canaryKinds, actionReasons, previewDiffs, reviewActions, reviewDecisions, type ActionMenu, type ActionOption, type ActionResult, type ReviewDiff,
 } from './actions-contract.ts';
 import type { RouteStatus, RuntimeSnapshot } from './contract.ts';
 import { cursorPattern, maxSnapshotBytes } from './decode.ts';
+import { matchesCanary } from './canary-catalog.ts';
 import { issueAdvice } from './issue-advice.ts';
 
 // Shared by the loopback API and GUI. This rejects malformed presentation
@@ -50,6 +51,12 @@ function checkOption(o: ActionOption, frame: RuntimeSnapshot) {
   check(typeof o.available === 'boolean' && (o.available ? o.reason === null : o.reason && actionReasons.includes(o.reason)));
   const project = frame.projects.find(p => p.id === o.projectId);
   check(project);
+  if (canaryKinds.some(kind => kind === o.kind)) {
+    check(o.route);
+    checkRoute(o.route);
+    check(matchesCanary(frame, o, project));
+    return;
+  }
   const projectOnly = ['pause', 'resume', 'disable', 'enable', 'select_project_route'].includes(o.kind);
   if (projectOnly) check(o.issueId === null);
   else check(project.issues.some(i => i.id === o.issueId));

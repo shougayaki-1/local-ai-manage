@@ -49,7 +49,7 @@ export function issueAdvice(frame: RuntimeSnapshot, actions: readonly ActionOpti
         return available('select_issue_route') ? result('configure', true) : result('blocked');
       }
       if (task.waitReason === 'occupied' || task.waitReason === 'reconciling') return result('waiting');
-      return choose('queue', 'queue', false);
+      return option('launch_issue') ? choose('launch_issue', 'launch_issue', false) : choose('queue', 'queue', false);
     }
     if (!attempt.gateConfirmed) return result('waiting');
     if (attempt.status === 'interrupted') {

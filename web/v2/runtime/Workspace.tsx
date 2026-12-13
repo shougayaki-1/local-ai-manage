@@ -1,3 +1,4 @@
+import { canaryKinds } from '../../../src/v2/runtime-status/actions-contract.ts';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import {
@@ -369,6 +370,7 @@ export function Workspace({ view, refresh, operator }: {
   const workList = (surface: 'projects' | 'issues' | 'sessions' | 'reviews', fallback: ReactNode) =>
     s.readOnly || operation.stage === 'unavailable' ? fallback : <WorkList key={surface} surface={surface} select={setDetail} />;
   const decisions = operation.menu && inboxRows(s, operation.menu);
+  const canary = operation.menu?.actions.some(o => canaryKinds.some(kind => o.kind === kind));
   const sections = {
     dashboard: <Dashboard s={s} select={setDetail} />,
     projects: workList('projects', <Projects s={s} select={setDetail} />),
@@ -402,6 +404,13 @@ export function Workspace({ view, refresh, operator }: {
       {warning}
       {!detail && <OperationNotice />}
       {!detail && <BatchResults />}
+      {canary && page === 'dashboard' && <Alert severity="info" role="note" action={
+        <Button color="inherit" onClick={() => navigate(s.projects.some(p => p.issues.length) ? 'issues' : 'projects')}>
+          {s.projects.some(p => p.issues.length) ? 'Issueを選ぶ' : '登録候補を見る'}
+        </Button>}>
+        隔離Canary · まずプロジェクト一覧で fixture/project-2 を登録し、Issueを取得します。
+        #1 を待機列に追加して合成実行し、ここで検証・承認・公開結果の照合を行います。外部には送信しません。
+      </Alert>}
       {sections[page]}
       {detail && <DetailDialog title={detailContent?.[0] ?? '表示内容が更新されました'} onClose={() => setDetail(undefined)}>
         <Stack className="runtime-detail" spacing={2}>

@@ -2,6 +2,10 @@ import type { ActionKind, ActionOption, ActionReason } from '../../../src/v2/run
 import type { TaskStatus } from '../../../src/v2/runtime-status/contract.ts';
 
 export const operationLabel: Record<ActionKind, string> = {
+  register_project: 'プロジェクトを登録',
+  fetch_issues: 'Issueを取得',
+  enqueue_issue: '待機列に追加',
+  launch_issue: 'この設定で合成実行',
   queue: '待機列に追加',
   set_priority: '優先度を変更',
   select_project_route: 'プロジェクトの既定値に設定',
@@ -58,6 +62,10 @@ export const operationReason: Record<ActionReason, string> = {
   publication_unknown: '作成結果は未確認です。画面を更新し、「合成Draft PRの結果を照合」が使える場合は選んでください。',
 };
 export const appliedLabel: Record<ActionKind, string> = {
+  register_project: '合成プロジェクトを登録しました。次にIssueを取得できます。',
+  fetch_issues: '合成のIssueを取得しました。Issue一覧で対象を選んでください。',
+  enqueue_issue: '待機列に追加しました。実行設定を確認してください。',
+  launch_issue: '合成実行の結果を保存しました。ダッシュボードで確認できます。',
   set_priority: '実行前の優先度を保存しました。',
   queue: '待機列への追加を受け付けました。',
   select_project_route: 'プロジェクトの既定値を保存しました。',

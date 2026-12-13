@@ -8,7 +8,7 @@ export type Select = (item: Detail) => void;
 export const priorityNames = { 1: '高', 2: '標準', 3: '低' } as const;
 export const sources = { project: 'プロジェクト既定', issue: '個別設定', unknown: '設定元不明' };
 export const nextAction: Record<NextStep, string> = {
-  queue: '開発を依頼', configure: '実行設定を選ぶ', resume_project: '再開を検討', enable_project: '有効化を検討',
+  launch_issue: '実行設定を確認', queue: '開発を依頼', configure: '実行設定を選ぶ', resume_project: '再開を検討', enable_project: '有効化を検討',
   progress: '進捗を確認', quota_wait: '利用枠を確認', auth_error: '認証状況を確認', reconcile: '終了状態を再照合',
   native_resume: '再開方法を確認', verify: '差分を確認・検証', handoff: '修正を依頼', approve: '内容を確認して承認',
   review_held: '保留中', changes_requested: '修正依頼済み',
@@ -16,6 +16,7 @@ export const nextAction: Record<NextStep, string> = {
 };
 export function nextReason(a: IssueAdvice, t: TaskStatus) {
   const descriptions: Partial<Record<NextStep, string>> = {
+    launch_issue: '待機列に追加済みです。実行設定を確認して合成実行を開始します。',
     queue: '現在の設定で待機列に追加できます。',
     configure: '実行に使うアカウントとモデルを選んでください。',
     resume_project: 'プロジェクトの新規実行が一時停止中です。',
@@ -38,7 +39,7 @@ export function nextReason(a: IssueAdvice, t: TaskStatus) {
 }
 export function nextDetail(s: RuntimeSnapshot, a: IssueAdvice): Detail {
   if (a.next === 'enable_project' || a.next === 'resume_project') return { kind: 'project', id: a.projectId };
-  if (a.next === 'queue' || a.next === 'configure') return { kind: 'issue', id: a.issueId };
+  if (a.next === 'queue' || a.next === 'launch_issue' || a.next === 'configure') return { kind: 'issue', id: a.issueId };
   if (a.next === 'auth_error' || a.next === 'quota_wait') {
     const r = s.projects.find(p => p.id === a.projectId)?.issues.find(i => i.id === a.issueId)?.route;
     if (a.next === 'auth_error' && s.accounts.some(account => account.id === r?.accountId)) return { kind: 'account', id: r!.accountId! };

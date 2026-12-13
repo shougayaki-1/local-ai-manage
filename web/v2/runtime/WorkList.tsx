@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Alert, Button, ButtonBase, Checkbox, Chip, FormControlLabel, TextField, Typography } from '@mui/material';
+import { canarySlot } from '../../../src/v2/runtime-status/canary-catalog.ts';
 import type { ActionMenu, ActionOption } from '../../../src/v2/runtime-status/actions-contract.ts';
 import type { RouteStatus, RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
 import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
@@ -30,6 +31,12 @@ function routeLabel(s: RuntimeSnapshot, r: RouteStatus) {
 
 function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface): Row[] {
   if (surface === 'projects') return s.projects.map(p => {
+    const candidate = menu.actions.find(o => o.projectId === p.id && (o.kind === 'register_project' || o.kind === 'fetch_issues'));
+    const slot = candidate && canarySlot(p);
+    if (candidate && slot) return { id: p.id, title: slot.name, label: slot.name, reference: '許可済みの合成候補',
+      status: candidate.kind === 'register_project' ? '未登録' : '登録済み', meta: slot.description,
+      detail: { kind: 'project', id: p.id }, command: candidate.available ? candidate : undefined,
+      action: candidate.available ? operationLabel[candidate.kind] : '詳細を確認' };
     const title = p.repository ?? p.repositoryId;
     const pause = menu.actions.find(o => o.projectId === p.id && o.kind === 'pause' && o.available);
     return { id: p.id, title, label: title, reference: 'Issue ' + p.issues.length + '件', status: projectStates[p.status],
@@ -44,6 +51,12 @@ function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface): Row[]
     const status = a?.next === 'queue' ? '未着手' : task ? state[task.status] : '未投入';
     const route = [a?.priority && '優先度：' + priorityNames[a.priority], a && sources[a.routeSource],
       i.route && (i.route.model ?? '未計測') + ' / ' + (i.route.effort ?? '未計測')].filter(Boolean).join(' · ');
+    const enqueue = menu.actions.find(o => o.issueId === i.id && o.kind === 'enqueue_issue');
+    if (enqueue) return { id: i.id, label: reference + ' ' + title, title, reference, status,
+      meta: i.route ? routeLabel(s, i.route) : route,
+      sub: enqueue.reason === 'decision_pending' ? '先に同じプロジェクトの #1 で合成Draft PRの作成結果を確認してください。' : undefined,
+      detail: { kind: 'issue', id: i.id }, command: enqueue.available ? enqueue : undefined,
+      action: enqueue.available ? operationLabel.enqueue_issue : '詳細を確認' };
     const command = a?.next === 'queue' && suggested(s, menu, a);
     return { id: i.id, label: reference + ' ' + title, title, reference, status, meta: route,
       sub: a && task && !['queue', 'progress', 'done'].includes(a.next) ? nextReason(a, task) : undefined,
