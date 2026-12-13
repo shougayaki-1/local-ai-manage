@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { LaunchDependencies } from "./coordinator.ts";
 import type { DispatchFacts } from "../authority.ts";
 import { matchesExecution, sameLaunchIntent, validLaunchIntent } from "../launch-intent.ts";
 import type { LaunchIntent } from "../launch-intent.ts";
@@ -71,7 +72,13 @@ export type RepositoryAdmission = <T>(repositoryId: string, action: () => Promis
 
 export interface OwnershipChecks {
   // Read current, repository-scoped evidence inside the serialized transition.
-  observe(repositoryId: string, state: Ownership): Evidence;
+  observe(repositoryId: string, state: Ownership, unboundCancellation?: LaunchIntent): Evidence;
+  // Optional synchronous writer fence around the entire v2 clear transaction (including commit).
+  // Only this clear may use a release-specific observer. All admissions still use observe above.
+  withV2Settlement?<T>(
+    record: AttemptRelease, source: Pick<LaunchDependencies, "store" | "inbox">,
+    clear: (observe: OwnershipChecks["observe"]) => T,
+  ): T;
   // Resolve a trusted human decision for the exact transfer binding.
   approvedActor(approvalId: string, transfer: Transfer): string | null;
 }
@@ -246,13 +253,15 @@ export class OwnershipGate {
       if (!this.matchesRun(state, intent) || state.run.intent || state.run.phase !== "reserved") {
         return deny("launch_binding");
       }
-      return this.settlementBlock(intent.repositoryId, state, intent.gateRunId) ?? allow(undefined);
+      return this.settlementBlock(intent.repositoryId, state, intent.gateRunId,
+        (repo, current) => this.checks.observe(repo, current, intent)) ?? allow(undefined);
     });
   }
 
   /** Keep the read, Gate clear and Domain confirmation inside the evidence writers' admission lane. */
   async settleV2(intent: LaunchIntent, options: {
     store: ExecutionStore;
+    inbox?: LaunchDependencies["inbox"];
     withAdmission: RepositoryAdmission;
     matchesRepository: (record: AttemptRelease) => boolean;
     audit: AuditEvent;
@@ -262,7 +271,15 @@ export class OwnershipGate {
     return options.withAdmission(intent.repositoryId, async () => {
       const record = await options.store.readAttempt(intent).catch(() => null);
       if (!record || !options.matchesRepository(record)) return deny("domain_denied");
-      const result = this.clearV2(intent, record);
+      let result: Result<undefined>;
+      try {
+        result = this.checks.withV2Settlement
+          ? this.checks.withV2Settlement(record, { store: options.store, inbox: options.inbox },
+            observe => this.clearV2(intent, record, observe))
+          : this.clearV2(intent, record);
+      } catch {
+        return deny("unavailable");
+      }
       if (result.ok && record.gateRelease === "pending") {
         await options.store.commitReleasedAttempt(record.revision, record.execution, "confirmed", options.audit);
       }
@@ -270,7 +287,9 @@ export class OwnershipGate {
     });
   }
 
-  private clearV2(intent: LaunchIntent, record: AttemptRelease): Result<undefined> {
+  private clearV2(
+    intent: LaunchIntent, record: AttemptRelease, observe?: OwnershipChecks["observe"],
+  ): Result<undefined> {
     return this.update(intent.repositoryId, (state, write, readCleared) => {
       const { execution } = record;
       const { exitEvidence } = execution;
@@ -288,7 +307,7 @@ export class OwnershipGate {
       if (record.gateRelease === "confirmed" || !this.matchesRun(state, intent)) return deny("stale_run");
       const launchPermitted = state.run.phase === "released";
       if (!launchPermitted && exitEvidence.kind !== "never_started_confirmed") return deny("launch_binding");
-      const denied = this.settlementBlock(intent.repositoryId, state, intent.gateRunId);
+      const denied = this.settlementBlock(intent.repositoryId, state, intent.gateRunId, observe);
       if (denied) return denied;
       write({ ...state, run: null }, undefined, { intent, launchPermitted });
       return allow(undefined);
@@ -316,8 +335,10 @@ export class OwnershipGate {
       && (!state.run.intent || sameLaunchIntent(state.run.intent, intent));
   }
 
-  private settlementBlock(repo: string, state: Ownership, runId: string): Result<never> | undefined {
-    const evidence = this.checks.observe(repo, state);
+  private settlementBlock(
+    repo: string, state: Ownership, runId: string, observe?: OwnershipChecks["observe"],
+  ): Result<never> | undefined {
+    const evidence = observe ? observe(repo, state) : this.checks.observe(repo, state);
     return this.verify(evidence, [opposite(state.owner.engine)])
       ?? (evidence.settledRunId === runId ? undefined : deny("unreconciled"));
   }
