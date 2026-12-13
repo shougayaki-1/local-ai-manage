@@ -29,8 +29,12 @@ const reason = optional(one('dispatch_paused disabled occupied parallel_slots pe
   + ' stale_observation project_denied launch_denied route_denied machine_capacity journal_pending'));
 const route = object({ agentId: id, providerId: id, accountId: optional(id), model: optional(code),
   effort: optional(code), poolIds: list(id, 32) });
-const issue = object({ id, number: optional(positive), title: optional(alias), route: optional(route),
-  waitReason: reason, retryAt: optional(integer) });
+const issueFields = { id, number: optional(positive), title: optional(alias), route: optional(route),
+  waitReason: reason, retryAt: optional(integer) };
+const plainIssue = object(issueFields);
+const plannedIssue = object({ ...issueFields, plan: object({ priority: x => x === 1 || x === 2 || x === 3,
+  routeSource: one('project issue') }) });
+const issue: Rule = value => plainIssue(value) || plannedIssue(value);
 const project = object({ id, repositoryId: matches(/^[1-9][0-9]{0,21}$/), repository: optional(repository),
   policyRevision: optional(positive), status: one('enabled paused disabled'),
   gate: one('idle reserved released reconciling'), issues: list(issue) });
@@ -50,9 +54,16 @@ const agent = object({ ...observation, id, kind: one('codex claude_code antigrav
   availability: one('available unavailable unknown') });
 const quota = object({ ...observation, id, window: optional(code), status: one('available limited unknown unavailable'),
   remaining: optional(integer), held: integer, resetsAt: optional(integer), retryAt: optional(integer) });
-const review = object({ taskId: id, checkpointId: optional(id), diff: optional(object({ base: code, head: code, digest: code })),
+const reviewFields = { taskId: id, checkpointId: optional(id), diff: optional(object({ base: code, head: code, digest: code })),
   verification: one('passed failed blocked unmeasured stale'), approval: one('pending granted rejected revoked stale unmeasured'),
-  approvalExpiresAt: optional(integer), draftPrId: optional(id) });
+  approvalExpiresAt: optional(integer), draftPrId: optional(id) };
+const plainReview = object(reviewFields);
+const hash = matches(/^[a-f0-9]{64}$/);
+const reviewed = object({ ...reviewFields, independent: object({
+  source: one('synthetic-independent-v1'), verdict: one('accepted rejected'), checkpointId: id,
+  base: hash, head: hash, digest: matches(/^sha256:[a-f0-9]{64}$/), verificationId: hash, validUntil: positive,
+}) });
+const review: Rule = value => plainReview(value) || reviewed(value);
 const shape = object({ schemaVersion: value => value === 1, source: one('synthetic'), readOnly: flag, generation: id,
   revision: positive, cursor: matches(cursorPattern), observedAt: integer, paused: flag, projects: list(project),
   tasks: list(task), agents: list(agent), quota: list(quota), accounts: list(account), reviews: list(review) });
@@ -69,6 +80,7 @@ function assertScope(snapshot: RuntimeSnapshot) {
   assert(noDuplicates(projects.map(item => item.repositoryId)) && noDuplicates(reviews.map(item => item.taskId)));
   const allIssues = projects.flatMap(p => p.issues);
   assert(noDuplicates(allIssues.map(i => i.id)));
+  if (snapshot.readOnly) assert(allIssues.every(i => !i.plan) && reviews.every(r => !r.independent));
   const routes = [...allIssues.map(i => i.route), ...accounts.flatMap(a => a.routes),
     ...tasks.flatMap(t => [t.attempt?.route, t.attempt?.effectiveRoute])];
   for (const r of routes) {
@@ -86,6 +98,14 @@ function assertScope(snapshot: RuntimeSnapshot) {
   }
   for (const r of reviews) {
     assert(tasks.some(t => t.id === r.taskId && t.checkpointId === r.checkpointId));
+    const independent = r.independent;
+    if (independent) {
+      assert(independent.checkpointId === r.checkpointId && r.diff && independent.base === r.diff.base
+        && independent.head === r.diff.head && independent.digest === r.diff.digest
+        && r.verification === (independent.verdict === 'accepted' ? 'passed' : 'failed'));
+      if (r.approval === 'granted') assert(independent.verdict === 'accepted' && r.approvalExpiresAt !== null
+        && r.approvalExpiresAt <= independent.validUntil);
+    }
     if (r.approval === 'granted') assert(r.approvalExpiresAt !== null && r.approvalExpiresAt > observedAt);
   }
   for (const o of [...accounts, ...agents, ...quota, ...tasks.map(t => t.telemetry)]) {

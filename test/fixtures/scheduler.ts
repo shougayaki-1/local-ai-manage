@@ -21,32 +21,35 @@ const machineId = id<'machine'>(699);
 export const short = id<'quotaPool'>(700), week = id<'quotaPool'>(701), other = id<'quotaPool'>(702);
 
 function fixture(n: number, epoch?: number) {
+  // Keep the historical eight fixture identities. Reserve a disjoint UUID
+  // block per additional project so an Issue cannot alias another Task etc.
+  const serial = n < 8 ? n : 1000 + (n - 8) * 100;
   const repo = String(n + 101);
-  const accountId = id<'account'>(710 + n);
-  const agentId = id<'agent'>(720 + n);
-  const profileId = id<'authProfile'>(730 + n);
+  const accountId = id<'account'>(710 + serial);
+  const agentId = id<'agent'>(720 + serial);
+  const profileId = id<'authProfile'>(730 + serial);
   const namespace = 'profile-' + n;
-  const task = { ...queued, id: id<'task'>(740 + n), projectId: id<'project'>(750 + n), issueId: id<'issue'>(760 + n) };
+  const task = { ...queued, id: id<'task'>(740 + serial), projectId: id<'project'>(750 + serial), issueId: id<'issue'>(760 + serial) };
   const provider = { id: spec.route.providerId, enabled: true, revision: 1, kind: 'remote' as const };
   const route = { ...spec.route, ...(n === 7 ? { model: 'synthetic-pro', effort: 'high' } : {}), agentId, backend: { kind: 'remote' as const, spend: 'included_only' as const,
     profile: { accountId, profileId, generation: 1, namespace }, quotaPoolIds: n >= 2 ? [other] : [short, week] } };
   const agent = { id: agentId, kind: 'codex' as const, adapterVersion: '1', protocolVersion: '1', binaryIdentity: 'binary',
     availability: 'available' as const, revision: 1 };
   const plan = { ...spec, route, scope: { ...spec.scope, projectId: task.projectId, taskId: task.id, issueId: task.issueId },
-    attemptId: id<'attempt'>(770 + n), reservationId: id<'reservation'>(780 + n), sessionNamespace: namespace,
+    attemptId: id<'attempt'>(770 + serial), reservationId: id<'reservation'>(780 + serial), sessionNamespace: namespace,
     worktree: { identity: 'tree-' + n, gitCommonDirIdentity: 'common-' + n }, fence: 'fence-' + n };
   const ticket: Ticket = { spec: plan, priority: 1, task, input: { kind: 'fresh', prompt: 'do-not-store-prompt' } };
   const base = projectFixture(plan, repo);
   const repository = { ...base.project.repository, fullName: 'fixture/project-' + n };
   const clone = { ...base.project.clone, identity: 'clone-' + n, origin: 'https://github.com/' + repository.fullName + '.git' };
-  const issue = { ...base.project.issues[0]!, externalId: String(n + 9000) };
+  const issue = { ...base.project.issues[0]!, ...(n >= 8 && { number: n + 93 }), externalId: String(n + 9000) };
   const project = { ...base.project, repository, clone, issues: [issue] };
-  const observation = { ...base.observation, repository, clone, issueExternalId: issue.externalId };
+  const observation = { ...base.observation, repository, clone, issueNumber: issue.number, issueExternalId: issue.externalId };
   const account = { id: accountId, providerId: provider.id, ownership: 'verified' as const, revision: 1,
     subject: 'user-' + n, billingScope: n >= 2 ? 'isolated' : 'shared' };
-  const runtime: Runtime = { workerId: id<'worker'>(790 + n), machineId, ownerEpoch: 'v2.' + n,
+  const runtime: Runtime = { workerId: id<'worker'>(790 + serial), machineId, ownerEpoch: 'v2.' + n,
     agent, provider, approvals: [], observedAt: 90, validUntil: 190, capabilities: [
-      { ...capability, route }, { ...capability, route, id: id<'capability'>(800 + n), operation: 'native_resume' },
+      { ...capability, route }, { ...capability, route, id: id<'capability'>(800 + serial), operation: 'native_resume' },
     ] };
   const samples: QuotaObservation[] = route.backend.quotaPoolIds.map(poolId => ({
     poolId, topologyRevision: 1, sequence: 1, status: 'available', observedAt: 90, validUntil: 150 }));
@@ -69,6 +72,7 @@ type Options = {
   slots?: number;
   providerSlots?: number;
   paused?: boolean;
+  workbench?: boolean;
 };
 
 export function query(path: string, sql: string) {
@@ -83,7 +87,10 @@ export async function syntheticSources(options: Options, previewClock?: () => nu
   const a = fixture(0, epoch), b = fixture(1, epoch), c = fixture(2, epoch);
   const entries = [a, b, c];
   if (previewClock) entries.push(...[3, 4, 5, 6].map(n => fixture(n, epoch)));
-  if (previewClock && interactive) entries.push(fixture(7, epoch));
+  if (previewClock && interactive) {
+    entries.push(fixture(7, epoch));
+    if (options.workbench) for (let n = 8; n <= 18; ++n) entries.push(fixture(n, epoch));
+  }
   const isolated = entries.slice(2).map(item => item.account.id);
   let now = 100;
   const clock = { now: previewClock ?? (() => now) };

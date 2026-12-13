@@ -4,7 +4,7 @@ import { sameLaunchIntent, type LaunchIntent } from '../../src/v2/launch-intent.
 import { parseId, type Checkpoint, type RunSpec, type Session } from '../../src/v2/model.ts';
 import { SyntheticActions, type ProposalList } from '../../src/v2/runtime-status/actions.ts';
 import {
-  actionKinds, type ActionKind, type ActionOption, type ActionPort, type ActionReason, type ReviewDiff,
+  actionKinds, type ActionKind, type ActionOption, type ActionPort, type ActionReason, type Priority, type ReviewDiff,
 } from '../../src/v2/runtime-status/actions-contract.ts';
 import { check, routeView } from '../../src/v2/runtime-status/catalog.ts';
 import { Scheduler, type Dispatch, type Services, type Ticket } from '../../src/v2/scheduler/index.ts';
@@ -26,8 +26,9 @@ type Reason = ActionReason | null;
 
 // The only command-capable harness. No path, endpoint, auth configuration,
 // repository or worker is accepted as input. The fault switches are test-only.
-export async function controlScenario(clock = Date.now, faults: DemoFaults = {}) {
-  const source = await syntheticSources({ slots: 6, providerSlots: 6 }, clock, true);
+export async function controlScenario(clock = Date.now, faults: DemoFaults = {}, { workbench = false } = {}) {
+  const slots = workbench ? 20 : 6;
+  const source = await syntheticSources({ slots, providerSlots: slots, workbench }, clock, true);
   const { entries, a, b, c, controls, policy, accounts } = source;
   const projects = workspace(source);
   const recovery = new Map<string, NonNullable<Services['recovery']>>();
@@ -201,9 +202,9 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
       const paused: Reason = project.status === 'disabled' ? 'disabled'
         : project.status !== 'enabled' || frame.paused ? 'dispatch_paused' : null;
       function offer(kind: ActionKind, reason: Reason, execute: (permit: Permit) => Promise<void>,
-        route: ActionOption['route'] = null, diff: ReviewDiff | null = null) {
+        route: ActionOption['route'] = null, diff: ReviewDiff | null = null, priority?: Priority) {
         const projectOnly = ['pause', 'resume', 'enable', 'disable', 'select_project_route'].includes(kind);
-        add({ kind, reason, projectId: project.id, issueId: projectOnly ? null : task!.issueId,
+        add({ kind, reason, ...(priority !== undefined && { priority }), projectId: project.id, issueId: projectOnly ? null : task!.issueId,
           taskId: projectOnly || kind === 'select_issue_route' ? null : task!.id,
           attemptId: projectOnly || kind === 'select_issue_route' ? null : attempt?.id ?? null, route, diff },
         async permit => {
@@ -222,19 +223,27 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
       });
       if (!attempt) {
         const ticket = projects.seed(entry);
+        const issue = project.issues.find(i => i.id === task.issueId);
+        const current = projects.choice(entry);
         const routeMatches = ticket.spec.scope.policyRevision === project.policyRevision
-          && JSON.stringify(project.issues.find(i => i.id === task.issueId)?.route) === JSON.stringify(routeView(ticket.spec.route));
-        if (projects.index(entry) === 6 && routeMatches) {
-          for (const layer of ['project', 'issue'] as const) {
-            const selected = projects.choice[layer] ?? projects.choice.project;
-            for (const choice of [6, 7] as const) {
-              const route = routeView(entries[choice]!.plan.route);
+          && issue?.plan?.priority === ticket.priority && issue.plan.routeSource === (current.issue ? 'issue' : 'project')
+          && JSON.stringify(issue.route) === JSON.stringify(routeView(ticket.spec.route));
+        if (routeMatches) {
+          const save = (change: Parameters<typeof projects.prepare>[1], permit: Permit) => {
+            const next = projects.prepare(entry, change);
+            ledger.catalog(cursor, next.catalog, permit);
+            next.install();
+          };
+          for (const selected of [1, 2, 3] as const) {
+            offer('set_priority', current.priority === selected ? 'already_selected' : null, async permit =>
+              save({ layer: 'priority', selected }, permit), null, null, selected);
+          }
+          if (projects.configurable(entry)) for (const layer of ['project', 'issue'] as const) {
+            for (const selected of [6, 7] as const) {
+              const route = routeView(entries[selected]!.plan.route);
+              const requested = layer === 'issue' && selected === current.project ? null : selected;
               offer(layer === 'project' ? 'select_project_route' : 'select_issue_route',
-                selected === choice ? 'already_selected' : null, async permit => {
-                  const next = projects.prepare(layer, choice);
-                  ledger.catalog(cursor, next.catalog, permit);
-                  next.install();
-                }, route);
+                current[layer] === requested ? 'already_selected' : null, async permit => save({ layer, selected }, permit), route);
             }
           }
         }
@@ -268,11 +277,14 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
       if (!review?.diff || !diff || review.checkpointId !== diff.checkpointId) continue;
       const complete: Reason = review.draftPrId ? 'already_complete' : paused;
       const verified: Reason = review.verification === 'passed' ? complete : 'verification_required';
-      const approved: Reason = verified ?? (review.approval === 'granted' ? null
+      const reviewed: Reason = verified ?? (review.independent?.verdict === 'accepted'
+        && review.independent.validUntil > frame.observedAt ? null : 'review_required');
+      const approved: Reason = reviewed ?? (review.approval === 'granted' ? null
         : review.approval === 'stale' ? 'approval_expired' : 'approval_required');
       offer('verify', review.verification === 'unmeasured' ? complete : 'already_complete',
         permit => desk.verify(cursor, intent, permit), null, diff);
-      offer('approve', verified ?? (review.approval === 'granted' ? 'already_complete' : null),
+      const needsDecision = review.approval === 'pending' || review.approval === 'stale';
+      offer('approve', reviewed ?? (needsDecision ? null : 'already_complete'),
         permit => desk.approve(cursor, intent, permit), null, diff);
       offer('publish', approved, permit => desk.publish(intent, permit), null, diff);
       if (review.verification === 'failed') offer('handoff', complete,
@@ -282,7 +294,7 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
 
   try {
     for (const observation of [...a.samples, ...c.samples]) {
-      scheduler.observe({ observation, remaining: observation.poolId === short ? 1 : 16, source: 'official' });
+      scheduler.observe({ observation, remaining: observation.poolId === short ? 1 : workbench ? 32 : 16, source: 'official' });
     }
     for (const entry of entries) if (projects.index(entry) !== 6) await scheduler.control(entry.repo, 'resume', note());
     await scheduler.setPaused(false, note());
@@ -297,6 +309,11 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
     check((await unresolved.job.done).kind === 'hold');
     const failed = await stageReview(entries[7]!);
     await desk.verify(display.read(scope).cursor, failed.job.intent, localSetup);
+    if (workbench) {
+      // A second candidate with completed checks but no human decision.
+      const ready = await stageReview(entries[18]!);
+      await desk.verify(display.read(scope).cursor, ready.job.intent, localSetup);
+    }
     const actions: ActionPort = new SyntheticActions(display, propose);
     return { display, scope, capabilities: actionKinds, actions, close,
       metrics: () => ({ ...desk.counters, spawns: controls.spawn, activations: controls.activate, stops: controls.stopped }) };

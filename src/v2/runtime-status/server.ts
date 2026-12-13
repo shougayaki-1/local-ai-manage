@@ -87,7 +87,16 @@ export async function openStatusServer(options: StatusOptions) {
   let previous: RuntimeSnapshot | undefined;
   function read() {
     const data = display.read(scope);
-    const frame = decodeSnapshot(!lane?.enabled && data.readOnly === false ? { ...data, readOnly: true } : data, previous);
+    // An operations fixture may also be inspected through an explicitly
+    // read-only server. Remove interactive-only facts on a validated copy;
+    // neither the source nor a later operations session may be mutated here.
+    const view = !lane?.enabled && data.readOnly === false ? decodeSnapshot(data) : data;
+    if (!lane?.enabled && view.readOnly === false) {
+      view.readOnly = true;
+      for (const project of view.projects) for (const issue of project.issues) delete issue.plan;
+      for (const review of view.reviews) delete review.independent;
+    }
+    const frame = decodeSnapshot(view, previous);
     if (frame.projects.some(p => !scope.projects.includes(p.id))
       || frame.accounts.some(a => !scope.accounts.includes(a.id))) throw new Error('preview_scope');
     previous = frame;

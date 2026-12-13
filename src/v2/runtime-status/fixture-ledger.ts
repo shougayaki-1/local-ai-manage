@@ -15,10 +15,15 @@ import { operationFixture } from '../sqlite/database.ts';
 import type { SQLiteExecutionStore } from '../sqlite/store.ts';
 import type { SupervisorJournal } from '../supervisor/ports.ts';
 import type { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
-import { previewDiffs, type ReviewDiff } from './actions-contract.ts';
+import { matchingRecord } from './synthetic-review.ts';
+import { previewDiffs, type IndependentReview, type ReviewDiff } from './actions-contract.ts';
 import { catalogView, check, time, type CatalogEntry } from './catalog.ts';
 
-export type SavedReview = Readonly<{ verification: Verification; approval: Approval | null }>;
+export type SavedReview = Readonly<{
+  verification: Verification;
+  independent: IndependentReview | null;
+  approval: Approval | null;
+}>;
 type Guard = () => void;
 
 export type OperatorAdmission = (kind: 'cancel' | 'reconcile', intent: LaunchIntent) => void;
@@ -166,7 +171,7 @@ export class FixtureLedger {
         check(equal({ ...prior.execution, task }, execution), 'stale');
       } else check(equal(prior.execution, execution), 'stale');
       const next = structuredClone(inspect(execution.attempt.spec, seal, structuredClone(saved)));
-      const { verification, approval } = next;
+      const { verification, independent, approval } = next;
       check(verification.checkpointId === seal.id && sameScope(verification.scope, seal.scope)
         && sameDiff(verification.diff, seal.diff) && verification.evidenceRef
         && ['passed', 'failed'].includes(verification.verdict), 'verification_required');
@@ -174,6 +179,11 @@ export class FixtureLedger {
       system.write(() => {
         this.#tip(cursor);
         const now = time(services.clock.now());
+        const record = matchingRecord(execution.attempt.spec, seal, verification, independent);
+        check(!independent || record, 'review_required');
+        if (approval) check(record?.verdict === 'accepted' && record.validUntil > now
+          && equal(saved?.independent, record) && approval.status === 'granted' && approval.expiresAt <= record.validUntil,
+        'review_required');
         if (approval) check(saved && equal(saved.verification, verification) && verification.verdict === 'passed'
           && approval.status === 'granted' && approval.source === 'local' && approvalCovers(approval, seal.scope,
             { operation: 'publish', category: 'permission', diff: seal.diff }, now), 'approval_required');
@@ -201,6 +211,8 @@ export class FixtureLedger {
         const saved = this.#readReview(intent);
         check(saved && spec.attemptId === intent.attemptId && seal.attemptId === intent.attemptId, 'stale');
         const facts = current(spec, seal, saved);
+        const record = matchingRecord(spec, seal, saved.verification, saved.independent);
+        check(record?.verdict === 'accepted' && record.validUntil > this.#ctx.services.clock.now(), 'review_required');
         check(facts.requiredApprovals.length === 1 && facts.requiredApprovals[0]!.category === 'permission'
           && saved.approval && approvalCovers(saved.approval, seal.scope, facts.requiredApprovals[0]!,
             this.#ctx.services.clock.now()), 'approval_expired');

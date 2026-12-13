@@ -1,4 +1,5 @@
 import { isDeepStrictEqual as equal } from 'node:util';
+import type { Priority } from './actions-contract.ts';
 import type { AccountManager } from '../account-manager/index.ts';
 import { sameRoute } from '../authority.ts';
 import type { Project } from '../project-registry/index.ts';
@@ -13,6 +14,7 @@ export type CatalogEntry = {
   alias: string | null;
   /** Optional read-only initial backlog; cannot submit work or enact a transition. */
   initialTask?: Task;
+  priority?: Priority;
   runtime: Runtime | null;
   account: ReturnType<AccountManager['snapshot']> | null;
 };
@@ -54,7 +56,7 @@ export function catalogView(input: readonly CatalogEntry[], policy: Policy, now:
   const agents: AgentStatus[] = [];
   const accounts: AccountStatus[] = [];
   check(input.length && input.length <= 256);
-  for (const { project, spec, title, alias, runtime, account, initialTask } of input) {
+  for (const { project, spec, title, alias, runtime, account, initialTask, priority } of input) {
     const { scope, route } = spec;
     const repo = policy.repositories.find(r => r.projectId === scope.projectId);
     const issue = project.issues.find(i => i.id === scope.issueId);
@@ -71,7 +73,9 @@ export function catalogView(input: readonly CatalogEntry[], policy: Policy, now:
       repository: project.repository.fullName, policyRevision: project.policyRevision, issues: [] as ProjectStatus['issues'] };
     check(item.repository === project.repository.fullName && item.policyRevision === project.policyRevision
       && !item.issues.some(i => i.id === issue.id));
-    item.issues.push({ id: issue.id, number: issue.number, title, route: routeView(route), waitReason: null, retryAt: null });
+    if (priority !== undefined) check(initialTask && [1, 2, 3].includes(priority));
+    item.issues.push({ id: issue.id, number: issue.number, title, route: routeView(route), waitReason: null, retryAt: null,
+      ...(priority !== undefined && { plan: { priority, routeSource: issue.override ? 'issue' : 'project' } }) });
     if (!projects.includes(item)) projects.push(item);
     if (runtime) check(runtime.agent.id === route.agentId && runtime.provider.id === route.providerId
       && runtime.machineId === policy.machineId && runtime.ownerEpoch === repo.ownerEpoch);

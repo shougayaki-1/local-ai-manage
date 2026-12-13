@@ -8,7 +8,9 @@ const operations = extra.length === 1 && extra[0] === '--operations';
 if (option !== '--web' || !webRoot || (extra.length && !operations) || !statSync(join(webRoot, 'index.html')).isFile()) {
   throw new Error('Build the trusted GUI first, then run with --web dist/runtime [--operations]');
 }
-const fixture = operations ? await (await import('../test/fixtures/runtime-controls.ts')).controlScenario() : await scenario();
+const fixture = operations
+  ? await (await import('../test/fixtures/runtime-controls.ts')).controlScenario(Date.now, {}, { workbench: true })
+  : await scenario();
 let local;
 try {
   local = await openStatusServer({ display: fixture.display, scope: fixture.scope, webRoot,

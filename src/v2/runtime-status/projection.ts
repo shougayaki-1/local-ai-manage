@@ -7,6 +7,7 @@ import type { Policy } from '../scheduler/ports.ts';
 import type { Position } from '../scheduler/checkpoint.ts';
 import type { Window } from '../quota-manager/window.ts';
 import { operationFixture } from '../sqlite/database.ts';
+import { matchingRecord } from './synthetic-review.ts';
 import type { SavedReview } from './fixture-ledger.ts';
 import { acceptedSeal } from '../session-recovery/evidence.ts';
 import { check, observation, refresh, routeView, time, type Catalog } from './catalog.ts';
@@ -120,11 +121,12 @@ function reviewView(e: Execution, saved: SavedReview | null, now: number): Revie
   const diff = seal?.diff ?? e.task.publication?.diff;
   const exact = fact && fact.checkpointId === e.task.checkpointId && fact.diff.digest === diff?.digest
     && fact.diff.base === diff.base && fact.diff.head === diff.head;
+  const record = saved && exact && seal && matchingRecord(e.attempt.spec, seal, saved.verification, saved.independent);
   const grant = saved?.approval;
   const expires = grant?.status === 'granted' ? grant.expiresAt : null;
   const decision = !exact ? 'stale' : expires !== null && expires <= now ? 'stale'
     : grant?.status ?? 'pending';
-  return { taskId: e.task.id, checkpointId: e.task.checkpointId,
+  return { taskId: e.task.id, checkpointId: e.task.checkpointId, ...(record && { independent: record }),
     diff: diff ? { base: diff.base, head: diff.head, digest: diff.digest } : null,
     verification: !fact ? 'unmeasured' : exact ? fact.verdict : 'stale',
     approval: !saved || fact?.verdict !== 'passed' ? 'unmeasured' : decision,

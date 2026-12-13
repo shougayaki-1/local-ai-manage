@@ -3,6 +3,7 @@ import {
 } from './actions-contract.ts';
 import type { RouteStatus, RuntimeSnapshot } from './contract.ts';
 import { cursorPattern, maxSnapshotBytes } from './decode.ts';
+import { issueAdvice } from './issue-advice.ts';
 
 // Shared by the loopback API and GUI. This rejects malformed presentation
 // data; only the controller can decide whether an operation may actually run.
@@ -31,7 +32,7 @@ function checkRoute(route: RouteStatus) {
     && new Set(pools).size === pools.length && pools.every(id));
 }
 
-/** Only the two fixed synthetic diffs are safe to present, not arbitrary logs. */
+/** Only the fixed synthetic diffs are safe to present, not arbitrary logs. */
 export function exactDiff(frame: RuntimeSnapshot, option: ActionOption): ReviewDiff | null {
   const d = option.diff;
   const review = frame.reviews.find(r => r.taskId === option.taskId);
@@ -42,7 +43,9 @@ export function exactDiff(frame: RuntimeSnapshot, option: ActionOption): ReviewD
 }
 
 function checkOption(o: ActionOption, frame: RuntimeSnapshot) {
-  exact(o, 'id kind projectId issueId taskId attemptId route diff available reason');
+  exact(o, 'id kind projectId issueId taskId attemptId route diff available reason'
+    + (o?.kind === 'set_priority' ? ' priority' : ''));
+  if (o.kind === 'set_priority') check(o.priority === 1 || o.priority === 2 || o.priority === 3);
   check(typeof o.id === 'string' && /^[a-f0-9]{64}$/.test(o.id) && actionKinds.includes(o.kind));
   check(typeof o.available === 'boolean' && (o.available ? o.reason === null : o.reason && actionReasons.includes(o.reason)));
   const project = frame.projects.find(p => p.id === o.projectId);
@@ -54,7 +57,7 @@ function checkOption(o: ActionOption, frame: RuntimeSnapshot) {
   else {
     const task = frame.tasks.find(t => t.id === o.taskId);
     check(task && task.projectId === project.id && task.issueId === o.issueId);
-    if (o.kind === 'queue') check(o.attemptId === null && !task.attempt);
+    if (o.kind === 'queue' || o.kind === 'set_priority') check(o.attemptId === null && !task.attempt);
     else check(task.attempt && task.attempt.id === o.attemptId);
   }
   if (o.kind === 'select_issue_route' || o.kind === 'select_project_route') {
@@ -69,12 +72,38 @@ function checkOption(o: ActionOption, frame: RuntimeSnapshot) {
 
 export function decodeActionMenu(raw: unknown, frame: RuntimeSnapshot): ActionMenu {
   const menu = structuredClone(raw) as ActionMenu;
-  exact(menu, 'cursor actions');
+  const advised = menu?.advice !== undefined;
+  exact(menu, advised ? 'cursor actions advice' : 'cursor actions');
+  // Minimal transport doubles can still exercise the legacy control contract.
+  // A real workbench can never silently downgrade to that contract.
+  if (!advised) check(!frame.projects.some(p => p.issues.some(i => i.plan)) && !frame.reviews.some(r => r.independent));
   check(!frame.readOnly && menu.cursor === frame.cursor && Array.isArray(menu.actions)
     && menu.actions.length <= 512 && Object.keys(menu.actions).length === menu.actions.length);
   for (const option of menu.actions) checkOption(option, frame);
   check(new Set(menu.actions.map(o => o.id)).size === menu.actions.length);
   check(new TextEncoder().encode(JSON.stringify(menu)).length <= maxSnapshotBytes);
+  if (advised) {
+    const expected = issueAdvice(frame, menu.actions);
+    check(Array.isArray(menu.advice) && menu.advice.length === expected.length
+      && Object.keys(menu.advice).length === expected.length);
+    for (const [index, row] of menu.advice.entries()) {
+      const wanted = expected[index]!;
+      exact(row, 'projectId issueId taskId next optionId human priority routeSource independent');
+      for (const key of Object.keys(wanted) as (keyof typeof wanted)[]) {
+        if (key !== 'independent') check(row[key] === wanted[key]);
+      }
+      if (wanted.independent) {
+        exact(row.independent, 'source verdict checkpointId base head digest verificationId validUntil');
+        const proof = wanted.independent;
+        for (const key of Object.keys(proof) as (keyof typeof proof)[]) check(row.independent?.[key] === proof[key]);
+      } else check(row.independent === null);
+    }
+    for (const option of menu.actions) {
+      if (option.available && (option.kind === 'approve' || option.kind === 'publish')) {
+        check(expected.some(row => row.next === option.kind && row.optionId === option.id));
+      }
+    }
+  }
   return menu;
 }
 

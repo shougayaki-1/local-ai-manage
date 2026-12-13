@@ -5,6 +5,7 @@ import {
   type ActionReason, type ActionRequest, type ActionResult,
 } from './actions-contract.ts';
 import { check } from './catalog.ts';
+import { issueAdvice } from './issue-advice.ts';
 import type { RuntimeSnapshot } from './contract.ts';
 import { cursorPattern } from './decode.ts';
 import type { RuntimeStatus } from './store.ts';
@@ -80,7 +81,8 @@ export class SyntheticActions implements ActionPort {
 
   menu(grant: ActionGrant): ActionMenu {
     const { frame, proposals } = this.#current(grant);
-    return { cursor: frame.cursor, actions: [...proposals.values()].map(item => item.option) };
+    const actions = [...proposals.values()].map(item => item.option);
+    return { cursor: frame.cursor, actions, advice: issueAdvice(frame, actions) };
   }
 
   async execute(grant: ActionGrant, input: ActionRequest): Promise<ActionResult> {
