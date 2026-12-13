@@ -5,6 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { actionPath } from '../../src/v2/runtime-status/actions-contract.ts';
+import { statusPaths } from '../../src/v2/runtime-status/contract.ts';
 import { openStatusServer } from '../../src/v2/runtime-status/server.ts';
 import { canaryScenario } from '../fixtures/runtime-canary.ts';
 
@@ -14,7 +15,7 @@ const fixture = await canaryScenario();
 const server = await openStatusServer({ ...fixture, intervalMs: 350, webRoot: 'dist/runtime' });
 const problems = new Set(), requests = new Set();
 const current = () => fixture.display.read(fixture.scope);
-let browser;
+let browser, dropNextStream = false, dropped = 0, streams = 0;
 try {
   browser = await chromium.launch({ executablePath: process.env.RUNTIME_GUI_CHROMIUM });
   const context = await browser.newContext({ locale: 'ja-JP', reducedMotion: 'reduce', viewport: { width: 1440, height: 900 } });
@@ -26,6 +27,14 @@ try {
     const url = new URL(request.url());
     if (url.origin !== server.origin || url.search || url.username || url.password || !['GET', 'POST'].includes(request.method())) {
       problems.add('unexpected destination'); return route.abort();
+    }
+    if (url.pathname === statusPaths.events) {
+      if (dropNextStream) {
+        dropNextStream = false;
+        dropped++;
+        return route.abort('connectionclosed');
+      }
+      streams++;
     }
     if (request.method() === 'POST' && url.pathname !== '/api/v2/bootstrap') {
       if (url.pathname !== actionPath) { problems.add('unexpected command'); return route.abort(); }
@@ -68,7 +77,7 @@ try {
   }
   async function register(n) {
     await navigate('プロジェクト');
-    const candidate = row('fixture/project-' + n);
+    const candidate = row('fixture/project-' + n).filter({ has: page.getByText('fixture/project-' + n, { exact: true }) });
     await send(candidate, 'プロジェクトを登録');
     await send(candidate, 'Issueを取得');
     await navigate('Issue');
@@ -99,9 +108,12 @@ try {
       await capture('canary-03-review');
       await panel.getByRole('checkbox').check();
       // Discard the document and its SSE subscription; never post a decision on reconnect.
-      const sent = requests.size;
+      const sent = requests.size, subscribed = streams;
+      dropNextStream = true;
       await page.reload({ waitUntil: 'domcontentloaded' });
       await ready();
+      assert.equal(dropped, 1);
+      assert.ok(streams > subscribed);
       assert.ok(await button(panel, 'この差分を承認').isDisabled());
       assert.equal(requests.size, sent);
       assert.equal(current().reviews[0].approval, 'pending');
@@ -155,8 +167,25 @@ try {
     ['app-server:observe', 'app-server:execute'], ['app-server:observe', 'app-server:execute'],
     ['opencode:execute'], ['exec:observe', 'exec:preflight', 'exec:execute'],
   ]);
+  await register(0);
+  await run('共有枠の確認 A');
+  for (const [ordinal, title, reason, text] of [
+    [1, '共有枠の確認 B', 'quota_wait', '利用枠を確認'], [4, '認証の確認', 'auth_error', '認証状況を確認'],
+  ]) {
+    await register(ordinal);
+    const target = row(title);
+    await send(target, '待機列に追加');
+    await button(target, text).waitFor();
+    const project = current().projects.find(p => p.repositoryId === String(101 + ordinal));
+    const task = current().tasks.find(t => t.projectId === project.id);
+    assert.equal(task.waitReason, reason);
+    assert.equal(task.attempt, null);
+    assert.equal(fixture.metrics().processes.length, 5);
+  }
+  await capture('canary-08-wait');
+  assert.equal(current().tasks.length, 7);
   assert.deepEqual([...problems], []);
-  console.log('Canary: 3 repositories / 4 attempts / 2 reconciled fake Drafts / 1 rejected diff / ' + requests.size + ' explicit commands');
+  console.log('Canary: 6 repositories / 5 attempts / 2 reconciled fake Drafts / 1 rejected diff / 1 dropped SSE / 2 blocked / ' + requests.size + ' explicit commands');
 } finally {
   await browser?.close();
   await server.close();

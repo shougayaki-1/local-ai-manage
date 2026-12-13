@@ -371,6 +371,8 @@ export function Workspace({ view, refresh, operator }: {
     s.readOnly || operation.stage === 'unavailable' ? fallback : <WorkList key={surface} surface={surface} select={setDetail} />;
   const decisions = operation.menu && inboxRows(s, operation.menu);
   const canary = operation.menu?.actions.some(o => canaryKinds.some(kind => o.kind === kind));
+  const launch = operation.menu?.actions.some(o => o.kind === 'launch_issue' && o.available);
+  const intake = operation.menu?.actions.some(o => o.kind === 'enqueue_issue' && o.available);
   const sections = {
     dashboard: <Dashboard s={s} select={setDetail} />,
     projects: workList('projects', <Projects s={s} select={setDetail} />),
@@ -404,12 +406,14 @@ export function Workspace({ view, refresh, operator }: {
       {warning}
       {!detail && <OperationNotice />}
       {!detail && <BatchResults />}
-      {canary && page === 'dashboard' && <Alert severity="info" role="note" action={
-        <Button color="inherit" onClick={() => navigate(s.projects.some(p => p.issues.length) ? 'issues' : 'projects')}>
-          {s.projects.some(p => p.issues.length) ? 'Issueを選ぶ' : '登録候補を見る'}
+      {canary && !decisions?.length && page === 'dashboard' && <Alert severity="info" role="note" action={
+        <Button color="inherit" onClick={() => navigate(launch || intake ? 'issues' : 'projects')}>
+          {launch || intake ? 'Issueを選ぶ' : '登録候補を見る'}
         </Button>}>
-        隔離Canary · まずプロジェクト一覧で fixture/project-2 を登録し、Issueを取得します。
-        #1 を待機列に追加して合成実行し、ここで検証・承認・公開結果の照合を行います。外部には送信しません。
+        隔離Canary · {launch ? '待機列のIssueで実行設定を確認し、合成実行を開始してください。'
+          : intake ? '次に進めるIssueがあります。待機列に追加して、実行設定を確認してください。'
+            : s.tasks.length ? '別のプロジェクトも試せます。' : 'まず fixture/project-2 を登録し、Issueを取得してください。'}
+        外部には送信しません。
       </Alert>}
       {sections[page]}
       {detail && <DetailDialog title={detailContent?.[0] ?? '表示内容が更新されました'} onClose={() => setDetail(undefined)}>

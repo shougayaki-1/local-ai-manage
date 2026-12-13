@@ -8,7 +8,7 @@ import { exactDiff } from '../../../src/v2/runtime-status/decode-actions.ts';
 import type { createOperations, ControlView } from './operations.ts';
 import { blocked, reviewEvidence } from './validate-operations.ts';
 import { controlLabel, operationLabel, operationReason } from './operation-labels.ts';
-import { nextAction, nextDetail, nextReason, priorityNames, reviewPath, sources, type Select, type Step } from './decisions.ts';
+import { nextAction, nextDetail, nextReason, priorityNames, reviewPath, sources, suggested, type Select, type Step } from './decisions.ts';
 import { BriefDetails, ReviewBrief } from './ReviewBrief.tsx';
 import type { CheckedArticle } from './review-materials.ts';
 import { agentName, approval, instant, short, state, verification } from './presentation.ts';
@@ -146,7 +146,8 @@ export function IssueProgress({ issueId, select }: { issueId: string; select: Se
   const target = nextDetail(s, a);
   const issue = s.projects.find(p => p.id === a.projectId)?.issues.find(i => i.id === issueId);
   const steps: Step[] = [
-    { name: '依存関係', text: '未接続', tone: 'blocked' },
+    a.next === 'launch_issue' && suggested(s, menu, a) ? { name: '依存関係', text: '合成条件を確認済み', tone: 'done' }
+      : { name: '依存関係', text: '未接続', tone: 'blocked' },
     { name: '実装', text: impl?.status === 'succeeded' && impl.stage !== 'plan' ? '完了' : !impl ? '未着手' : state[task.status],
       tone: impl?.status === 'succeeded' && impl.stage !== 'plan' ? 'done' : !impl ? 'pending' : 'now' },
     ...path,

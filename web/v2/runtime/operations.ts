@@ -1,5 +1,6 @@
 import { actionPath, reviewDecisions, type ActionKind, type ActionMenu, type ActionOption, type ActionReason,
   type ActionRequest, type ActionResult } from '../../../src/v2/runtime-status/actions-contract.ts';
+import { canarySlot } from '../../../src/v2/runtime-status/canary-catalog.ts';
 import { decodeActionMenu, decodeActionResult } from '../../../src/v2/runtime-status/decode-actions.ts';
 import { maxSnapshotBytes } from '../../../src/v2/runtime-status/decode.ts';
 import type { RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
@@ -161,7 +162,9 @@ export function createOperations(feed: Monitor, request: Transport = transport) 
 
     const project = s.projects.find(p => p.id === option.projectId);
     const issue = project?.issues.find(i => i.id === option.issueId);
-    const subject = issue?.title ?? project?.repository ?? option.projectId;
+    const candidate = project && (option.kind === 'register_project' || option.kind === 'fetch_issues')
+      ? canarySlot(project)?.name : null;
+    const subject = issue?.title ?? project?.repository ?? candidate ?? option.projectId;
     const intent: ActionRequest = { cursor: s.cursor, optionId: option.id, requestId: crypto.randomUUID() };
     const token = csrf;
     forgetMenu();

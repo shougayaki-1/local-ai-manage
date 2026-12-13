@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Alert, Button, ButtonBase, Checkbox, Chip, FormControlLabel, TextField, Typography } from '@mui/material';
 import { canarySlot } from '../../../src/v2/runtime-status/canary-catalog.ts';
-import type { ActionMenu, ActionOption } from '../../../src/v2/runtime-status/actions-contract.ts';
+import { canaryKinds, type ActionMenu, type ActionOption } from '../../../src/v2/runtime-status/actions-contract.ts';
 import type { RouteStatus, RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
 import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
 import { bulkKind, choiceKey, preflight, type BatchTarget, type BulkKind } from './batch.ts';
@@ -120,6 +120,7 @@ function WorkRows({ menu, surface, select, rows, reviewed, markReviews }: {
   }
   const actions = choices(s, menu, surface);
   const action = actions.find(a => a.value === mode) ?? actions[0];
+  const selectRows = compare || !!action || !menu.actions.some(o => canaryKinds.some(kind => o.kind === kind));
   const all = rows.map(r => r.id);
   const selected = rows.filter(r => checked.includes(r.id));
   const candidates = action ? preflight(s, menu, rows, action.value) : [];
@@ -135,7 +136,7 @@ function WorkRows({ menu, surface, select, rows, reviewed, markReviews }: {
   }
   if (!rows.length) return <Typography color="text.secondary" variant="body2">該当する項目はありません。</Typography>;
   return <>
-    <div className="multi-bar" role="group" aria-label="一括操作">
+    {selectRows && <div className="multi-bar" role="group" aria-label="一括操作">
       <FormControlLabel label="すべて選択" control={<Checkbox size="small" checked={count === rows.length}
         indeterminate={count > 0 && count < rows.length}
         onChange={(_, on) => changeSelection(on ? all : [])} />} />
@@ -157,7 +158,7 @@ function WorkRows({ menu, surface, select, rows, reviewed, markReviews }: {
           </>}
         </> : <span>実行できる一括操作がありません。</span>}
       {!!count && <Button size="small" onClick={() => changeSelection([])}>選択を解除</Button>}
-    </div>
+    </div>}
     {!!count && !compare && <div className="preflight">
       {confirm && <Alert severity="warning" action={<Button color="inherit" onClick={() => setConfirm(false)}>やめる</Button>}>
         {action?.kind === 'cancel' ? '各実行に中止を要求します。終了確認まで予約は残ります。'
@@ -178,8 +179,8 @@ function WorkRows({ menu, surface, select, rows, reviewed, markReviews }: {
     <ul className="list work-rows">{rows.map(row => {
       const active = checked.includes(row.id);
       return <li key={row.id} data-selected={active} data-ref={row.reference}>
-        <Checkbox size="small" checked={active} slotProps={{ input: { 'aria-label': row.label + 'を選択' } }}
-          onChange={(_, on) => changeSelection(on ? [...checked, row.id] : checked.filter(id => id !== row.id))} />
+        {selectRows && <Checkbox size="small" checked={active} slotProps={{ input: { 'aria-label': row.label + 'を選択' } }}
+          onChange={(_, on) => changeSelection(on ? [...checked, row.id] : checked.filter(id => id !== row.id))} />}
         <ButtonBase className="work-description" onClick={() => select(row.detail)}>
           <span className="entry">
             <span className="line"><strong>{row.title}</strong><Chip component="span" size="small" label={row.status} /></span>
