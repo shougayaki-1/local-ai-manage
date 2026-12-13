@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
-import type { LaunchIntent } from '../../src/v2/launch-intent.ts';
+import { sameLaunchIntent, type LaunchIntent } from '../../src/v2/launch-intent.ts';
 import { parseId, type Checkpoint, type RunSpec, type Session } from '../../src/v2/model.ts';
 import { SyntheticActions, type ProposalList } from '../../src/v2/runtime-status/actions.ts';
 import {
@@ -33,11 +33,36 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
   const recovery = new Map<string, NonNullable<Services['recovery']>>();
   const runs = new Map<Row, Run>();
   let edge = localSetup;
+  const pending = entries[5]!;
+  // Only this original Attempt lacks an automatic witness. An explicit
+  // operator may request a fresh observation; they cannot supply its value.
+  type Command = { kind: 'cancel' | 'reconcile'; intent: LaunchIntent; permit: Permit };
+  let active: Command | undefined;
+  function admit(kind: Command['kind'], intent: LaunchIntent) {
+    if (kind === 'reconcile' && intent.attemptId !== pending.plan.attemptId) return;
+    check(active && active.kind === kind && sameLaunchIntent(active.intent, intent), 'forbidden');
+    active.permit();
+  }
+  async function command(operation: Command, action: () => Promise<unknown>) {
+    check(!active, 'busy');
+    operation.permit();
+    active = operation;
+    try { await action(); } finally { active = undefined; }
+  }
+
   const fixture = await Scheduler.controlFixture(policy, {
     ...source.services, projects: projects.projects,
     runtime(spec) { edge(); return projects.runtime(spec); },
     host: { ...source.services.host, requestStop(identity) { edge(); source.services.host.requestStop(identity); } },
-    recovery: binding => recovery.get(binding.spec.attemptId)?.(binding) ?? null,
+    recovery(binding) { edge(); return recovery.get(binding.spec.attemptId)?.(binding) ?? null; },
+    external: { async verify(record) {
+      if (record.intent.attemptId !== pending.plan.attemptId) return source.services.external.verify(record);
+      if (!active) return 'unknown';
+      admit('reconcile', record.intent);
+      const proof = await source.services.external.verify(record);
+      admit('reconcile', record.intent);
+      return proof;
+    } },
     feed: { async seal(channel, key) {
       const row = entries.find(e => e.plan.attemptId === channel.intent.attemptId);
       check(row);
@@ -45,7 +70,7 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
       check(key === seal.id);
       return { ...channel, checkpoint: seal };
     } },
-  }, projects.catalog());
+  }, projects.catalog(), admit);
   const { scheduler, display, ledger } = fixture;
   const desk = reviewDesk(ledger, source, projects, faults);
   const scope = { projects: entries.map(e => e.project.id), accounts: entries.map(e => e.account.id) };
@@ -125,6 +150,7 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
 
   async function resume(entry: Row, prior: Run, handoff: boolean, cursor: string, permit: Permit) {
     await refresh(entry, cursor, permit);
+    permit();
     const previous = prior.job.intent;
     const next: RunSpec = { ...prior.spec, attemptId: parseId(randomUUID()), reservationId: parseId(randomUUID()),
       fence: randomUUID() };
@@ -152,10 +178,12 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
   }
 
   async function cancel(run: Run, permit: Permit) {
-    permit();
-    edge = permit;
-    try { await scheduler.cancel(run.job.intent, note()); }
-    finally { edge = localSetup; }
+    const { intent } = run.job;
+    await command({ kind: 'cancel', intent, permit }, async () => {
+      edge = permit;
+      try { await scheduler.cancel(intent, note()); }
+      finally { edge = localSetup; }
+    });
     source.acknowledgeStop(run.spec);
     run.live = false;
     const settled = await run.job.done;
@@ -222,10 +250,10 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
         continue;
       }
       if (!attempt.gateConfirmed || task.recovery === 'reconciling') {
-        offer('reconcile', null, async permit => {
-          permit();
-          check((await scheduler.recover(run.job.intent, note())).kind === 'settled', 'reconciling');
-        });
+        const { intent } = run.job;
+        offer('reconcile', null, permit => command({ kind: 'reconcile', intent, permit }, async () => {
+          check((await scheduler.recover(intent, note())).kind === 'settled', 'reconciling');
+        }));
         continue;
       }
       if (attempt.status === 'interrupted') {
@@ -263,13 +291,10 @@ export async function controlScenario(clock = Date.now, faults: DemoFaults = {})
     check(wait.kind === 'hold' && wait.reason === 'capacity');
     await stageReview(c);
     await start(entries[3]!, projects.seed(entries[3]!), localSetup);
-    const pending = entries[5]!;
     const unresolved = await start(pending, projects.seed(pending), localSetup);
-    controls.proof = false;
     source.finish(unresolved.spec);
     unresolved.live = false;
     check((await unresolved.job.done).kind === 'hold');
-    controls.proof = true;
     const failed = await stageReview(entries[7]!);
     await desk.verify(display.read(scope).cursor, failed.job.intent, localSetup);
     const actions: ActionPort = new SyntheticActions(display, propose);

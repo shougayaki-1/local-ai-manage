@@ -13,12 +13,36 @@ import { position } from '../scheduler/checkpoint.ts';
 import { acceptedSeal, confirmed, readBound } from '../session-recovery/evidence.ts';
 import { operationFixture } from '../sqlite/database.ts';
 import type { SQLiteExecutionStore } from '../sqlite/store.ts';
+import type { SupervisorJournal } from '../supervisor/ports.ts';
 import type { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { previewDiffs, type ReviewDiff } from './actions-contract.ts';
 import { catalogView, check, time, type CatalogEntry } from './catalog.ts';
 
 export type SavedReview = Readonly<{ verification: Verification; approval: Approval | null }>;
 type Guard = () => void;
+
+export type OperatorAdmission = (kind: 'cancel' | 'reconcile', intent: LaunchIntent) => void;
+
+// The command preview only. Check permission at the first durable boundary,
+// after any awaited reads and inside the existing Journal write transaction.
+// Do not gate replay, ACK, recorded deaths, or ordinary automatic settlement.
+export function commandJournal(inner: SupervisorJournal, admit: OperatorAdmission): SupervisorJournal {
+  return {
+    read: intent => inner.read(intent), byRun: (repo, run) => inner.byRun(repo, run),
+    history: intent => inner.history(intent), pending: intent => inner.pending(intent),
+    unresolved: repo => inner.unresolved(repo),
+    transaction(intent, apply) {
+      return inner.transaction(intent, tx => apply({ ...tx, save(next) {
+        const prior = tx.current;
+        const stop = next.decision?.kind === 'spent' && next.decision.stopRequested
+          && !(prior.decision?.kind === 'spent' && prior.decision.stopRequested);
+        if (stop || !prior.decision && next.decision?.kind === 'revoked') admit('cancel', prior.intent);
+        if (!prior.terminal && next.terminal) admit('reconcile', prior.intent);
+        tx.save(next);
+      } }));
+    },
+  };
+}
 
 /** Controller-only. Never exported by the HTTP adapter or given to an Agent. */
 export class FixtureLedger {

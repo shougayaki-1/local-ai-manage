@@ -397,11 +397,15 @@ test('a successful route COMMIT with lost reply cannot launch a different profil
 test('loss of the operator role after queuing cannot authorize a new launch or stop a different run', async t => {
   const f = await operator(t);
   await f.apply(6, 'resume');
-  for (const [index, kind] of [[6, 'queue'], [3, 'cancel']] as const) {
+  for (const [index, kind] of [[6, 'queue'], [3, 'cancel'], [5, 'reconcile'], [7, 'handoff']] as const) {
+    const before = f.snapshot();
     let live = true;
     const pending = f.actions.execute({ ...f.grant, authorized: () => live }, f.option(index, kind).request);
     live = false;
+    const atWithdrawal = f.snapshot();
     assert.equal((await pending).reason, 'forbidden');
+    assert.deepEqual(atWithdrawal, before);
+    assert.deepEqual(f.snapshot(), before, kind + ' advanced the durable cursor after withdrawal');
   }
   assert.equal(f.metrics().stops, 0);
   assert.equal(f.metrics().spawns, 5);
@@ -411,3 +415,81 @@ test('loss of the operator role after queuing cannot authorize a new launch or s
   assert.equal(f.metrics().stops, 1);
   assert.equal(f.task(3).attempt!.gateConfirmed, true);
 });
+
+test('withdrawn native resume leaves the previous binding intact for a fresh decision', async t => {
+  const f = await operator(t);
+  await f.apply(3, 'cancel');
+  const before = f.snapshot();
+  let live = true;
+  const pending = f.actions.execute({ ...f.grant, authorized: () => live }, f.option(3, 'native_resume').request);
+  live = false;
+  assert.equal((await pending).reason, 'forbidden');
+  assert.deepEqual(f.snapshot(), before);
+  await f.apply(3, 'native_resume');
+  assert.equal(f.task(3).attempt!.number, 2);
+});
+
+for (const [index, kind] of [[3, 'cancel'], [5, 'reconcile']] as const) {
+  test(kind + ': revoke at the first Journal writer, after observation but before any durable effect', async t => {
+    const f = await operator(t);
+    const before = f.snapshot();
+    const request = f.option(index, kind).request;
+    let live = true;
+    const exec = DatabaseSync.prototype.exec;
+    const hook = t.mock.method(DatabaseSync.prototype, 'exec', function(this: DatabaseSync, sql: string) {
+      const result = exec.call(this, sql);
+      if (sql === 'BEGIN IMMEDIATE' && this.prepare('PRAGMA application_id').get()?.application_id === 41002) live = false;
+      return result;
+    });
+    try {
+      const result = await f.actions.execute({ ...f.grant, authorized: () => live }, request);
+      assert.equal(result.reason, 'forbidden');
+    } finally { hook.mock.restore(); }
+    assert.equal(live, false);
+    assert.deepEqual(f.snapshot(), before);
+    assert.equal(f.metrics().stops, 0);
+    await f.apply(index, kind);
+    assert.equal(f.task(index).attempt!.gateConfirmed, true);
+    assert.equal(f.metrics().stops, kind === 'cancel' ? 1 : 0);
+  });
+}
+
+for (const after of [false, true]) {
+  test('independent exit: ' + (after ? 'committed receipt may finish cleanup after logout'
+    : 'failed commit cannot grant release and requires a new observation'), async t => {
+    const f = await operator(t);
+    const before = f.snapshot();
+    const attempt = f.task(5).attempt!;
+    const command = f.option(5, 'reconcile').request;
+    let live = true;
+    let cut = false;
+    const exec = DatabaseSync.prototype.exec;
+    const hook = t.mock.method(DatabaseSync.prototype, 'exec', function(this: DatabaseSync, sql: string) {
+      if (!cut && sql === 'COMMIT' && this.prepare('PRAGMA application_id').get()?.application_id === 41002 &&
+        this.prepare("SELECT json_extract(state,'$.terminal.kind') AS proof FROM launches WHERE attempt=?")
+          .get(attempt.id)?.proof === 'exit_confirmed') {
+        cut = true;
+        if (!after) throw new Error('synthetic_terminal_commit_failed');
+        const value = exec.call(this, sql);
+        live = false;
+        return value;
+      }
+      return exec.call(this, sql);
+    });
+    try {
+      const result = await f.actions.execute({ ...f.grant, authorized: () => live }, command);
+      assert.notEqual(result.status, 'applied');
+      assert.equal(result.reason, after ? 'forbidden' : 'reconciling');
+    } finally { hook.mock.restore(); }
+    assert.equal(cut, true);
+    assert.equal(f.task(5).attempt!.gateConfirmed, after);
+    if (!after) {
+      assert.deepEqual(f.snapshot(), before);
+      await f.apply(5, 'reconcile');
+    }
+    assert.equal(f.task(5).attempt!.pendingReports, 0);
+    assert.equal(f.task(5).attempt!.reservation, 'released');
+    assert.equal(f.task(5).status, 'blocked');
+    assert.equal(f.metrics().spawns, 5);
+  });
+}

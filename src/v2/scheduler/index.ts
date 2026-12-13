@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { catalogView, type CatalogEntry } from '../runtime-status/catalog.ts';
+import type { OperatorAdmission } from '../runtime-status/fixture-ledger.ts';
 import { RuntimeStatus } from '../runtime-status/store.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { isTimestamp, launchBlock, sameRoute } from '../authority.ts';
@@ -20,7 +21,7 @@ import { confirmed, readBound } from '../session-recovery/evidence.ts';
 import { admissionFor, SchedulerDatabase, transaction } from '../sqlite/database.ts';
 import { SQLiteExecutionStore } from '../sqlite/store.ts';
 import { supervisorChecks } from '../supervisor/delivery.ts';
-import type { ProcessHost, Report } from '../supervisor/ports.ts';
+import type { ProcessHost, Report, SupervisorJournal } from '../supervisor/ports.ts';
 import { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { LaunchDeliveryError, nonReentrant, WorkerSupervisor } from '../supervisor/supervisor.ts';
 import { currentControls, ensure, Held, installed, order, project, record, slots, validAudit, validatePolicy } from './allocation.ts';
@@ -34,6 +35,7 @@ export type { Control, Dispatch, Hold, Policy, Recovered, RecoveryDecision, Runt
 export type { Position } from './checkpoint.ts';
 export { restoreBackup, type Backup } from './restore.ts';
 
+type Operations = false | ((journal: SupervisorJournal) => SupervisorJournal);
 const synthetic = Symbol('disposable-preview');
 
 type Grant = { intent: LaunchIntent; basis?: Basis; execution: Execution };
@@ -100,9 +102,9 @@ export class Scheduler {
   }
 
   /** Explicitly opt into a distinct, disposable fake-only command ledger. */
-  static async controlFixture(policy: Policy, services: Services, entries: readonly CatalogEntry[]) {
-    const { FixtureLedger } = await import('../runtime-status/fixture-ledger.ts');
-    const { scheduler, display, dir, close } = Scheduler.#fixture(policy, services, entries, true);
+  static async controlFixture(policy: Policy, services: Services, entries: readonly CatalogEntry[], admit: OperatorAdmission) {
+    const { FixtureLedger, commandJournal } = await import('../runtime-status/fixture-ledger.ts');
+    const { scheduler, display, dir, close } = Scheduler.#fixture(policy, services, entries, journal => commandJournal(journal, admit));
     try {
       const ledger = new FixtureLedger(scheduler.#ctx, scheduler.#store, scheduler.#deps, scheduler.#journal, dir);
       const control = (repo: string, command: Control, audit: AuditEvent, permit: () => void) =>
@@ -111,7 +113,7 @@ export class Scheduler {
     } catch (error) { close(); throw error; }
   }
 
-  static #fixture(policy: Policy, services: Services, entries: readonly CatalogEntry[], operations: boolean) {
+  static #fixture(policy: Policy, services: Services, entries: readonly CatalogEntry[], operations: Operations) {
     const dir = mkdtempSync(join(tmpdir(), 'lam-synthetic-status-'));
     try {
       const input = structuredClone(entries);
@@ -137,7 +139,7 @@ export class Scheduler {
   }
 
   constructor(path: string, mode: 'create' | Position, input: Policy, services: Services,
-    profile?: { id: typeof synthetic; input: readonly CatalogEntry[]; operations: boolean }) {
+    profile?: { id: typeof synthetic; input: readonly CatalogEntry[]; operations: Operations }) {
     const policy = copyData(input);
     validatePolicy(policy);
     const system = new SchedulerDatabase(path, mode, profile?.id === synthetic && (profile.operations ? 'operations' : true));
@@ -171,7 +173,8 @@ export class Scheduler {
       this.#immediate = locks.immediate;
       this.#deps = { gate, store, inbox: store, withAdmission: locks.one,
         repositoryIdFor: id => services.projects.repositoryIdFor(id), dispatchFacts: intent => this.#authorization(intent) };
-      this.#supervisor = new WorkerSupervisor({ deps: this.#deps, journal, clock: services.clock,
+      const delivery = profile?.id === synthetic && profile.operations ? profile.operations(journal) : journal;
+      this.#supervisor = new WorkerSupervisor({ deps: this.#deps, journal: delivery, clock: services.clock,
         host: this.#protectedHost(services.host), external: services.external });
       this.#reader = system.reader(path);
     } catch (error) {
