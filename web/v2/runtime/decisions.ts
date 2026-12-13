@@ -23,7 +23,9 @@ export function nextReason(a: IssueAdvice, t: TaskStatus) {
     enable_project: 'プロジェクトが無効です。',
     quota_wait: '利用枠の回復待ちです。操作は不要です。',
     auth_error: '認証が有効でないため開始できません。',
-    reconcile: '終了を確認できず、実行枠を保持しています。',
+    reconcile: t.attempt?.gateConfirmed && t.attempt.reservation === 'released' ? '実行は終了しました。差分の保存状態を照合してください。再実行はしません。'
+      : t.status === 'reserved' ? '予約は保存済みですが、起動の記録がありません。照合が済むまで再実行や予約の解放はできません。'
+        : '終了を確認できず、実行枠を保持しています。',
     native_resume: '中断したセッションを再開できます。',
     verify: '保存された変更に検証結果がありません。',
     handoff: '検証に失敗しました。変更内容を確認して修正を依頼できます。',
@@ -39,6 +41,7 @@ export function nextReason(a: IssueAdvice, t: TaskStatus) {
   return descriptions[a.next] ?? (hold ? reason(hold) : state[t.status]);
 }
 export function nextDetail(s: RuntimeSnapshot, a: IssueAdvice): Detail {
+  if (a.next === 'reconcile') return { kind: 'task', id: a.taskId };
   if (a.next === 'enable_project' || a.next === 'resume_project') return { kind: 'project', id: a.projectId };
   if (a.next === 'queue' || a.next === 'launch_issue' || a.next === 'configure') return { kind: 'issue', id: a.issueId };
   if (a.next === 'auth_error' || a.next === 'quota_wait') {

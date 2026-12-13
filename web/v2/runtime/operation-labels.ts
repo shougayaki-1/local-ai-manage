@@ -27,6 +27,11 @@ export const operationLabel: Record<ActionKind, string> = {
   publish: '合成Draft PRを作成',
 };
 export function controlLabel(option: ActionOption, tasks: readonly Pick<TaskStatus, 'id' | 'status'>[]) {
+  if (option.kind === 'reconcile' && option.available) {
+    const task = tasks.find(t => t.id === option.taskId);
+    if (task?.status === 'verifying') return '差分の保存を再照合';
+    if (task?.status === 'reserved') return '予約と起動記録を照合';
+  }
   if (option.kind === 'publish' && option.available
     && tasks.some(t => t.id === option.taskId && t.status === 'publishing')) return '合成Draft PRの結果を照合';
   return operationLabel[option.kind];

@@ -80,10 +80,10 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
     if (task?.attempt?.id !== intent.attemptId || task.checkpointId !== seal.id
       || task.attempt.status !== 'succeeded' || !task.attempt.gateConfirmed
       || task.attempt.pendingReports || task.attempt.reservation !== 'released') return false;
-    if (!ledger.artifact(intent)) {
-      await ledger.retainArtifact(intent, seal, body);
-      projects.checkout(work, seal);
-    }
+    const expected = { ...seal.diff, body, checkpointId: seal.id };
+    if (!ledger.artifact(intent)) await ledger.retainArtifact(intent, seal, body);
+    check(equal(ledger.artifact(intent), expected), 'evidence_required');
+    projects.checkout(work, seal);
     return true;
   }
 
@@ -95,16 +95,25 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
     try {
       permit();
       const job = await scheduler.dispatch(ticket, note());
-      if (job.kind === 'hold') throw Error(job.reason);
+      if (job.kind === 'hold') {
+        // A lost reservation COMMIT reply can only establish a hold. The
+        // scheduler deliberately never reconstructs a launch permit.
+        if (job.reason === 'pending' && job.intent && job.intent.attemptId === ticket.spec.attemptId
+          && job.intent.repositoryId === work.slot.repositoryId && job.intent.taskId === work.row.task.id
+          && scheduler.view().activeJobs.some(row => equal(row.intent, job.intent))) {
+          intents.set(job.intent.attemptId, job.intent);
+          held.add(job.intent.attemptId);
+        }
+        throw Error(job.reason);
+      }
       const { intent } = job;
       intents.set(intent.attemptId, intent);
       let result = await job.done;
       if (result.kind === 'hold') result = await scheduler.recover(intent, note());
-      if (result.kind === 'hold') {
-        held.add(intent.attemptId);
-        throw Error('reconciling');
-      }
+      held.add(intent.attemptId);
+      check(result.kind === 'settled', 'reconciling');
       check(await retain(work, intent), 'evidence_required');
+      held.delete(intent.attemptId);
     } finally { guard = undefined; }
   }
 
@@ -131,7 +140,13 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
       }
       if (!project.repository && !project.issues.length && project.gate === 'idle') {
         if (project.status === 'paused') offer('register_project', null, permit =>
-          projects.register(m, () => fixture.control(project.repositoryId, 'resume', note(), permit)));
+          projects.register(m, async () => {
+            const event = note();
+            try { await fixture.control(project.repositoryId, 'resume', event, permit); }
+            catch (error) {
+              if (!ledger.registrationCommitted(project.repositoryId, event, cursor)) throw error;
+            }
+          }));
         if (project.status === 'enabled') offer('fetch_issues', null, permit => projects.fetch(m, ledger, cursor, permit));
         continue;
       }
@@ -169,8 +184,8 @@ export async function canaryScenario(clock = Date.now, faults: Faults = { loseDr
             recovery = { intent, permit };
             try { check((await scheduler.recover(intent, note())).kind === 'settled', 'reconciling'); }
             finally { recovery = undefined; }
-            held.delete(attempt.id);
             check(await retain(work, intent), 'evidence_required');
+            held.delete(attempt.id);
           }, work);
           continue;
         }

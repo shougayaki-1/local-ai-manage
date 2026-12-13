@@ -151,7 +151,8 @@ export function canaryProjects(source: Sources, faults: ImportFaults) {
       return { priority, spec: work.spec, task: work.row.task, input: work.row.ticket.input };
     },
     checkout(work: CanaryWork, seal: Checkpoint) {
-      check(equal(seal, work.seal) && !candidates.has(work.row.task.id), 'stale');
+      const current = candidates.get(work.row.task.id);
+      check(equal(seal, work.seal) && (!current || equal(current, seal)), 'stale');
       candidates.set(work.row.task.id, structuredClone(seal));
     },
   };

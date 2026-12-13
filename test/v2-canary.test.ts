@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import type { ActionGrant, ActionKind, ActionOption, ActionReason } from '../src/v2/runtime-status/actions-contract.ts';
 import { fixtureId } from '../src/v2/runtime-status/brief-catalog.ts';
@@ -7,6 +8,7 @@ import { canarySlots } from '../src/v2/runtime-status/canary-catalog.ts';
 import { decodeActionMenu } from '../src/v2/runtime-status/decode-actions.ts';
 import { Scheduler, restoreBackup } from '../src/v2/scheduler/index.ts';
 import { canaryScenario } from './fixtures/runtime-canary.ts';
+import { nextDetail } from '../web/v2/runtime/decisions.ts';
 import { audit, query, setup } from './fixtures/scheduler.ts';
 
 const second = fixtureId(8002);
@@ -295,4 +297,73 @@ test('Canary recovery drill: reopened spent claim, delayed proof and coherent re
   } finally { clone.close(); }
   await f.scheduler.setPaused(false, audit);
   await assert.rejects(restoreBackup(file, output + '.old', receipt, f.scheduler.position()), /restore_stale/);
+});
+
+// One-shot fault on the private command DB, never on a reader, verifier,
+// publication outbox, other scheduler DB or process. Keep commit/reply distinct.
+function interrupt(t: TestContext, when: 'before' | 'after', probe: string) {
+  const original = DatabaseSync.prototype.exec;
+  let fired = false;
+  const hook = t.mock.method(DatabaseSync.prototype, 'exec', function(this: DatabaseSync, sql: string) {
+    if (sql === 'COMMIT' && !fired && this.prepare('PRAGMA application_id').get()?.application_id === 41002
+      && this.prepare(probe).get()) {
+      fired = true;
+      if (when === 'after') original.call(this, sql);
+      throw new Error('synthetic_commit_interrupted');
+    }
+    return original.call(this, sql);
+  });
+  return () => { hook.mock.restore(); assert.ok(fired); };
+}
+
+for (const when of ['before', 'after'] as const) {
+  test('Canary: registration ' + when + ' COMMIT leaves exactly one usable registration', async t => {
+    const f = await canary(t);
+    const restore = interrupt(t, when, "SELECT 1 FROM repositories WHERE repo='103' AND status='enabled'");
+    try { await f.run(2, 'register_project', when === 'before' ? 'storage_unknown' : null); }
+    finally { restore(); }
+    if (when === 'before') await f.run(2, 'register_project');
+    await f.run(2, 'fetch_issues');
+    assert.equal(f.read().projects.filter(p => p.repository).length, 1);
+    assert.equal(f.metrics().processes.length, 0);
+  });
+
+  test('Canary: artifact ' + when + ' COMMIT converges from exact prior bytes, never a new run', async t => {
+    const f = await canary(t);
+    await f.stage(2);
+    const restore = interrupt(t, when, 'SELECT 1 FROM review_assets');
+    try { await f.run(2, 'launch_issue', when === 'before' ? 'storage_unknown' : null); }
+    finally { restore(); }
+    if (when === 'before') {
+      assert.equal(f.task(2).attempt?.gateConfirmed, true);
+      const advice = f.menu().advice![0]!;
+      assert.equal(advice.next, 'reconcile');
+      assert.equal(advice.human, true);
+      assert.equal(nextDetail(f.read(), advice).kind, 'task');
+      await f.run(2, 'reconcile');
+    }
+    await f.run(2, 'verify');
+    assert.equal(f.review(2).brief?.status, 'verified');
+    assert.equal(f.review(2).approval, 'pending');
+    assert.equal(f.metrics().processes.length, 1);
+    assert.equal(f.metrics().drafts, 0);
+  });
+}
+
+test('Canary: a lost reservation COMMIT response cannot reconstruct permission to launch or release', async t => {
+  const f = await canary(t);
+  await f.stage(2);
+  const restore = interrupt(t, 'after', 'SELECT 1 FROM dispatches WHERE active=1');
+  try { await f.run(2, 'launch_issue', 'reconciling'); }
+  finally { restore(); }
+  const prior = f.task(2).attempt;
+  assert.equal(prior?.reservation, 'reserved');
+  await f.run(2, 'reconcile', 'reconciling');
+  assert.deepEqual(f.task(2).attempt, prior);
+  assert.equal(f.metrics().processes.length, 0);
+  assert.ok(!f.menu().actions.some(o => o.kind === 'launch_issue'));
+  await f.stage(18);
+  await f.run(18, 'launch_issue');
+  assert.deepEqual(f.metrics().processes.map(p => p.repositoryId), ['119']);
+  assert.deepEqual(f.task(2).attempt, prior);
 });

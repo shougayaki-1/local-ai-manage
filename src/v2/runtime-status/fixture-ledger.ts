@@ -4,6 +4,7 @@ import { approvalCovers, sameDiff, sameScope } from '../authority.ts';
 import type { LaunchDependencies } from '../execution-ownership/coordinator.ts';
 import { preparePublication } from '../lifecycle.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
+import type { AuditEvent } from '../ports.ts';
 import type { Approval, Checkpoint, RunSpec, Verification } from '../model.ts';
 import { SQLitePublicationOutbox } from '../publication/outbox.ts';
 import type { GitHubPublication, PublicationAuthority } from '../publication/ports.ts';
@@ -83,6 +84,20 @@ export class FixtureLedger {
     check([stamp.generation, stamp.revision, stamp.root].join(':') === cursor, 'stale');
   }
 
+  // A resume COMMIT may succeed just before its reply is lost. Only the
+  // exact control, caller nonce and single-step cursor advance can install
+  // the prepared registration. "Enabled" by itself proves nothing.
+  registrationCommitted(repo: string, audit: AuditEvent, cursor: string) {
+    const { db, generation } = this.#ctx.system;
+    if (db.isTransaction) return false;
+    const stamp = position(db, generation);
+    const prior = db.prepare('SELECT root FROM scheduler_commits WHERE revision=?').get(stamp.revision - 1);
+    const row = db.prepare('SELECT repo,command,audit FROM scheduler_controls ORDER BY id DESC LIMIT 1').get();
+    return !!prior && [generation, stamp.revision - 1, prior.root].join(':') === cursor
+      && row?.repo === repo && row.command === 'resume' && equal(JSON.parse(String(row.audit)), audit)
+      && db.prepare('SELECT status FROM repositories WHERE repo=?').get(repo)?.status === 'enabled';
+  }
+
   catalog(cursor: string, entries: readonly CatalogEntry[], permit: Guard) {
     const { system, services, policy } = this.#ctx;
     const observedAt = time(services.clock.now());
@@ -139,8 +154,13 @@ export class FixtureLedger {
       && equal(row.execution.launchIntent, intent) && seal.artifactDigest === seal.diff.digest, 'stale');
     this.#clear(intent);
     const { system } = this.#ctx;
-    system.write(() => system.db.prepare('INSERT INTO review_assets VALUES(?,?)').run(intent.attemptId,
-      JSON.stringify({ ...exact, checkpointId: seal.id })));
+    const expected = { ...exact, checkpointId: seal.id };
+    try {
+      system.write(() => system.db.prepare('INSERT INTO review_assets VALUES(?,?)')
+        .run(intent.attemptId, JSON.stringify(expected)));
+    } catch (error) {
+      if (system.db.isTransaction || !equal(this.artifact(intent), expected)) throw error;
+    }
   }
 
   artifact(intent: LaunchIntent): ReviewDiff | null {
