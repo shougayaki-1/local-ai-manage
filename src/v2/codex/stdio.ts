@@ -1,6 +1,5 @@
-import { uniqueJson } from './json.ts';
+import { digest, uniqueJson } from './json.ts';
 import type { Readable, Writable } from 'node:stream';
-import { createHash } from 'node:crypto';
 
 export type Pipes = { stdin: Writable; stdout: Readable };
 export type Obj = Record<string, unknown>;
@@ -149,12 +148,12 @@ export class Rpc {
       return;
     }
     check('result' in frame);
-    const digest = createHash('sha256').update(JSON.stringify(frame)).digest('hex');
-    if (this.seen.get(id) === digest) return;
+    const hash = digest(frame);
+    if (this.seen.get(id) === hash) return;
     const request = this.pending.get(id);
     check(request);
     const result = object(frame.result);
-    this.seen.set(id, digest);
+    this.seen.set(id, hash);
     this.pending.delete(id);
     request.resolve(result);
   }
@@ -166,6 +165,8 @@ export class Rpc {
 
   request(method: string, params: Obj = {}): Promise<Obj> {
     return new Promise((resolve, reject) => {
+      // An unsent control during half-close must not abort the reader or pending ACKs.
+      check(!this.draining && !this.controller.signal.aborted, 'codex_disconnected');
       const id = ++this.next;
       check(id <= 1024 && this.pending.size < 8);
       const timer = setTimeout(this.close, 15_000);

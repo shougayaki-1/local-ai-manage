@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { digest } from './json.ts';
 import { Items } from './items.ts';
 import { effective, validateThread } from './permissions.ts';
 import type { AgentEvent, Completion } from '../lifecycle.ts';
@@ -142,6 +142,16 @@ export class Turn {
     this.evidence.emit({ kind: 'progress', messageRef: 'codex/' + method });
   }
 
+  private observeError(value: unknown, retry = false) {
+    const info = diagnostic(value);
+    const kind = signal(info, this.spec)?.kind ?? 'unknown_agent_error';
+    // The reducer preserves these allowlisted references even for interrupted turns.
+    this.progress('diagnostic/' + kind);
+    if (retry && !this.items.answered && kind === 'network_error') this.retries.push(info);
+    else this.errors.push(info);
+    check(this.errors.length + this.retries.length < 32);
+  }
+
   private failure(): AgentError {
     const signals = this.items.hasStop ? [] : [...this.errors, ...this.retries].map(info => signal(info, this.spec));
     return classifyAgentError(signals.every(s => s !== undefined) ? signals : [],
@@ -152,8 +162,10 @@ export class Turn {
 
   private report(status: unknown, frame: Obj) {
     check(this.started && (status === 'completed' || status === 'interrupted' || status === 'failed'));
-    const hash = createHash('sha256').update(JSON.stringify(frame)).digest('hex');
+    const hash = digest(frame);
     if (this.terminal) return check(this.terminal.hash === hash);
+    if (this.items.hasModeration) this.progress('diagnostic/moderation');
+    if (this.items.hasStop) this.progress('diagnostic/stop');
     this.terminal = { status, hash };
     this.items.seal();
   }
@@ -198,19 +210,15 @@ export class Turn {
         return;
       }
       if (this.reported) return this.report(turn.status, turn);
-      if (turn.status === 'failed') this.errors.push(diagnostic(turn.error));
+      if (turn.status === 'failed' || (turn.status === 'interrupted' && turn.error != null)) this.observeError(turn.error);
       else check(turn.error === null);
       return this.report(turn.status, turn);
     }
     check(this.started && params.turnId === this.turnId);
     if (method === 'error') {
-      const info = diagnostic(params.error);
       check(typeof params.willRetry === 'boolean');
-      if (params.willRetry && !this.items.answered && signal(info, this.spec)?.kind === 'network_error') {
-        // Recovery requires a subsequent new final answer and successful turn, not just a retry flag.
-        this.retries.push(info);
-      } else this.errors.push(info);
-      check(this.errors.length + this.retries.length < 32);
+      this.observeError(params.error, params.willRetry);
+      return;
     } else if (method === 'item/started' || method === 'item/completed') {
       if (!this.items.record(object(params.item), method === 'item/started' ? 'start' : 'end')) return;
     } else if (!this.items.update(method, params)) return;

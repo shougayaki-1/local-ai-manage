@@ -51,13 +51,13 @@ const launch: LaunchReceipt = { ...owner, kind: 'started', effectiveRoute: route
 
 const capability: Capability = {
   id: id<'capability'>(14), revision: 2, evidenceRef: 'check', route, status: 'supported', evidence: 'runtime',
-  operation: 'execute', adapterVersion: 'codex-v2.3', protocolVersion: '0.172.0', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
+  operation: 'execute', adapterVersion: 'codex-v2.4', protocolVersion: '0.172.0', binaryIdentity: 'binary', observedAt: 80, validUntil: 150,
 };
 const quota: QuotaObservation = { poolId, topologyRevision: 1, sequence: 1, observedAt: 90, validUntil: 150, status: 'available' };
 const facts = { now: 100, globallyPaused: false, projectPaused: false, projectEnabled: true, ownerEpoch: 'boot', workerId, machineId,
   approvedRoute: route, observedDiff: diff, observedWorktree: worktree, requiredApprovals: [], approvals: [],
   agent: { id: agentId, revision: 1, kind: 'codex', availability: 'available',
-    adapterVersion: 'codex-v2.3', protocolVersion: '0.172.0', binaryIdentity: 'binary' },
+    adapterVersion: 'codex-v2.4', protocolVersion: '0.172.0', binaryIdentity: 'binary' },
   provider: { id: providerId, kind: 'remote', enabled: true, revision: 1 },
   capabilities: [capability], continuation: { kind: 'fresh' }, backend: { kind: 'remote',
     account: { id: accountId, providerId, revision: 1, subject: 'synthetic-subject', billingScope: 'plan', ownership: 'verified' },
@@ -590,7 +590,13 @@ test('Codex operation-specific status, patch and progress notifications bind the
     for (const mode of ['open', 'busy', 'done', 'late']) {
       const f = fixture();
       const run = await f.start();
-      const item = { type, id: 'tool', status: 'inProgress', changes: [] };
+      const fields = {
+        commandExecution: { command: 'pwd', cwd }, fileChange: { changes: [] },
+        mcpToolCall: { server: 'local', tool: 'read', arguments: {} },
+        dynamicToolCall: { tool: 'local', arguments: null },
+        collabAgentToolCall: { tool: 'wait', senderThreadId: native, receiverThreadIds: ['child'] },
+      };
+      const item = { type, id: 'tool', status: 'inProgress', ...fields[type] };
       const update = () => method ? f.send(method, { ...target, itemId: item.id, changes: [], delta: 'data', message: 'progress' })
         : f.send('item/started', { ...target, item });
       if (mode !== 'late') update();
@@ -702,9 +708,9 @@ test('Codex drain timeouts close both readers without guessing success', async t
   }
 });
 
-test('Codex v2.2 proofs are invalid before any connection', async () => {
+for (const adapterVersion of ['codex-v2.2', 'codex-v2.3']) test(adapterVersion + ' proofs are invalid before any connection', async () => {
   const f = fixture('fresh', {}, 'app-server', undefined, {
-    proofs: capabilities.map(c => ({ ...c, adapterVersion: 'codex-v2.2' })),
+    proofs: capabilities.map(c => ({ ...c, adapterVersion })),
   });
   await assert.rejects(f.start(), /codex_capability/);
   assert.equal(f.calls.length, 0);
@@ -712,8 +718,8 @@ test('Codex v2.2 proofs are invalid before any connection', async () => {
 
 test('Codex verifies every supplied summary field including tool identity and result', async () => {
   for (const [item, change] of [
-    [{ type: 'dynamicToolCall', success: true }, { success: false }],
-    [{ type: 'mcpToolCall', server: 'local', tool: 'read' }, { tool: 'write' }],
+    [{ type: 'dynamicToolCall', tool: 'local', arguments: null, success: true }, { success: false }],
+    [{ type: 'mcpToolCall', server: 'local', tool: 'read', arguments: {} }, { tool: 'write' }],
   ] as const) {
     const tool = { ...item, id: 'tool', status: 'completed' };
     const f = fixture();
@@ -722,5 +728,230 @@ test('Codex verifies every supplied summary field including tool identity and re
     f.send('item/completed', final);
     f.send('turn/completed', { ...complete, turn: { ...complete.turn, itemsView: 'summary', items: [{ ...tool, ...change }] } });
     await settle(f, run);
+  }
+});
+
+type WireItem = Record<string, unknown>;
+const args = { input: { path: 'private', options: [1, null] }, count: 1 };
+const reordered = { count: 1, input: { options: [1, null], path: 'private' } };
+const mcp = { server: 'fixture', tool: 'read', arguments: args };
+
+async function appOperation(begin: WireItem | null, finish: WireItem, accepted: boolean,
+  view = 'notLoaded', updates: object[] = []) {
+  const f = fixture();
+  const run = await f.start();
+  if (begin) f.send('item/started', { ...target, item: begin });
+  for (const changes of updates) f.send('item/fileChange/patchUpdated', { ...target, itemId: finish.id, changes });
+  f.send('item/completed', { ...target, item: finish });
+  f.send('item/completed', final);
+  const items = view === 'notLoaded' ? [] : [finish, final.item];
+  f.send('turn/completed', { ...complete, turn: { ...complete.turn, itemsView: view, items } });
+  await settle(f, run, accepted);
+}
+
+async function execOperation(begin: WireItem | null, finish: WireItem, accepted: boolean, updates: WireItem[] = []) {
+  const rows = transcript.trim().split('\n');
+  const frames = [
+    ...(begin ? [{ type: 'item.started', item: begin }] : []),
+    ...updates.map(item => ({ type: 'item.updated', item })),
+    { type: 'item.completed', item: finish },
+  ];
+  rows.splice(2, 2, ...frames.map(frame => JSON.stringify(frame)));
+  const f = fixture('fresh', { jsonl: rows.join('\n') + '\n' }, 'exec');
+  await settle(f, await f.start(), accepted);
+}
+
+test('Codex MCP identity spans both transports and all views, even when the snapshot agrees with the replacement', async () => {
+  const start = { ...mcp, id: 'm', type: 'mcpToolCall', status: 'inProgress' };
+  const end = { ...start, status: 'completed', arguments: reordered, result: { content: [] }, durationMs: 1 };
+  const execStart = { ...start, type: 'mcp_tool_call', status: 'in_progress' };
+  const execEnd = { ...end, type: 'mcp_tool_call' };
+  for (const [change, accepted] of [
+    [{}, true], [{ server: 'elsewhere' }, false], [{ tool: 'write' }, false], [{ arguments: null }, false],
+    [{ arguments: { ...args, input: { ...args.input, options: [null, 1] } } }, false],
+    [{ arguments: undefined }, false], [{ server: null }, false],
+  ] as const) {
+    for (const view of ['notLoaded', 'summary', 'full']) {
+      await appOperation(start, { ...end, ...change }, accepted, view);
+    }
+    await execOperation(execStart, { ...execEnd, ...change }, accepted);
+  }
+  await appOperation(null, end, true);
+  await execOperation(null, execEnd, true);
+  await appOperation({ ...start, arguments: null }, { ...end, arguments: null }, true);
+  await appOperation({ ...start, environmentId: null }, { ...end, environmentId: 'remote' }, false);
+});
+
+test('Codex sparse updates retain earlier bindings and can introduce initially absent fields', async () => {
+  const start = { ...mcp, id: 'm', type: 'mcp_tool_call', status: 'in_progress' };
+  const end = { ...start, status: 'completed' };
+  const sparse = { id: start.id, type: start.type, status: start.status };
+  await execOperation(start, end, true, [sparse, { ...sparse, arguments: reordered }]);
+  await execOperation(start, end, false, [{ ...sparse, server: 'other' }]);
+  await execOperation(start, { ...end, arguments: null }, false, [sparse]);
+  await execOperation(null, end, false, [{ ...sparse, tool: 'write' }, sparse]);
+  await execOperation(null, end, true, [{ ...sparse, tool: mcp.tool }, sparse]);
+  await execOperation(start, end, false, [{ ...sparse, arguments: null }]);
+  const cmd = { id: 'c', type: 'command_execution', status: 'in_progress', command: 'pwd' };
+  const done = { ...cmd, status: 'completed', exit_code: 0 };
+  await execOperation(cmd, done, true, [{ ...cmd, aggregated_output: 'progress' }]);
+  await execOperation(cmd, done, false, [{ ...cmd, command: 'ls' }]);
+  await execOperation(cmd, { ...done, command: 'ls' }, false);
+});
+
+test('Codex binds command targets, dynamic calls and agent recipients without freezing output', async () => {
+  for (const [type, fields, result, changes] of [
+    ['commandExecution', { command: 'pwd', cwd, source: 'agent', processId: null },
+      { processId: 'pid', aggregatedOutput: 'output', exitCode: 0 }, [{ cwd: '/other' }, { command: 'ls' }, { source: 'userShell' }]],
+    ['dynamicToolCall', { namespace: null, tool: 'read', arguments: args },
+      { arguments: reordered, success: true, contentItems: [] }, [{ namespace: 'other' }, { tool: 'write' }, { arguments: {} }]],
+    ['collabAgentToolCall', { tool: 'wait', senderThreadId: native, receiverThreadIds: ['a', 'b'], prompt: null },
+      { receiverThreadIds: ['b', 'a'], agentsStates: {} }, [{ senderThreadId: 'other' }, { receiverThreadIds: ['c'] }, { tool: 'closeAgent' }]],
+    ['imageGeneration', { generationId: null }, { generationId: 'g', result: 'done' }, [{ generationId: 1 }]],
+  ] as const) {
+    const start = { id: 'op', type, status: 'inProgress', ...fields };
+    const end = { ...start, ...result, status: 'completed' };
+    await appOperation(start, end, true);
+    for (const change of changes) await appOperation(start, { ...end, ...change }, false);
+  }
+  const spawn = { id: 's', type: 'collabAgentToolCall', senderThreadId: native,
+    tool: 'spawnAgent', receiverThreadIds: [], status: 'inProgress' };
+  await appOperation(spawn, { ...spawn, receiverThreadIds: ['child'], status: 'completed' }, true);
+  const exec = { id: 's', type: 'collab_tool_call', sender_thread_id: native,
+    tool: 'spawn_agent', receiver_thread_ids: [], status: 'in_progress' };
+  const done = { ...exec, receiver_thread_ids: ['child'], status: 'completed' };
+  await execOperation(exec, done, true);
+  await execOperation(exec, { ...done, sender_thread_id: 'other' }, false);
+  await execOperation(exec, done, false, [{ ...exec, receiver_thread_ids: ['another'] }]);
+});
+
+test('Codex binds file targets across patch updates, allowing new diff content and completion-only exec changes', async () => {
+  const change = { path: 'a', kind: { type: 'update', move_path: 'b' }, diff: 'before' };
+  const start = { id: 'patch', type: 'fileChange', status: 'inProgress', changes: [change] };
+  const updated = { ...change, diff: 'after' };
+  const end = { ...start, status: 'completed', changes: [updated] };
+  await appOperation(start, end, true, 'full', [[updated]]);
+  await appOperation({ ...start, changes: [] }, end, true, 'full', [[updated]]);
+  for (const replaced of [{ ...updated, path: 'other' }, { ...updated, kind: { type: 'add' } },
+    { ...updated, kind: { type: 'update', move_path: 'other' } }]) {
+    await appOperation(start, { ...end, changes: [replaced] }, false);
+    await appOperation(start, { ...end, changes: [replaced] }, false, 'full', [[replaced]]);
+  }
+  await execOperation(null, { id: 'p', type: 'file_change', status: 'completed', changes: [{ path: 'a', kind: 'add' }] }, true);
+});
+
+test('Codex other item targets, completion-only calls and replays use structural equality', async () => {
+  for (const [type, field, from, to] of [
+    ['subAgentActivity', 'agentThreadId', 'child', 'other'], ['imageView', 'path', 'a', 'b'],
+    ['sleep', 'durationMs', 100, 200], ['webSearch', 'query', 'a', 'b'],
+    ['functionCallOutput', 'name', 'read', 'write'], ['userMessage', 'clientId', null, 'client'],
+  ] as const) {
+    const start = { id: 'one', type, kind: 'started', agentPath: 'child', [field]: from };
+    await appOperation(start, start, true);
+    await appOperation(start, { ...start, [field]: to }, false);
+  }
+  const f = fixture();
+  const run = await f.start();
+  const tool = { id: 'm', type: 'mcpToolCall', status: 'completed', ...mcp };
+  f.send('item/completed', { ...target, item: tool });
+  f.send('item/completed', final);
+  f.send('item/completed', { ...target, item: { ...tool, arguments: reordered } });
+  f.send('turn/completed', complete);
+  await settle(f, run, true);
+});
+
+test('Codex interrupted retains normalized diagnostics before, within or after the report', async () => {
+  const error = { codexErrorInfo: 'bioPolicy', message: 'private-raw-diagnostic' };
+  const safety = { ...safetyFrame, params: { ...safetyFrame.params, error } };
+  const interrupted = { method: 'turn/completed', params: { ...complete, turn: { ...complete.turn, status: 'interrupted' } } };
+  for (const events of [[safety, interrupted], [interrupted, safety], [retryFrame, safety, interrupted],
+    [{ ...interrupted, params: { ...complete, turn: { ...interrupted.params.turn, error } } }]]) {
+    const f = batchFixture(events, false, true);
+    const run = await f.start();
+    let state = markRunning(f.execution, launch);
+    for await (const event of run.events) state = recordAgentEvent(state, event, 100);
+    state = settleExecution(state, await run.completion, { ...owner, kind: 'exit_confirmed' }, 100);
+    assert.equal(state.task.lastOutcome?.kind, 'interrupted');
+    assert.equal(state.task.status, 'blocked');
+    assert.ok(state.events?.some(e => e.kind === 'progress' && e.messageRef === 'codex/diagnostic/content_safety'));
+    assert.ok(!JSON.stringify(state.events).includes(error.message));
+  }
+});
+
+test('Codex refuses unsent controls during EOF drain and still validates outstanding replies', async () => {
+  for (const method of ['turn/steer', 'turn/interrupt']) for (const mode of ['none', 'valid', 'invalid', 'missing', 'tail']) {
+    const f = fixture('fresh', { holdOpen: true, [method]: 'silent' });
+    const run = await f.start();
+    const control = () => method === 'turn/steer' ? f.adapter.steer(owner, 't', 'next') : f.adapter.cancel(owner);
+    const pending = mode === 'none' ? null : control().then(() => true, () => false);
+    const id = (f.requests.at(-1) as { id?: number }).id;
+    f.send('item/completed', final);
+    f.send('turn/completed', complete);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const count = f.requests.length;
+    await assert.rejects(control(), /codex_disconnected/);
+    assert.equal(f.requests.length, count);
+    if (pending && mode !== 'missing') {
+      const result = mode === 'invalid' ? { turnId: 'wrong' } : method === 'turn/steer' ? { turnId: 't' } : {};
+      f.stdout.write(JSON.stringify({ id, result }) + '\n');
+    }
+    if (mode === 'tail') f.send('error', safetyFrame.params);
+    f.stdout.end();
+    if (pending) assert.equal(await pending, mode === 'valid' || mode === 'tail');
+    await settle(f, run, mode === 'none' || mode === 'valid');
+  }
+});
+
+test('Codex compares MCP connector identity independently of its display metadata', async () => {
+  const appContext = { connectorId: 'connector', linkId: 'account', appName: 'old' };
+  const start = { ...mcp, type: 'mcpToolCall', id: 'm', status: 'inProgress', appContext };
+  const end = { ...start, status: 'completed' };
+  await appOperation(start, { ...end, appContext: { ...appContext, appName: 'new' } }, true);
+  await appOperation(start, { ...end, appContext: { ...appContext, connectorId: 'other' } }, false);
+  await appOperation(start, { ...end, appContext: { ...appContext, linkId: null } }, false);
+});
+
+test('Codex rejects numeric aliases before item replay and operation comparison', async () => {
+  for (const [first, last, valid] of [['9007199254740992', '9007199254740993', false], ['1e400', 'null', false],
+    ['0.1', '0.10000000000000001', false], ['1.00e-1', '0.1', true]] as const) {
+    const raw = (type: string, status: string, value: string) =>
+      JSON.stringify({ type, id: 'm', status, ...mcp, arguments: 'VALUE' }).replace('"VALUE"', value);
+    const f = fixture();
+    const run = await f.start();
+    const send = (method: string, item: string) => f.stdout.write(JSON.stringify({
+      method, params: { ...target, item: 'ITEM' },
+    }).replace('"ITEM"', item) + '\n');
+    send('item/started', raw('mcpToolCall', 'inProgress', first));
+    send('item/completed', raw('mcpToolCall', 'completed', last));
+    f.send('item/completed', final);
+    f.send('turn/completed', complete);
+    await settle(f, run, valid);
+    const rows = transcript.trim().split('\n');
+    rows.splice(2, 2, '{"type":"item.started","item":' + raw('mcp_tool_call', 'in_progress', first) + '}',
+      '{"type":"item.completed","item":' + raw('mcp_tool_call', 'completed', last) + '}');
+    const exec = fixture('fresh', { jsonl: rows.join('\n') + '\n' }, 'exec');
+    await settle(exec, await exec.start(), valid);
+  }
+});
+
+test('Codex late process and search identifiers bind only after they become known', async () => {
+  for (const processId of ['pty', 'different']) {
+    const f = fixture();
+    const run = await f.start();
+    f.send('item/started', { ...target, item: { ...command, processId: null } });
+    f.send('item/commandExecution/terminalInteraction', { ...target, itemId: command.id, processId: 'pty', stdin: 'private' });
+    f.send('item/completed', { ...target, item: { ...exited, processId } });
+    f.send('item/completed', final);
+    f.send('turn/completed', complete);
+    await settle(f, run, processId === 'pty');
+  }
+  const search = { type: 'web_search', id: 'search', query: '', action: null };
+  const resolved = { ...search, query: 'docs', call_id: 'call' };
+  await execOperation(search, resolved, true);
+  await execOperation(search, resolved, false, [{ ...resolved, call_id: 'other' }]);
+  for (const [type, field] of [['tool_call', 'tool'], ['function_call_output', 'name'], ['sub_agent_activity', 'kind']] as const) {
+    const op = { type, id: 'operation', [field]: 'interacted' };
+    await execOperation(op, op, true);
+    await execOperation(op, { ...op, [field]: 'interrupted' }, false);
   }
 });

@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
-import { uniqueJson } from './json.ts';
+import { Operation } from './item-contract.ts';
+import type { Stage } from './item-contract.ts';
+import { digest, uniqueJson } from './json.ts';
 import { check, object, token, updates } from './stdio.ts';
 import type { Obj } from './stdio.ts';
 
-type Stage = 'start' | 'update' | 'end';
 type Entry = {
   type: string;
   start?: string;
@@ -13,40 +13,11 @@ type Entry = {
   fields?: Map<string, string>;
   delta?: true;
   status?: unknown;
-  command?: string;
+  operation: Operation;
 };
 
-const appTypes = new Set(['userMessage', 'hookPrompt', 'agentMessage', 'functionCallOutput', 'plan', 'reasoning',
-  'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity',
-  'webSearch', 'imageView', 'sleep', 'imageGeneration', 'enteredReviewMode', 'exitedReviewMode', 'contextCompaction']);
-const execTypes = new Set(['agent_message', 'reasoning', 'command_execution', 'file_change', 'mcp_tool_call',
-  'tool_call', 'collab_tool_call', 'function_call_output', 'hook_prompt', 'sub_agent_activity', 'web_search',
-  'todo_list', 'error']);
-
-const terminal = new Map<string, readonly string[]>([
-  ['commandExecution', ['completed', 'failed', 'declined']], ['fileChange', ['completed', 'failed', 'declined']],
-  ['mcpToolCall', ['completed', 'failed']], ['dynamicToolCall', ['completed', 'failed']],
-  ['collabAgentToolCall', ['completed', 'failed', 'interrupted']], ['imageGeneration', ['completed', 'failed']],
-  ['command_execution', ['completed', 'failed']], ['file_change', ['completed', 'failed']],
-  ['mcp_tool_call', ['completed', 'failed']], ['collab_tool_call', ['completed', 'failed', 'interrupted']],
-]);
-
 function validateState(entry: Entry, item: Obj, stage: Stage, exec: boolean) {
-  const states = terminal.get(entry.type);
-  if (states) {
-    if (stage === 'end') check(states.includes(token(item.status)));
-    else check(item.status === (exec ? 'in_progress' : 'inProgress'));
-  } else check(!('status' in item));
-  if (entry.type === 'commandExecution' || entry.type === 'command_execution') {
-    if (item.command !== undefined) {
-      check(typeof item.command === 'string');
-      const command = digest({ command: item.command });
-      check(!entry.command || entry.command === command);
-      entry.command = command;
-    }
-    const exit = exec ? item.exit_code : item.exitCode;
-    check(exit == null || (stage === 'end' && Number.isInteger(exit)));
-  }
+  entry.operation.observe(entry.type, item, stage, exec);
   if (entry.patch && stage === 'end') check(entry.patch === digest({ changes: item.changes }));
   if (!exec && stage === 'end') {
     // A summary can omit payload fields. Hash each field so every supplied value
@@ -65,8 +36,8 @@ function fields(item: Obj) {
   return keys.filter(k => k !== 'startedAtMs' && k !== 'completedAtMs').sort();
 }
 
-function digest(item: Obj) {
-  return createHash('sha256').update(JSON.stringify(fields(item).map(k => [k, item[k]]))).digest('hex');
+function snapshot(item: Obj) {
+  return digest(fields(item).map(k => [k, item[k]]));
 }
 
 function report(text: string) {
@@ -82,6 +53,7 @@ export class Items {
   private messages: string[] = [];
   private sealed = false;
   private blocked = false;
+  private moderated = false;
 
   private entry(id: string, type: string) {
     const entry = this.entries.get(id);
@@ -90,7 +62,7 @@ export class Items {
       return entry;
     }
     check(this.entries.size < 8192);
-    const created: Entry = { type };
+    const created: Entry = { type, operation: new Operation() };
     this.entries.set(id, created);
     return created;
   }
@@ -99,6 +71,7 @@ export class Items {
     const type = updates.get(method);
     check(type);
     const entry = this.entry(token(params.itemId), type);
+    entry.operation.observe(type, params, 'update', false, true);
     if (method === 'item/fileChange/patchUpdated') {
       check(Array.isArray(params.changes));
       const patch = digest({ changes: params.changes });
@@ -115,9 +88,8 @@ export class Items {
   record(item: Obj, stage: Stage, exec = false) {
     const id = token(item.id);
     const type = token(item.type);
-    check((exec ? execTypes : appTypes).has(type));
     const entry = this.entry(id, type);
-    const hash = digest(item);
+    const hash = snapshot(item);
     if (entry[stage] === hash) return false;
     check(!this.sealed && !entry.end && (stage === 'update' || !entry[stage]));
     // exec can close an existing todo list at turn end, after the assistant's answer.
@@ -133,7 +105,10 @@ export class Items {
       || phase === null || (exec && !('phase' in item)));
     if (moderation !== null && !(exec && !('moderation' in item))) {
       const info = object(moderation);
-      if (info.moderated !== false || info.display !== null) this.blocked = true;
+      if (info.moderated !== false || info.display !== null) {
+        this.moderated = true;
+        this.blocked = true;
+      }
     }
     if (item.delivery != null || item.questions != null) this.blocked = true;
     check(typeof text === 'string');
@@ -169,7 +144,7 @@ export class Items {
       if (turn.itemsView === 'full' && item.type === 'agentMessage') check(this.messages[messageIndex++] === id);
       finalSeen = id === this.answer?.id;
       if (turn.itemsView === 'full' || item.type === 'agentMessage') {
-        check(entry.end === digest(item));
+        check(entry.end === snapshot(item));
       } else {
         // Summaries can omit payloads, but cannot introduce or reverse an operation.
         check(item.status === entry.status);
@@ -186,6 +161,8 @@ export class Items {
   }
 
   get answered() { return !!this.answer; }
+
+  get hasModeration() { return this.moderated; }
 
   get hasStop() { return this.blocked; }
 

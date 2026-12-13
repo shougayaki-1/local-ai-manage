@@ -1,6 +1,6 @@
 # Codex Adapter（#28）
 
-[CodexAdapter](../../src/v2/codex/adapter.ts) は [AgentAdapter](../../src/v2/ports.ts) を実装する。対象は codex-cli 0.172.0、Adapter 版は `codex-v2.3`。v1 Worker と運用設定には接続していない。
+[CodexAdapter](../../src/v2/codex/adapter.ts) は [AgentAdapter](../../src/v2/ports.ts) を実装する。対象は codex-cli 0.172.0、Adapter 版は `codex-v2.4`。v1 Worker と運用設定には接続していない。
 
 ## 対応表
 
@@ -100,6 +100,54 @@ QuotaObservation は Pool 単位で、連番は Host が供給する。観測の
 独立の exit_confirmed と対応する sealed Checkpoint を与えて比較する。さらに RPC 応答の前後、一括と37バイトずつの分割、EOF 欠落、壊れた末尾を試す。追加監査で見つかった「503 → 最終回答 → quota」と未完了操作を残す quota / interrupted にも回帰試験を設けた。
 
 Supervisor は専用 stdin の終了を許し、出力を最後まで転送する。入力を閉じた時点で stdout を切り捨てたり、疑似 EOF を返したりしてはならない。プロセス停止の証明、未送信診断の不存在、子孫・外部副作用は stdio の EOF からは証明できない。終了報告前の無通信監視、プロセス回収、独立した照合は Host の責務である。通常の終了経路で出力の完全性を保証できない Host では実行を有効化しない。
+
+## v2.4 の操作同一性
+
+[再受入指摘](https://github.com/shougayaki-1/local-ai-manage/pull/47#issuecomment-7662790363) の対象は ef0d762。v2.3 は開始と完了を別々にハッシュ化し、同じ ID・型なら別の操作の終了で開始済みの Item を閉じることができた。完了と snapshot が一致していても、開始との一致は証明できない。
+
+[型別契約](../../src/v2/codex/item-contract.ts) は CLI 0.172.0 の通常・experimental 生成型 ThreadItem（両方19型）、[exec の版別定義](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/exec/src/exec_events.rs) と [SDK の JSONL 定義](https://github.com/openai/codex/blob/main/sdk/typescript/src/items.ts) を参照した。生成型は各時点の形を示す。以下はそれを基に Adapter が要求する連続性であり、CLI が全属性の不変性を保証するという意味ではない。
+
+### 読み方と照合規則
+
+- 表の左は App Server、右は exec。両者に共通する ID と型に加え、無印は開始と完了の各 Item で必要な識別項目、? は提示されたときから照合する項目。入力検証の対象は識別・状態・回答に関わる項目である。生成型にある全表示項目の必須性を再検証するものではない。
+- exec の item.updated と App Server の進捗通知は、識別項目を省略しても以前の値を消さない。更新だけが先に届いても最初の観測値に束縛する。状態を持つ Item 本体の開始・更新には inProgress / in_progress、完了には v2.3 の型別終端状態を要求する。進捗通知は状態を代替しない。開始なしの完了も許し、未完了のままの終了は許さない。
+- 比較は入れ子のオブジェクトのキーをソートした JSON の SHA-256 で行い、配列順を保持する。受信者・ファイル対象の一覧だけは順不同で比較する。arguments の null、namespace・environmentId・prompt の明示的な null も値であり、省略と区別する。後から判明する項目の null は未観測で、既知の値を解除しない。再送は同じ段階で同じ内容の場合だけ許す。比較から外す時刻は Item 直下のライフサイクル時刻だけ。
+- JSON のキー重複、非有限値、安全整数範囲外の整数、JavaScript の数値変換で十進値が変わる表記はフレーム単位で拒否する。例えば 0.1 と 1.00e-1 は同じ値として扱う。将来の CLI が大整数をメタデータとして追加した場合にも保留になるため、版更新時に確認する。
+- full は全件、summary は提示された部分集合を完了内容と比較する。summary でも操作状態の省略や提示属性の置換は許さない。notLoaded は空配列を要求する。どの view も操作の途中に生じた矛盾を解消しない。
+
+| Item（App Server / exec） | 識別項目 | 更新・補完できる内容 |
+| --- | --- | --- |
+| commandExecution / command_execution | command、App の cwd、exec の cwd?、source?、pluginId?、scriptPath?、processId? | 出力、解析結果、終了コード、時間。PTY・プラグイン情報は判明後に固定し、端末操作通知の processId とも照合 |
+| mcpToolCall / mcp_tool_call | server、tool、arguments、environmentId?、pluginId?、appContext? の connectorId と linkId | 結果、エラー、時間、表示名・UI。接続情報は判明時から照合 |
+| dynamicToolCall / — | namespace?、tool、arguments | contentItems、success、時間 |
+| fileChange / file_change | changes の path、kind、移動先。初期の空一覧は未確定 | 同一対象の diff 更新。patchUpdated の最新内容は完了と照合。exec は通常完了のみ |
+| collabAgentToolCall / collab_tool_call | tool、送信元と受信先の thread ID、prompt?、App の model?・reasoningEffort? | 子の状態。spawn の空の受信先は生成後に確定。モデル・強度は判明後に固定 |
+| subAgentActivity / sub_agent_activity | kind、App の agentThreadId と agentPath、model?、reasoningEffort?。exec の agent_thread_id?、agent_path? | 解決済みモデル情報の補完 |
+| functionCallOutput / function_call_output | name、App の namespace? | 出力 |
+| — / tool_call | tool、arguments? | 結果に関わる付随情報 |
+| webSearch / web_search | query、action?、call_id? | 空の検索語・未確定 action の補完と検索結果 |
+| imageView / — | path | 表示情報 |
+| imageGeneration / — | generationId?、inputImages? | ID の補完、生成結果、改訂プロンプト、失敗情報 |
+| sleep / — | durationMs | 終了時刻 |
+| userMessage / — | clientId?、content? | 時刻 |
+| hookPrompt / hook_prompt | App の fragments? | 時刻 |
+| agentMessage / agent_message | ID・型。最終回答は v2.3 の専用判定 | 本文、phase、moderation。停止報告は保持 |
+| plan、reasoning / reasoning、todo_list | ID・型 | 計画、推論要約、進行状況。既存 todo_list の終端を許す |
+| enteredReviewMode、exitedReviewMode、contextCompaction / error | ID・型 | 表示・診断情報。exec の error は成功を阻止 |
+
+exec の互換型は版別 Rust 定義にないものも含む。CLI が開始や識別属性を一度も送らない場合、その値を Adapter が独自に証明することはできない。
+
+### 回帰結果と Supervisor
+
+| 合成試験 | ef0d762 | v2.4 |
+| --- | --- | --- |
+| MCP の server、tool、arguments 置換、同じコマンドの cwd 置換 | verifying / released | exit_confirmed と sealed Checkpoint を与えても reconcile_required / reconciling |
+| exec の MCP write → read | verifying / released | reconcile_required / reconciling |
+| 同一対象、キー順変更、失敗後の修復、正当な完了のみ | 正常系 | 正常系を維持 |
+| Safety と interrupted の両順序 | codex/error だけ | interrupted と blocked を維持し codex/diagnostic/content_safety を保存 |
+| 終了報告後の新規 Steer / Cancel | 未送信でも読み取りが中断 | 新規要求だけ拒否し、正常 EOF まで読み切る |
+
+既存 progress の messageRef に固定した診断分類を渡す。interrupted の error、終了前後の error 通知、moderation と停止の参照を events と replay で確認できる。lastOutcome だけに依存せず、Supervisor はこのイベント列を Journal に保存し、人間レビュー時に提示する。本文、引数、ツール出力、診断原文は参照へ含めない。送信済み RPC の未応答・不正 ACK、読み切り中の追加診断は従来どおり検査する。専用 stdin の half-close、正常 EOF、独立した終了照合は v2.3 のまま。旧版の Capability は接続前に拒否する。
 
 ## PR #49 との統合受入条件
 
