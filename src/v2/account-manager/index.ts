@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, types } from 'node:util';
 import { isTimestamp, sameRoute } from '../authority.ts';
+import type { OfficialCodexAccount } from '../self-host/codex-account.ts';
+import type { PinnedPilot } from '../self-host/plan.ts';
+import { exactIssue61, restrictedCodex } from '../codex/protocol-version.ts';
 import type { DispatchFacts } from '../authority.ts';
 import type { Account, AccountIdentity, Agent, AuthProfile, Id, QuotaObservation, RunRoute } from '../model.ts';
 import { parseId } from '../model.ts';
@@ -322,6 +325,18 @@ export class AccountManager {
 
   /** Read synchronously on EACH admission/launch check; #34 still owns every pool and spend decision. */
   forDispatch(route: RunRoute, agent: Agent): AccountFacts {
+    check(!restrictedCodex(agent));
+    return this.#facts(route, agent);
+  }
+
+  /** No generic/diagnostic read may supply the pilot's scoped sample. */
+  forIssue61(pilot: PinnedPilot, agent: Agent, issuer: OfficialCodexAccount): AccountFacts {
+    const route = pilot.plan.spec.route;
+    check(this.#backend === issuer && exactIssue61(pilot, agent, route) && issuer.matchesIssue61(pilot.key) === true);
+    return this.#facts(route, agent);
+  }
+
+  #facts(route: RunRoute, agent: Agent): AccountFacts {
     const state = this.#lookup(route, agent);
     const { profile, sample } = this.snapshot(state.profile.id);
     check(this.#lookup(route, agent) === state && profile.status === 'authorized' && sample && sameRoute(route, sample.probe.route)

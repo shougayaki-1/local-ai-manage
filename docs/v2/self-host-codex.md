@@ -4,11 +4,18 @@
 
 ## 対象と責任分担
 
-- 対象は codex-cli **0.172.0**、既存 Adapter **codex-v2.4**、**App Server / stdio** のみ。既存 exec 経路を削除しないが、初回は exec・再開・別 Account・別モデルへの切替を受け付けない。明示したモデル ID と強度が一致しなければ停止する。
+- 既存対象は codex-cli **0.172.0**（6.3 Astra を除く）、既存 Adapter **codex-v2.4**、**App Server / stdio** のみ。既存 exec 経路を削除しないが、初回は exec・再開・別 Account・別モデルへの切替を受け付けない。明示したモデル ID と強度が一致しなければ停止する。
 - [OfficialCodexAccount](../../src/v2/self-host/codex-account.ts) は既存 AccountManager の CredentialBackend。管理された単一の公式 ChatGPT ログインの照合用であり、ログイン画面起動、資格情報の複製、手入力された API キーの取込み、workspace 切替、課金枠の追加は行わない。アカウントを事前に固定できない場合は「最初に見つかったもの」を採用しない。
 - オペレーターは別途許可された登録時に、専用プロファイルの世代・namespace、公式の user ID・選択 workspace ID・対象ログインの識別子、バイナリの実体と SHA-256、使用するモデル・強度・枠の対応を確認する。メール、表示名、プラン名、ログイン成功表示だけでは不足。ログイン識別子や home はローカルの信頼済み設定境界内、プロフィールとプロバイダ識別子は内部用。生の応答を GUI、GitHub、ログ、Session、Checkpoint に載せない。
 - [実体検査](../../src/v2/self-host/codex-files.ts) は実行ファイルの絶対実パス・所有者・モード・開いたファイルの同一性とダイジェスト、専用 home の所有者・0700・所定の上書きファイル不在を確認する。これは OS 隔離の代替ではない。パス検査と起動は単一の原子操作ではない。専用ディレクトリ・鍵管理・設定・通信先・親プロセス・子孫プロセスの隔離、並行変更の遮断、追加請求不可を別の信頼済み主体が確認できない場合は許可しない。
 - 観測許可と実行許可は別。観測ポートは標準入力を外部へ渡さず、親の環境変数を継承せず、指定した CODEX_HOME のみを渡す。実行ポートはプロセスを生成しない。Scheduler、Gate、Supervisor が永続化した起動権と、対応する一回限りの Worker パイプが必要。
+
+## #61 の 0.177.4 限定経路（合成接続のみ検証）
+
+- [固定したリリースと実体ハッシュ](../../src/v2/codex/protocol-version.ts) の組だけを照合する。3引数の `OfficialCodexAccount` はこの版では観測専用で、モデル一覧の診断しか返さない。起動候補は、信頼された組み立て側が4引数目に固定された #61 の `PinnedPilot` を渡す場合だけ。最新版への自動追従、別モデルへの代替はない。
+- 固定の fresh / `gpt-6.3-astra` / low / stdio に限り、一般の `forDispatch` を許可せず、専用照合後のアカウント情報を既存の Scheduler へ渡す。専用の Worker でも同じ起動権・入力・プロファイルを再照合し、[turn/start](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/schema/json/v2/TurnStartParams.json) の `serviceTierForTurn: "default"` を明示する。応答喪失時は再送しない。
+- [account/rateLimits/read](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server-protocol/src/protocol/v2/account.rs) では codex の primary 300分、secondary 10080分、同じ枠と世代の対応を要求。thread 作成後の再読取には threadId を渡す。利用許可不明、残高不明、枠の矛盾は拒否する。これらは拒否材料に限り、残高ゼロ・Standard 指定・画面上の設定は、将来の追加支出禁止の証明にも実行許可にもならない。
+- 実署名、実行能力、外部の支出拒否証跡、実機隔離、旧実行系との排他、本人による一回限りの承認等は別途必要。合成試験の成功は実機実行の確認ではない。再現: `node --test test/v2-self-host-issue61-wire.test.ts`。
 
 ## 観測から起動まで
 

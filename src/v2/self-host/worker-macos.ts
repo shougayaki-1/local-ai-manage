@@ -6,6 +6,7 @@ import type { Writable } from 'node:stream';
 import { isDeepStrictEqual as equal, promisify } from 'node:util';
 import { codexAppServerArguments } from '../codex/adapter.ts';
 import { classifyTree } from '../supervisor/macos.ts';
+import { issue61OneShot } from '../quota-manager/contract.ts';
 import type { Death, ProcessIdentity } from '../supervisor/ports.ts';
 import { codexInvocation, createCodexRun, type CodexRunRequest } from './codex-account.ts';
 import { glossaryPath } from './scope.ts';
@@ -166,9 +167,10 @@ export function macGlossaryWorker(value: WorkerPlan, ports: MacWorkerPorts) {
     clock: ports.clock,
     permit: binding => ports.permit(binding),
     evidence: record => ports.evidence(record),
-    invocation: (spec, owner) => codexInvocation(profile, spec.route, { spec, owner, cwd }),
+    invocation: (spec, owner) => codexInvocation(profile, spec.route, { spec, owner, cwd, pilot: plan.pilot }),
     run: (connect, _spec, owner, input, execution, assertCurrent, beforeTurn) => createCodexRun({
       profile, accountManager, credential, checkpointId, permitted, cwd, owner, input, execution,
+      ...(plan.pilot.policy.quota?.routes[0]?.capacityMode === issue61OneShot && { issue61LocalAttempt: true, pilot: plan.pilot }),
       host: { connect, now: () => ports.clock.now(), assertCurrent, beforeTurn },
     }),
   }, machine);

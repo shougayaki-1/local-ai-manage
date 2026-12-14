@@ -1,3 +1,6 @@
+import { codexVersionMatches, exactIssue61, restrictedCodex } from './protocol-version.ts';
+import type { PinnedPilot } from '../self-host/plan.ts';
+import { validLaunchIntent, type LaunchIntent } from '../launch-intent.ts';
 import { effective, validateThread } from './permissions.ts';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { isAbsolute, resolve, basename, dirname } from 'node:path';
@@ -23,6 +26,7 @@ type Binding = {
   checkpointId: Id<'checkpoint'>;
   transport: 'app-server' | 'exec';
   schemaPath?: string;
+  pilot?: PinnedPilot;
 };
 
 export type Invocation = {
@@ -51,7 +55,7 @@ export type CodexHost = Clock & {
   /** Optional host-side admission fence and same-connection checks; self-host requires both. */
   assertCurrent?(): void;
   beforeTurn?(): void;
-  verifyProvider?(rpc: Rpc): Promise<void>;
+  verifyProvider?(rpc: Rpc, threadId?: string): Promise<void>;
   nextQuotaSequence(pool: Id<'quotaPool'>): number;
 };
 
@@ -97,14 +101,14 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   private async open(route: RunRoute, owner: ExecutionOwner | null) {
-    validateProfile(this.profile, route);
+    validateProfile(this.profile, route, owner ? this.binding?.pilot : undefined);
     const rpc = new Rpc(await this.pipes(route, owner, codexAppServerArguments()));
     try {
       const hello = await rpc.request('initialize', {
         clientInfo: { name: 'local_ai_manage', version: '0.1.0' }, capabilities: { experimentalApi: true },
       });
-      check(hello.codexHome === this.profile.home && typeof hello.userAgent === 'string'
-        && /^[^\s/]+\/0\.172\.0(?:\s|$)/.test(hello.userAgent), 'codex_version');
+      check(hello.codexHome === this.profile.home
+        && codexVersionMatches(hello.userAgent, this.profile.agent.protocolVersion), 'codex_version');
       rpc.send({ method: 'initialized' });
       const verified = await identity(rpc, this.profile, !!this.host.verifyProvider);
       if (owner && this.host.verifyProvider) await this.host.verifyProvider(rpc);
@@ -139,6 +143,7 @@ export class CodexAdapter implements AgentAdapter {
 
   private proof(route: RunRoute, operation: CapabilityOperation, revision?: number) {
     const { agent, proofs } = this.profile;
+    if (restrictedCodex(agent) && (operation !== 'execute' || !this.binding?.pilot)) return;
     if ((this.binding?.transport ?? 'app-server') !== this.profile.proofTransport) return;
     if (this.binding?.transport === 'exec' && (operation === 'steer' || operation === 'cancel')) return;
     return proofs.find(p => p.operation === operation && p.status === 'supported' && p.evidence === 'runtime'
@@ -177,6 +182,16 @@ export class CodexAdapter implements AgentAdapter {
       && !this.profile.home.startsWith(binding.cwd + '/'));
     const { execution, source } = binding;
     const { reservation, attempt } = execution;
+    if (restrictedCodex(this.profile.agent)) {
+      const { pilot } = binding;
+      const intent = owner as LaunchIntent;
+      check(binding.transport === 'app-server' && !source && !binding.schemaPath
+        && this.host.verifyProvider && this.host.beforeTurn && this.host.assertCurrent
+        && exactIssue61(pilot, this.profile.agent, spec.route) && equal(spec, pilot.plan.spec)
+        && validLaunchIntent(intent) && intent.repositoryId === pilot.plan.repositoryId
+        && intent.ownerEpoch === pilot.policy.repositories[0]?.ownerEpoch && equal(execution.launchIntent, intent)
+        && attempt.number === 1 && execution.task.attemptCount === 1 && equal(input, pilot.ticket.input), 'codex_scope');
+    }
     check(execution.task.id === spec.scope.taskId && execution.task.attemptId === attempt.id
       && reservation.taskId === execution.task.id && execution.task.status === 'reserved'
       && !execution.exitEvidence && !execution.launchReports?.length && !execution.exitReports?.length
@@ -283,13 +298,14 @@ export class CodexAdapter implements AgentAdapter {
       turn.bind(thread.id);
       const threadId = token(thread.id);
       for (const [method, params] of early.splice(0)) turn.receive(method, params);
-      if (this.host.verifyProvider) await this.host.verifyProvider(rpc);
+      if (this.host.verifyProvider) await this.host.verifyProvider(rpc, threadId);
       await identity(rpc, this.profile, !!this.host.verifyProvider);
       this.host.beforeTurn?.();
       this.ready(spec);
       for (const [method, params] of early.splice(0)) turn.receive(method, params);
       requestedTurn = true;
-      const reply = await rpc.request('turn/start', { threadId, input: inputText(prompt), model, effort, outputSchema });
+      const reply = await rpc.request('turn/start', { threadId, input: inputText(prompt), model, effort, outputSchema,
+        ...(restrictedCodex(this.profile.agent) && { serviceTierForTurn: 'default' }) });
       const started = object(reply.turn);
       check(started.status === 'inProgress' && started.error === null && Array.isArray(started.items)
         && !started.items.length && ['full', 'notLoaded', 'summary'].includes(token(started.itemsView)));

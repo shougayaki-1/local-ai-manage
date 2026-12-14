@@ -1,4 +1,9 @@
 import { isDeepStrictEqual as equal } from 'node:util';
+import { restrictedCodex } from '../codex/protocol-version.ts';
+import { issue61OneShot } from '../quota-manager/contract.ts';
+import { nativeLocalEvidence } from './issue61-local-admission.ts';
+import { inspectIssue61Start } from './issue61-start.ts';
+import { pinPilot } from './plan.ts';
 import { isTimestamp } from '../authority.ts';
 import { copyData } from '../project-registry/policy.ts';
 import type { Position, Services } from '../scheduler/index.ts';
@@ -20,7 +25,8 @@ type MacOptions = Readonly<{
   github: GitHubPort;
   services: Omit<Services, 'host' | 'external' | 'preflight' | 'recovery' | 'feed' | 'accounts'>;
   permit(operation: PilotOperation): LocalPermit | null;
-  measureIncludedCapacity: NonNullable<PilotConnection['measureIncludedCapacity']>;
+  measureIncludedCapacity?: PilotConnection['measureIncludedCapacity'];
+  nativeSpendDenial?: PilotConnection['nativeSpendDenial'];
 }>;
 function requireMac(ok: unknown): asserts ok { if (!ok) throw new Error('unverified_mac_pilot'); }
 
@@ -62,12 +68,44 @@ export function assembleMacPilot(options: MacOptions) {
       base: remote.baseSha, issueNumber: remote.issueNumber, issueExternalId: remote.issueExternalId,
       issueDigest: remote.issueDigest, worktree: worker.clean.worktree, observedAt: now, validUntil};
   };
-  if (options.start === 'create') authorize('initialize');
+  const start = copyData(options.start);
+  if (start === 'create') authorize('initialize');
+  const {accountManager, credential} = authority.codex;
+  const profile = copyData(authority.codex.profile);
+  // Do not grant general use of a diagnostic or pilot credential. The
+  // Scheduler and the pre-DB check share this same closed-over exact pilot.
+  const accounts: Services['accounts'] = restrictedCodex(profile.agent)
+    ? { forDispatch(route, agent) {
+      requireMac(equal(route, plan.spec.route) && equal(agent, profile.agent));
+      credential.assertObserved(accountManager, profile, route, true);
+      return accountManager.forIssue61(pilot, agent, credential);
+    } } : accountManager;
+  if (start === 'create' && policy.quota?.routes[0]?.capacityMode === issue61OneShot) {
+    // Before constructing the Mac machine or opening ANY database. This
+    // supplements, never substitutes for, the controller's later checks.
+    requireMac(equal(pilot, pinPilot(plan, policy)) && !options.measureIncludedCapacity
+      && typeof options.nativeSpendDenial === 'function');
+    const local = inspectIssue61Start(isolatedRoot);
+    requireMac(equal(local.site, site) && equal(local.clean, worker.clean)
+      && equal(plan.spec.worktree, local.clean.worktree) && equal(plan.spec.diff, local.clean.diff));
+    const runtime = copyData(services.runtime(copyData(plan.spec)));
+    requireMac(runtime && runtime.agent.binaryIdentity === worker.binaryIdentity
+      && profile.agent.binaryIdentity === worker.binaryIdentity);
+    credential.assertObserved(accountManager, profile, plan.spec.route, true);
+    const account = accounts.forDispatch(copyData(plan.spec.route), copyData(runtime.agent));
+    nativeLocalEvidence(pilot, runtime, account, options.nativeSpendDenial(), services.clock.now());
+    authorize('initialize');
+  }
   const {host, external} = macGlossaryWorker(worker, authority);
   const controller = new SelfHostController({isolatedRoot, pinned: pilot, permit: p => options.permit(p),
     scopeEvidence: () => scope && copyData(scope),
-    services: {...services, host, external, accounts: authority.codex.accountManager, preflight: refresh},
-    measureIncludedCapacity: () => options.measureIncludedCapacity(),
+    services: {...services, host, external, accounts, preflight: refresh},
+    measureIncludedCapacity: options.measureIncludedCapacity ? () => options.measureIncludedCapacity!() : undefined,
+    nativeSpendDenial: options.nativeSpendDenial ? () => options.nativeSpendDenial!() : undefined,
+    nativeCurrentCreditsClear() {
+      try { credential.assertObserved(accountManager, profile, plan.spec.route, true); return true; }
+      catch { return false; }
+    },
     candidateEvidence(record) {
       // Use the same independent retained witness source checked by the
       // Worker reconciler. Do not let a second authority reinterpret Git bytes.
@@ -79,7 +117,7 @@ export function assembleMacPilot(options: MacOptions) {
         ? {record: proof.record, planKey: key, observer: proof.observer, witnessId: proof.witnessId,
           observedAt: proof.observedAt, candidate: proof.output} : null;
     },
-  }, options.start);
+  }, start);
   let serverOpened = false;
   return Object.freeze({
     controller,

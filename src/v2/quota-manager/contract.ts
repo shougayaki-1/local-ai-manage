@@ -6,10 +6,14 @@ import { validLaunchIntent } from '../launch-intent.ts';
 import { parseId } from '../model.ts';
 import type { AgentError, Id, QuotaObservation, QuotaPool, RunRoute, RunSpec } from '../model.ts';
 
+export const issue61OneShot = 'issue61_local_one_shot' as const;
+export type QuotaRoutePolicy = Readonly<{
+  route: RunRoute; maxCostMicros: number; capacityMode?: typeof issue61OneShot;
+}>;
 export type QuotaPolicy = Readonly<{
   /** Without a verified model restriction the pool applies to every member's models. */
   pools: readonly (QuotaPool & { readonly models?: readonly string[] })[];
-  routes: readonly { readonly route: RunRoute; readonly maxCostMicros: number }[];
+  routes: readonly QuotaRoutePolicy[];
   budgets: readonly Readonly<{
     providerId: Id<'provider'>; billingScope: string; accountIds: readonly Id<'account'>[];
     capMicros: number; spentMicros: number; extraSpendAuthorized?: boolean;
@@ -104,8 +108,10 @@ export function validatePolicy(policy: QuotaPolicy) {
   }
   const routes: RunRoute[] = [];
   for (const entry of policy.routes) {
-    only(entry, 'route maxCostMicros');
+    only(entry, 'route maxCostMicros' + (Object.hasOwn(entry, 'capacityMode') ? ' capacityMode' : ''));
     const { route, maxCostMicros } = entry;
+    const isolated = entry.capacityMode === issue61OneShot;
+    requireQuota(!Object.hasOwn(entry, 'capacityMode') || isolated, 'quota_capacity_mode');
     const backend = remote(route);
     const applicable = policy.pools.filter(p =>
       p.providerId === route.providerId && p.accountIds.includes(backend.profile.accountId)
@@ -115,9 +121,26 @@ export function validatePolicy(policy: QuotaPolicy) {
     requireQuota(isTimestamp(maxCostMicros) && (backend.spend === 'included_only' ? maxCostMicros === 0 : maxCostMicros > 0)
       && policy.budgets.some(b => b.providerId === route.providerId
         && b.accountIds.includes(backend.profile.accountId)), 'budget_binding');
+    if (isolated) {
+      requireQuota(backend.spend === 'included_only' && maxCostMicros === 0 && availableLocalLane(policy, route),
+        'quota_local_pilot_policy');
+    }
     requireQuota(!routes.some(other => sameRoute(other, route)), 'duplicate_route');
     routes.push(route);
   }
+}
+
+// The special lane owns the entire topology and zero budget. Such policy
+// cannot coexist with an ordinary task sharing pools in a Scheduler DB.
+function availableLocalLane(policy: QuotaPolicy, route: RunRoute) {
+  const backend = remote(route);
+  const billing = policy.budgets[0];
+  return policy.routes.length === 1 && policy.budgets.length === 1
+    && billing?.providerId === route.providerId && isDeepStrictEqual(billing.accountIds, [backend.profile.accountId])
+    && billing.capMicros === 0 && billing.spentMicros === 0 && billing.extraSpendAuthorized !== true
+    && policy.pools.length === 2 && policy.pools.every(pool => pool.providerId === route.providerId
+      && isDeepStrictEqual(pool.accountIds, [backend.profile.accountId]))
+    && policy.pools.some(pool => pool.window === 'short') && policy.pools.some(pool => pool.window === 'week');
 }
 
 /** Persist only a bounded execution contract, never a prompt, backend response or credential. */

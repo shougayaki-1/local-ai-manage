@@ -15,7 +15,7 @@ import { parseId, type Checkpoint, type QuotaObservation, type RunSpec } from '.
 import { snapshotStartInput } from '../observations.ts';
 import type { AuditEvent } from '../ports.ts';
 import { copyData } from '../project-registry/policy.ts';
-import { QuotaManager, type QuotaSample } from '../quota-manager/index.ts';
+import { issue61OneShot, QuotaManager, type Issue61Admission, type QuotaSample } from '../quota-manager/index.ts';
 import { reconcileSession } from '../session-recovery/index.ts';
 import { confirmed, readBound } from '../session-recovery/evidence.ts';
 import { admissionFor, SchedulerDatabase, transaction } from '../sqlite/database.ts';
@@ -33,6 +33,7 @@ import { save, verifySet } from './restore.ts';
 
 export type { Control, Dispatch, Hold, Policy, Recovered, RecoveryDecision, Runtime, Services, Ticket } from './ports.ts';
 export type { Position } from './checkpoint.ts';
+import { glossaryIssue61 } from '../self-host/scope.ts';
 export { restoreBackup, type Backup } from './restore.ts';
 
 type Operations = false | ((journal: SupervisorJournal) => SupervisorJournal);
@@ -139,13 +140,19 @@ export class Scheduler {
   }
 
   constructor(path: string, mode: 'create' | Position, input: Policy, services: Services,
-    profile?: { id: typeof synthetic; input: readonly CatalogEntry[]; operations: Operations }) {
+    profile?: { id: typeof synthetic; input: readonly CatalogEntry[]; operations: Operations },
+    issue61?: Issue61Admission) {
     const policy = copyData(input);
     validatePolicy(policy);
+    const localAttempt = policy.quota?.routes.some(route => route.capacityMode === issue61OneShot) ?? false;
+    ensure(localAttempt === Boolean(issue61) && (!localAttempt || !profile && policy.slots === 1
+      && policy.repositories.length === 1 && policy.repositories[0]?.id === glossaryIssue61.repositoryId
+      && policy.providers.length === 1 && policy.providers[0]?.slots === 1),
+    'quota_local_pilot_policy');
     const system = new SchedulerDatabase(path, mode, profile?.id === synthetic && (profile.operations ? 'operations' : true));
     const db = system.db;
     try {
-      const quota = new QuotaManager(system, services.clock);
+      const quota = new QuotaManager(system, services.clock, issue61);
       this.#ctx = { system, policy, quota, services };
       const store = this.#store = new SQLiteExecutionStore(system);
       const journal = this.#journal = new SQLiteSupervisorJournal(system, 'open', (intent, item) => received(this.#ctx, intent, item));

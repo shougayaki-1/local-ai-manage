@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { isTimestamp, sameRoute, type DispatchFacts } from '../authority.ts';
+import { issue61Wire, restrictedCodex } from '../codex/protocol-version.ts';
 import type { LaunchIntent } from '../launch-intent.ts';
 import { parseId, type QuotaObservation, type RunSpec } from '../model.ts';
 import { copyData } from '../project-registry/policy.ts';
@@ -37,6 +38,7 @@ function runtime(ctx: Context, spec: RunSpec): Runtime {
 
 function account(ctx: Context, spec: RunSpec, rt: Runtime) {
   const { backend } = spec.route;
+  ensure(!restrictedCodex(rt.agent) || issue61Wire(rt.agent, spec, ctx.policy), 'account_binding');
   if (backend.kind !== 'remote') return null;
   const state = ctx.services.accounts.forDispatch(structuredClone(spec.route), structuredClone(rt.agent));
   ensure(state.account.id === backend.profile.accountId && state.account.providerId === spec.route.providerId

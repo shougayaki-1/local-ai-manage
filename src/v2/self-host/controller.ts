@@ -9,13 +9,14 @@ import type { AuditEvent } from '../ports.ts';
 import type { Verification } from '../model.ts';
 import type { Author, Editor, Result } from '../review-narrative/index.ts';
 import { PilotNarrativeArchive, type PilotNarrativeEvidence } from './narrative.ts';
-import type { QuotaSample } from '../quota-manager/index.ts';
+import { issue61OneShot, scopedIssue61Admission, type QuotaPreparation, type QuotaSample } from '../quota-manager/index.ts';
 import { Scheduler, type Position, type Services } from '../scheduler/index.ts';
 import type { PilotController, PilotRequest, PilotView } from './gui-contract.ts';
 import { PilotLedger } from './request-ledger.ts';
 import { inspectGlossary, type GlossaryCandidate, type GlossarySite } from './worker-checkout.ts';
 import { glossaryPath, glossaryRepository } from './scope.ts';
 import { pinPilot, type PinnedPilot } from './plan.ts';
+import { nativeLocalEvidence, type LocalAttemptEvidence, type NativeSpendDenialSource } from './issue61-local-admission.ts';
 
 export type PilotOperation = 'initialize' | 'enable' | 'observe' | 'execute' | 'seal' | 'stop' | 'explain';
 /** From a separate, trusted local operator record, never inferred from login,
@@ -47,6 +48,12 @@ export type PilotConnection = Readonly<{
    * checkout ports. Never perform I/O inside an admission callback. */
   scopeEvidence(): PilotScopeEvidence | null;
   measureIncludedCapacity?(): Promise<readonly QuotaSample[]>;
+  /** This is a separate revocable spend authority, not a local budget setting.
+   * Synchronous cached read only; never perform provider I/O in admission. */
+  nativeSpendDenial?: NativeSpendDenialSource;
+  /** Optional only for ordinary mode. The #61 lane additionally requires a
+   * zero-credit check on the same cached official observation, with no I/O. */
+  nativeCurrentCreditsClear?(): boolean;
   /** Read a private, independently persisted witness issued while the file
    * was untracked. A late upload or a Worker-authored statement isn't a witness. */
   candidateEvidence?(record: RecordState): Readonly<{
@@ -64,6 +71,8 @@ export class SelfHostController implements PilotController {
   readonly #narrative: PilotNarrativeArchive;
   readonly #connection: PilotConnection;
   readonly #initialization: 'create' | 'inspect';
+  readonly #localOneShot: boolean;
+  #localEvidence: LocalAttemptEvidence | null = null;
   #operator?: () => boolean;
   #requestId?: string;
   #unknown = false;
@@ -79,6 +88,8 @@ export class SelfHostController implements PilotController {
     this.#connection = Object.freeze({isolatedRoot, pinned, services,
       permit: connection.permit.bind(connection), scopeEvidence: connection.scopeEvidence.bind(connection),
       measureIncludedCapacity: connection.measureIncludedCapacity?.bind(connection),
+      nativeSpendDenial: connection.nativeSpendDenial?.bind(connection),
+      nativeCurrentCreditsClear: connection.nativeCurrentCreditsClear?.bind(connection),
       candidateEvidence: connection.candidateEvidence?.bind(connection),
     });
     const root = lstatSync(isolatedRoot);
@@ -87,11 +98,14 @@ export class SelfHostController implements PilotController {
     'pilot_isolation');
     requirePilot(services.host.requiresBoundContext === true, 'pilot_host');
     this.#initialization = start === 'create' ? 'create' : 'inspect';
+    this.#localOneShot = pinned.policy.quota?.routes[0]?.capacityMode === issue61OneShot;
+    requirePilot(!this.#localOneShot || !connection.measureIncludedCapacity, 'pilot_local_attempt_scope');
     if (start === 'create') this.#assert('initialize');
     const exact = (spec: RunSpec) => equal(pinned.plan.spec, spec);
     // No recovery connector can create another Attempt. Native resume is not
     // part of the first work order; the existing durable recovery path is read-only here.
-    this.#scheduler = new Scheduler(join(isolatedRoot, 'scheduler.sqlite'), start, pinned.policy, {
+    const schedulerPath = join(isolatedRoot, 'scheduler.sqlite');
+    this.#scheduler = new Scheduler(schedulerPath, start, pinned.policy, {
       ...services,
       recovery: undefined,
       runtime: spec => exact(spec) && this.#canDispatch() ? services.runtime(spec) : null,
@@ -100,7 +114,8 @@ export class SelfHostController implements PilotController {
         await services.preflight?.(spec);
         requirePilot(this.#canDispatch(), 'permission_changed');
       },
-    });
+    }, undefined, this.#localOneShot
+      ? scopedIssue61Admission(schedulerPath, pinned.plan.spec, pre => this.#localClaimAllows(pre)) : undefined);
     let ledger: PilotLedger | undefined;
     try {
       this.#requests = ledger = new PilotLedger(join(isolatedRoot, 'request.sqlite'), pinned.key,
@@ -140,18 +155,44 @@ export class SelfHostController implements PilotController {
       && isTimestamp(note.validUntil) && note.observedAt <= now && now < note.validUntil, 'observation_unknown');
   }
 
+  #nativeEvidence() {
+    try {
+      const { pinned, services, nativeSpendDenial, nativeCurrentCreditsClear } = this.#connection;
+      const spec = pinned.plan.spec;
+      const runtime = structuredClone(services.runtime(structuredClone(spec)));
+      requirePilot(runtime && nativeSpendDenial && nativeCurrentCreditsClear?.() === true, 'observation_unknown');
+      const account = structuredClone(services.accounts.forDispatch(structuredClone(spec.route), structuredClone(runtime.agent)));
+      return nativeLocalEvidence(pinned, runtime, account, nativeSpendDenial(), this.#now());
+    } catch { throw new Error('observation_unknown'); }
+  }
+
   #assertCapacity() {
+    if (this.#localOneShot) {
+      // A fresh provider status and distinct no-paid-spend witness are both
+      // revocable. Never silently re-arm a different observation for this run.
+      requirePilot(this.#localEvidence && equal(this.#localEvidence, this.#nativeEvidence()), 'observation_unknown');
+      return;
+    }
     const now = this.#now();
     requirePilot(this.#capacity?.length && this.#capacity.every(({observation: o, remaining}) =>
       o.status === 'available' && o.observedAt <= now && now < o.validUntil
       && Number.isSafeInteger(remaining) && (remaining ?? 0) > 0), 'observation_unknown');
   }
 
+  #localClaimAllows(pre: QuotaPreparation) {
+    const { pinned } = this.#connection;
+    const evidence = this.#localEvidence;
+    return !!evidence && pre.repositoryId === pinned.plan.repositoryId && equal(pre.spec, pinned.plan.spec)
+      && pre.workerId === evidence.runtime.workerId && pre.ownerEpoch === pinned.policy.repositories[0]?.ownerEpoch
+      && pre.billingScope === evidence.account.account.billingScope && this.#canDispatch();
+  }
+
   #canDispatch() {
     if (this.#unknown || this.#initialization !== 'create' || !this.#requestId || !this.#operator?.()) return false;
     try {
       this.#assert('execute'); this.#assertScope(); this.#assertCapacity();
-      return this.#requests.view().request === this.#requestId;
+      const claim = this.#requests.view();
+      return claim.request === this.#requestId && (claim.phase === 'submitted' || claim.phase === 'dispatched');
     } catch { return false; }
   }
 
@@ -181,6 +222,16 @@ export class SelfHostController implements PilotController {
    * A percentage or a user-entered GUI number is not a durable reservation. */
   async observeCapacity() {
     this.#assert('observe'); this.#assertScope();
+    if (this.#localOneShot) {
+      requirePilot(this.#initialization === 'create' && !this.#unknown && this.#requests.view().phase === 'empty',
+        'pilot_claimed');
+      this.#localEvidence = null;
+      const evidence = this.#nativeEvidence();
+      this.#assert('observe'); this.#assertScope();
+      requirePilot(this.#requests.view().phase === 'empty' && equal(evidence, this.#nativeEvidence()), 'observation_unknown');
+      this.#localEvidence = evidence;
+      return; // Do not insert a synthetic measurement or provider credit.
+    }
     const backend = this.#connection.pinned.plan.spec.route.backend;
     requirePilot(backend.kind === 'remote' && this.#connection.measureIncludedCapacity, 'observation_unknown');
     this.#capacity = null;
@@ -213,6 +264,8 @@ export class SelfHostController implements PilotController {
       } else if (attempt.reservationStatus === 'released' && attempt.confirmed) {
         phase = attempt.checkpointId ? 'review_required' : 'finished';
         reason = attempt.checkpointId ? 'awaiting_review' : null;
+      } else if (this.#localOneShot && (this.#unknown || command.phase === 'held')) {
+        phase = 'reconciling'; reason = 'commit_unknown';
       } else if (['running', 'launching'].includes(attempt.attemptStatus)) {
         phase = 'running'; reason = null;
       } else if (this.#unknown || command.phase === 'held' || this.#initialization === 'inspect') {
@@ -274,7 +327,11 @@ export class SelfHostController implements PilotController {
       if (outcome.kind === 'committed') {
         // An HTTP response is not the execution lifetime. Continue to display
         // only actual committed Scheduler facts. Never retry on a lost reply.
-        const completed = outcome.done.then(() => undefined, () => undefined);
+        const completed = outcome.done.then(settled => {
+          if (this.#localOneShot && settled.kind === 'hold') this.#unknown = true;
+        }, () => {
+          if (this.#localOneShot) this.#unknown = true;
+        });
         this.#pending = completed;
         void completed.finally(() => { this.#operator = undefined; if (this.#pending === completed) this.#pending = undefined; });
       } else {

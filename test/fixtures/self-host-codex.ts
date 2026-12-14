@@ -56,7 +56,8 @@ export function syntheticCodexChannel(expected: Invocation, options: SyntheticCh
         if (method === 'account/read') assert.deepEqual(params, { refreshToken: false });
         if (method === 'accountSession/list') assert.deepEqual(params, { refreshWorkspaceMetadata: false });
         if (method === 'account/rateLimits/read') {
-          assert.deepEqual(params, { supportsLunaReserve: false, excludeResetCreditDetails: true });
+          assert.deepEqual(params, { supportsLunaReserve: false, excludeResetCreditDetails: true,
+            ...(expected.version === '0.177.4' && calls.has('thread/start') && { threadId }) });
         }
         if (method === 'thread/start' || method === 'turn/start') {
           assert.equal(expected.purpose, 'execute');
