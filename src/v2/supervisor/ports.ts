@@ -1,5 +1,5 @@
 import type { LaunchIntent } from '../launch-intent.ts';
-import type { AgentEvent } from '../lifecycle.ts';
+import type { AgentEvent, Execution } from '../lifecycle.ts';
 import type { Checkpoint, ExitReceipt, LaunchReceipt, RunRoute, RunSpec } from '../model.ts';
 import type { AgentRun, StartInput } from '../ports.ts';
 
@@ -61,10 +61,16 @@ export interface WorkerHandle {
   readonly acknowledged: Promise<{ effectiveRoute: RunRoute; run: AgentRun }>;
 }
 
+/** From the controller's still-live, durably claimed launch. Never sourced
+ * from an Agent, a browser, or a recovery/reopened state. */
+export type LaunchContext = Readonly<{ execution: Execution; assertCurrent(): void }>;
+
 export interface ProcessHost {
   readonly boot: string;
+  /** Require a current, durably claimed execution from the protected Scheduler wrapper. */
+  readonly requiresBoundContext?: true;
   /** Invoke spawn synchronously. Acknowledgement, Agent protocol and inventory run outside admission. */
-  spawn(key: ProcessKey, spec: RunSpec, intent: LaunchIntent, input: StartInput): WorkerHandle;
+  spawn(key: ProcessKey, spec: RunSpec, intent: LaunchIntent, input: StartInput, context?: LaunchContext): WorkerHandle;
   inspect(key: ProcessKey, identity?: ProcessIdentity): Promise<Inventory>;
   requestStop(identity: ProcessIdentity): void;
 }

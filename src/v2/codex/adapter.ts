@@ -48,6 +48,10 @@ export type Invocation = {
 // No process, credential, store or publication handles cross this boundary.
 export type CodexHost = Clock & {
   connect(request: Invocation): Promise<Pipes & { actual: Invocation }>;
+  /** Optional host-side admission fence and same-connection checks; self-host requires both. */
+  assertCurrent?(): void;
+  beforeTurn?(): void;
+  verifyProvider?(rpc: Rpc): Promise<void>;
   nextQuotaSequence(pool: Id<'quotaPool'>): number;
 };
 
@@ -56,6 +60,10 @@ const policy = ['-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="op
   '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
   '-c', 'sandbox_workspace_write.writable_roots=[]',
   '-c', 'shell_environment_policy.inherit="none"'];
+export function codexAppServerArguments(): string[] {
+  return ['app-server', '--listen', 'stdio://', ...policy];
+}
+
 const operations = ['execute', 'native_resume', 'steer', 'cancel'] as const;
 const inputText = (text: string) => [{ type: 'text', text, text_elements: [] }];
 
@@ -90,7 +98,7 @@ export class CodexAdapter implements AgentAdapter {
 
   private async open(route: RunRoute, owner: ExecutionOwner | null) {
     validateProfile(this.profile, route);
-    const rpc = new Rpc(await this.pipes(route, owner, ['app-server', '--listen', 'stdio://', ...policy]));
+    const rpc = new Rpc(await this.pipes(route, owner, codexAppServerArguments()));
     try {
       const hello = await rpc.request('initialize', {
         clientInfo: { name: 'local_ai_manage', version: '0.1.0' }, capabilities: { experimentalApi: true },
@@ -98,7 +106,8 @@ export class CodexAdapter implements AgentAdapter {
       check(hello.codexHome === this.profile.home && typeof hello.userAgent === 'string'
         && /^[^\s/]+\/0\.172\.0(?:\s|$)/.test(hello.userAgent), 'codex_version');
       rpc.send({ method: 'initialized' });
-      const verified = await identity(rpc, this.profile);
+      const verified = await identity(rpc, this.profile, !!this.host.verifyProvider);
+      if (owner && this.host.verifyProvider) await this.host.verifyProvider(rpc);
       return { rpc, verified };
     } catch (error) { rpc.close(); throw error; }
   }
@@ -201,6 +210,7 @@ export class CodexAdapter implements AgentAdapter {
     check(this.host.now() < Math.min(spec.expiresAt, this.binding!.execution.reservation.expiresAt), 'codex_expired');
     this.requireProof(spec, 'execute');
     if (spec.intent.kind === 'native_resume') this.requireProof(spec, 'native_resume');
+    this.host.assertCurrent?.();
   }
 
   async start(spec: RunSpec, owner: ExecutionOwner, value: StartInput) {
@@ -220,13 +230,14 @@ export class CodexAdapter implements AgentAdapter {
     const prompt = input.kind === 'handoff' ? JSON.stringify([input.prompt, input.checkpoint.remainingWork]) : input.prompt;
     const { rpc } = await this.open(route, owner);
     try {
-      check(effort && (await catalog(rpc)).get(model)?.includes(effort), 'codex_model');
+      check(effort && (await catalog(rpc, this.host.verifyProvider ? model : undefined)).get(model)?.includes(effort),
+        'codex_model');
       if (session.nativeId) {
         const saved = object((await rpc.request('thread/read', { threadId: session.nativeId, includeTurns: false })).thread);
         validateThread(saved, spec, cwd);
         check(['notLoaded', 'idle'].includes(token(object(saved.status).type)) && saved.id === session.nativeId, 'codex_session');
       }
-      await identity(rpc, this.profile);
+      await identity(rpc, this.profile, !!this.host.verifyProvider);
       this.ready(spec);
       const sandbox = spec.stage === 'plan' ? 'read-only' : 'workspace-write';
       if (transport === 'exec') {
@@ -272,7 +283,9 @@ export class CodexAdapter implements AgentAdapter {
       turn.bind(thread.id);
       const threadId = token(thread.id);
       for (const [method, params] of early.splice(0)) turn.receive(method, params);
-      await identity(rpc, this.profile);
+      if (this.host.verifyProvider) await this.host.verifyProvider(rpc);
+      await identity(rpc, this.profile, !!this.host.verifyProvider);
+      this.host.beforeTurn?.();
       this.ready(spec);
       for (const [method, params] of early.splice(0)) turn.receive(method, params);
       requestedTurn = true;

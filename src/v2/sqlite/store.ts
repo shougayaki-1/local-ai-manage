@@ -192,6 +192,20 @@ export class SQLiteExecutionStore implements ExecutionStore {
     return transaction(this.db, () => this.task(taskId), true);
   }
 
+  /** A current launch view for the trusted Scheduler, not a launch capability. */
+  readClaimedExecution(intent: LaunchIntent): Execution | null {
+    return transaction(this.db, () => {
+      const prior = this.prior(intent.attemptId);
+      const row = this.task(intent.taskId, prior);
+      const e = row?.execution;
+      if (!e || !prior || prior.confirmed || !equal(prior.execution, e)
+        || !e.launchIntent || !sameLaunchIntent(e.launchIntent, intent) || !matchesExecution(intent, e)
+        || e.launchClaimed !== true || e.attempt.status !== 'launching' || e.reservation.status !== 'launching'
+        || e.journal?.commands[0]?.kind !== 'claim' || e.evidenceConflict) return null;
+      return e;
+    }, true);
+  }
+
   async readAttempt(intent: LaunchIntent): Promise<AttemptRelease | null> {
     return transaction(this.db, () => {
       const prior = this.prior(intent.attemptId);

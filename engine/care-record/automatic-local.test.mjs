@@ -27,10 +27,36 @@ test('automatic local runner applies migrations only in fresh project, runs DB/t
 test('DB failure or skipped E2E never passes and still cleans the disposable stack',async t=>{
  for(const opts of [{failure:'test db'},{report:'skipped'}]){const f=await fixture(t,opts);await assert.rejects(f.run());assert.equal((await f.calls()).at(-1).args[0],'stop');}
 });
+async function interruptAfterStart(f) {
+ const abort = new AbortController();
+ // Observe rejection before polling. A failed setup is not an interrupted stack.
+ const result = f.run({signal:abort.signal}).then(() => ({ok:true}), error => ({ok:false,error}));
+ let started = false;
+ try {
+  for(let i=0;i<100;i++){
+   const early = await Promise.race([result, new Promise(resolve=>setTimeout(resolve,20))]);
+   if(early) throw early.error ?? new Error('runner exited before interruption');
+   try { started = (await f.calls()).some(c=>c.args[0]==='start'); }
+   catch(error) { if(error.code!=='ENOENT') throw error; }
+   if(started) break;
+  }
+ } finally {
+  abort.abort();
+  await result;
+ }
+ assert.ok(started,'mock stack did not start');
+ const outcome = await result;
+ assert.equal(outcome.ok,false);
+ assert.match(outcome.error.message,/Worker stopped/);
+ assert.equal((await f.calls()).at(-1).args[0],'stop');
+}
 test('interruption cleans disposable stack rather than leaving existing project reset risks',async t=>{
- const f=await fixture(t,{delay:true});const abort=new AbortController();const pending=f.run({signal:abort.signal});
- for(let i=0;i<100;i++){try{if((await f.calls()).some(c=>c.args[0]==='start'))break;}catch{}await new Promise(r=>setTimeout(r,20));}
- abort.abort();await assert.rejects(pending);assert.equal((await f.calls()).at(-1).args[0],'stop');
+ await interruptAfterStart(await fixture(t,{delay:true}));
+});
+test('early runner failure cannot count as interrupted cleanup',async ()=>{
+ const failure = new Error('fixture setup failed');
+ await assert.rejects(interruptAfterStart({run:()=>Promise.reject(failure),calls:()=>assert.fail()}),
+  error=>error===failure);
 });
 test('automatic policy is explicit trusted IPC data; code categories never include operational gates',()=>{
  const descriptor={version:1,profile:'care-record-v1',repo:'test/repo',clonePath:'/clone',stateDirectory:'/state',expectedIssue:1,reviewPolicy:'local-automatic'};assert.equal(parseDispatchDescriptor(descriptor).reviewPolicy,'local-automatic');assert.throws(()=>parseDispatchDescriptor({...descriptor,reviewPolicy:'bypass'}));
