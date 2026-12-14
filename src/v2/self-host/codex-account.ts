@@ -14,6 +14,16 @@ import type { StartInput } from '../ports.ts';
 import { verifyBinary, verifyHome } from './codex-files.ts';
 import { glossaryPrompt } from './scope.ts';
 
+// A positive or unavailable credits reading cannot stand in for independent
+// provider-side enforcement. This current zero check is an additional veto,
+// only on the special opt-in authorization; there is no inference from the %.
+function creditsZero(value: unknown) {
+  if (!value || typeof value !== 'object') return false;
+  const c = value as Record<string, unknown>;
+  return c.hasCredits === false && c.unlimited === false
+    && typeof c.balance === 'string' && /^0(?:\.0+)?$/.test(c.balance);
+}
+
 type Launch = { cwd: string; spec: RunSpec; owner: ExecutionOwner };
 type Permission = (invocation: Invocation) => boolean;
 
@@ -99,16 +109,31 @@ async function provider(rpc: Rpc) {
 
 // No status or percentage is a unit count. The Scheduler still needs independently
 // established capacity and a zero-cost policy for every pool on the selected route.
-async function windows(rpc: Rpc, profile: Profile, route: RunRoute, at: number, next: CodexHost['nextQuotaSequence']) {
+async function windows(rpc: Rpc, profile: Profile, route: RunRoute, at: number, next: CodexHost['nextQuotaSequence'],
+  rejectNonzeroCredits = false) {
+  return (await readWindows(rpc, profile, route, at, next, rejectNonzeroCredits)).observations;
+}
+
+async function readWindows(rpc: Rpc, profile: Profile, route: RunRoute, at: number, next: CodexHost['nextQuotaSequence'],
+  rejectNonzeroCredits = false) {
   const response = await rpc.request('account/rateLimits/read',
     { supportsLunaReserve: false, excludeResetCreditDetails: true });
   check(response.accountId === profile.account.billingScope, 'codex_quota_scope');
-  return quotas(profile, route, response, at, next).map(item => {
-    if (item.status !== 'available') return item;
+  const mirror = object(response.rateLimits);
+  let noCurrentCredits = creditsZero(mirror.credits);
+  const observations = quotas(profile, route, response, at, next).map(item => {
+    if (item.status !== 'available') {
+      noCurrentCredits = false;
+      return item;
+    }
     const window = profile.windows.find(w => w.poolId === item.poolId)!;
     const bucket = object(response.rateLimitsByLimitId == null ? response.rateLimits
       : object(response.rateLimitsByLimitId)[window.limitId]);
-    const mirror = object(response.rateLimits);
+    const zero = creditsZero(mirror.credits) && creditsZero(bucket.credits);
+    noCurrentCredits &&= zero;
+    if (rejectNonzeroCredits && !zero) {
+      return { ...item, status: 'unknown' as const };
+    }
     // An official ordinary use window in this same selected bucket can veto a
     // turn even when it is not the adapter's selected reporting slot. Missing
     // optional mirrors are not additional spend or usable pool capacity.
@@ -132,6 +157,7 @@ async function windows(rpc: Rpc, profile: Profile, route: RunRoute, at: number, 
     }
     return { ...item, validUntil: Math.min(item.validUntil, until) };
   });
+  return { observations, noCurrentCredits };
 }
 
 /** Observe a single already-authorized CLI profile. Never request login, forced refresh or switching. */
@@ -139,7 +165,7 @@ export class OfficialCodexAccount implements CredentialBackend {
   readonly #profile: Profile;
   readonly #route: RunRoute;
   readonly #host: CodexObservationHost;
-  #latest?: { probe: ProfileProbe; validUntil: number };
+  #latest?: { probe: ProfileProbe; validUntil: number; noCurrentCredits: boolean };
   #busy = false;
   #revoked = false;
 
@@ -175,10 +201,11 @@ export class OfficialCodexAccount implements CredentialBackend {
 
   /** Bind the issuing observer, not just the public identity and pool IDs. A different
    * home, login session or mapping cannot borrow a valid AccountManager sample. */
-  assertObserved(manager: AccountManager, profile: Profile, route: RunRoute) {
+  assertObserved(manager: AccountManager, profile: Profile, route: RunRoute, requireZeroCredits = false) {
     const { sample, profile: current } = manager.snapshot(profile.auth.id);
     const expected = this.#profile;
     check(sample && this.isCurrent(sample.probe) && equal(current, profile.auth)
+      && (!requireZeroCredits || this.#latest?.noCurrentCredits === true)
       && equal(this.#route, route) && equal(expected.agent, profile.agent) && equal(expected.account, profile.account)
       && expected.home === profile.home && expected.loginSessionId === profile.loginSessionId
       && expected.proofTransport === profile.proofTransport && equal(expected.windows, profile.windows),
@@ -217,7 +244,8 @@ export class OfficialCodexAccount implements CredentialBackend {
       assertCurrent();
       const efforts = (await catalog(rpc, route.model)).get(route.model);
       assertCurrent();
-      const observations = await windows(rpc, profile, route, observedAt, pool => this.#host.nextQuotaSequence(pool));
+      const { observations, noCurrentCredits } = await readWindows(rpc, profile, route, observedAt,
+        pool => this.#host.nextQuotaSequence(pool));
       assertCurrent();
       const verified = await identity(rpc, profile, true);
       rpc.drain();
@@ -225,7 +253,7 @@ export class OfficialCodexAccount implements CredentialBackend {
       assertCurrent();
       const validUntil = Math.min(...observations.map(x => x.validUntil));
       check(this.#host.now() < validUntil);
-      this.#latest = { probe: structuredClone(probe), validUntil };
+      this.#latest = { probe: structuredClone(probe), validUntil, noCurrentCredits };
       return { probe, identity: verified, authorization: 'authorized', isolated: true, observations,
         observedAt, validUntil, model: efforts ? 'available' : 'unavailable',
         effort: efforts?.includes(route.effort!) ? 'supported' : 'unsupported' };
@@ -250,6 +278,9 @@ export type CodexRunRequest = {
   host: Pick<CodexHost, 'connect' | 'now' | 'beforeTurn'> & { assertCurrent(): void };
   /** Must independently check exact approved scope, live lease, zero cost and durable launch claim. */
   permitted: Permission;
+  /** The exact, separate native helper does not rely on an advertised credit
+   * count. These readings add conservative early and final vetoes only. */
+  issue61LocalAttempt?: true;
 };
 
 /** Only the Supervisor's one-shot, already-claimed Worker can attach the execution pipe. */
@@ -265,7 +296,7 @@ export async function createCodexRun(request: CodexRunRequest) {
   const { spec } = execution.attempt;
   const { route } = spec;
   const expected = codexInvocation(profile, route, { cwd, spec, owner });
-  credential.assertObserved(accountManager, profile, route);
+  credential.assertObserved(accountManager, profile, route, request.issue61LocalAttempt === true);
   const evidence = accountManager.forDispatch(route, profile.agent);
   check(equal(evidence.account, profile.account) && equal(evidence.profile, profile.auth)
     && evidence.observations.length === profile.windows.length
@@ -276,7 +307,7 @@ export async function createCodexRun(request: CodexRunRequest) {
   let bound = false;
   let freshUntil = evidence.validUntil;
   const assertCurrent = () => {
-    credential.assertObserved(accountManager, profile, route);
+    credential.assertObserved(accountManager, profile, route, request.issue61LocalAttempt === true);
     check(permitted(structuredClone(expected)) === true && equal(accountManager.forDispatch(route, profile.agent), evidence)
       && host.now() < freshUntil, 'codex_lease');
     check(host.assertCurrent() === undefined, 'codex_lease');
@@ -300,7 +331,7 @@ export async function createCodexRun(request: CodexRunRequest) {
       assertCurrent();
       // Re-read only to veto a launch. Never refill or reserve capacity from this check.
       const current = await windows(rpc, profile, route, host.now(),
-        pool => evidence.observations.find(observation => observation.poolId === pool)!.sequence);
+        pool => evidence.observations.find(observation => observation.poolId === pool)!.sequence, request.issue61LocalAttempt === true);
       check(current.every(item => item.status === 'available'), 'codex_capacity_unknown');
       freshUntil = Math.min(freshUntil, ...current.map(item => item.validUntil));
       assertCurrent();

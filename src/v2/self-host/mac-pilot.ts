@@ -20,7 +20,8 @@ type MacOptions = Readonly<{
   github: GitHubPort;
   services: Omit<Services, 'host' | 'external' | 'preflight' | 'recovery' | 'feed' | 'accounts'>;
   permit(operation: PilotOperation): LocalPermit | null;
-  measureIncludedCapacity: NonNullable<PilotConnection['measureIncludedCapacity']>;
+  measureIncludedCapacity?: PilotConnection['measureIncludedCapacity'];
+  nativeSpendDenial?: PilotConnection['nativeSpendDenial'];
 }>;
 function requireMac(ok: unknown): asserts ok { if (!ok) throw new Error('unverified_mac_pilot'); }
 
@@ -64,10 +65,17 @@ export function assembleMacPilot(options: MacOptions) {
   };
   if (options.start === 'create') authorize('initialize');
   const {host, external} = macGlossaryWorker(worker, authority);
+  const {accountManager, credential} = authority.codex;
+  const profile = copyData(authority.codex.profile);
   const controller = new SelfHostController({isolatedRoot, pinned: pilot, permit: p => options.permit(p),
     scopeEvidence: () => scope && copyData(scope),
-    services: {...services, host, external, accounts: authority.codex.accountManager, preflight: refresh},
-    measureIncludedCapacity: () => options.measureIncludedCapacity(),
+    services: {...services, host, external, accounts: accountManager, preflight: refresh},
+    measureIncludedCapacity: options.measureIncludedCapacity ? () => options.measureIncludedCapacity!() : undefined,
+    nativeSpendDenial: options.nativeSpendDenial ? () => options.nativeSpendDenial!() : undefined,
+    nativeCurrentCreditsClear() {
+      try { credential.assertObserved(accountManager, profile, plan.spec.route, true); return true; }
+      catch { return false; }
+    },
     candidateEvidence(record) {
       // Use the same independent retained witness source checked by the
       // Worker reconciler. Do not let a second authority reinterpret Git bytes.

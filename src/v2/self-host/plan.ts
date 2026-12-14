@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { parseId, type RunSpec, type Task } from '../model.ts';
 import { copyData } from '../project-registry/policy.ts';
+import { issue61OneShot } from '../quota-manager/contract.ts';
 import type { Policy, Ticket } from '../scheduler/ports.ts';
-import { glossaryBaseBranch, glossaryPath, glossaryPrompt, glossaryRepository } from './scope.ts';
+import { glossaryBaseBranch, glossaryIssue61, glossaryPath, glossaryPrompt, glossaryRepository } from './scope.ts';
 
 const numeric = /^[1-9][0-9]{0,19}$/;
 const sha = /^[0-9a-f]{40}$/;
@@ -75,6 +76,12 @@ export function pinPilot(input: PilotPlan, limits: Policy): PinnedPilot {
     && quota.budgets.length === 1 && quota.budgets[0]?.providerId === route.providerId
     && equal(quota.budgets[0].accountIds, [profile.accountId]) && quota.budgets[0].capMicros === 0
     && quota.budgets[0].spentMicros === 0 && quota.budgets[0]?.extraSpendAuthorized !== true, 'pilot_budget');
+  if (quota?.routes[0]?.capacityMode === issue61OneShot) {
+    const binding = glossaryIssue61;
+    guard(plan.repositoryId === binding.repositoryId && plan.issueNumber === binding.issueNumber
+      && plan.issueExternalId === binding.issueExternalId && plan.issueDigest === binding.issueDigest
+      && spec.diff.base === binding.base, 'pilot_local_attempt_scope');
+  }
   const key = 'sha256:' + createHash('sha256').update(JSON.stringify([glossaryPath, plan, policy, glossaryPrompt])).digest('hex');
   return Object.freeze({ plan, policy, key, ticket: Object.freeze({ task, spec, priority: 0,
     input: Object.freeze({ kind: 'fresh' as const, prompt: glossaryPrompt }) }) });

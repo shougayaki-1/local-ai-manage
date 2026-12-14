@@ -91,7 +91,8 @@ export function ingest(window: Window, pool: QuotaPool, sample: QuotaSample, now
   return true;
 }
 
-export function windowBlock(window: Window, now: number, required: number): Blocked | null {
+export function windowBlock(window: Window, now: number, required: number,
+  unknownCapacityWithStatusOnly = false): Blocked | null {
   if (window.conflict !== null) return blocked('conflict');
   if (window.limit) {
     if (open(window.limit, now)) return blocked('circuit_open');
@@ -101,6 +102,10 @@ export function windowBlock(window: Window, now: number, required: number): Bloc
   const { observation, remaining } = window.sample;
   if (observation.observedAt > now || observation.validUntil <= now) return blocked('stale');
   if (observation.status !== 'available') return blocked('unavailable');
+  // The isolated controller's one-shot authority may substitute for *unknown*
+  // counts with a matching real provider status only, not replace known zero,
+  // skew replies or any unavailable/restricted/conflicted physical status.
+  if (unknownCapacityWithStatusOnly && required === 1 && window.statusOnly && remaining === null) return null;
   if (window.statusOnly || remaining === null) return blocked('capacity_unknown');
   return remaining < required ? blocked('capacity') : null;
 }

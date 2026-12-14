@@ -370,3 +370,48 @@ test('provider account IDs cannot be email addresses; malformed probes never ope
   }), /codex_observation_unavailable/);
   assert.equal(f.controls.seen, 0);
 });
+
+const noCredits = Object.freeze({ hasCredits: false, unlimited: false, balance: '0.00' });
+function withCredits(result: Record<string, unknown>, credits: unknown = noCredits,
+  bucketCredits: unknown = credits) {
+  return { ...result, rateLimits: { ...result.rateLimits as object, credits },
+    rateLimitsByLimitId: { codex: { ...result.rateLimits as object, credits: bucketCredits } } };
+}
+
+test('Issue #61 native: missing, ambiguous, positive or unlimited credits cannot borrow independent spend proof', async t => {
+  for (const credits of [
+    null, {hasCredits: false, unlimited: false, balance: null},
+    {hasCredits: false, unlimited: false, balance: '7.2'}, {hasCredits: true, unlimited: false, balance: '0'},
+    {hasCredits: false, unlimited: true, balance: '0'}, {hasCredits: null, unlimited: false, balance: '0'},
+  ]) {
+    const f = fixture(t, { respond(method, result) { return method === 'account/rateLimits/read' ? withCredits(result, credits) : result; } });
+    assert.equal((await f.connect()).status, 'authorized');
+    // Legacy availability alone is not the opt-in additional credit evidence.
+    assert.equal(f.dispatch().observations[0]?.status, 'available');
+    await assert.rejects(createCodexRun({ ...f.runRequest(), issue61LocalAttempt: true }), /codex_observation_mismatch/);
+    assert.equal(f.controls.attached, 0);
+    assert.equal(f.calls.filter(x => x === 'turn/start').length, 0);
+  }
+});
+
+test('Issue #61 native: check both provider quota views again before turn; the exact zero-credit route runs once', async t => {
+  for (const drift of ['mirror', 'bucket', 'valid'] as const) {
+    const f = fixture(t, { respond(method, result) { return method === 'account/rateLimits/read' ? withCredits(result) : result; } });
+    await f.connect();
+    const req = f.runRequest({ respond(method, result, index) {
+      if (method !== 'account/rateLimits/read') return result;
+      return index === 1 || drift === 'valid' ? withCredits(result)
+        : drift === 'mirror' ? withCredits(result, null, noCredits)
+          : withCredits(result, noCredits, { hasCredits: true, unlimited: false, balance: '2' });
+    } });
+    const call = createCodexRun({ ...req, issue61LocalAttempt: true });
+    if (drift === 'valid') {
+      const run = await call;
+      for await (const event of run.events) assert.ok(event);
+      assert.equal((await run.completion)?.outcome.kind, 'candidate');
+    } else {
+      await assert.rejects(call, /codex_dispatch_unconfirmed/);
+    }
+    assert.equal(f.calls.filter(method => method === 'turn/start').length, drift === 'valid' ? 1 : 0);
+  }
+});

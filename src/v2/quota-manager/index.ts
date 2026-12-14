@@ -1,18 +1,41 @@
 import { createHash } from 'node:crypto';
+import { dirname, basename, isAbsolute } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { isTimestamp, sameRoute } from '../authority.ts';
 import { assertExecutionUpdate } from '../execution-store-invariants.ts';
 import type { QuotaObservation } from '../model.ts';
 import type { AttemptRelease, Clock } from '../ports.ts';
-import { blocked, preparation, requireQuota, validatePolicy, validatePreparation, validateSample } from './contract.ts';
+import { blocked, issue61OneShot, preparation, requireQuota, validatePolicy, validatePreparation, validateSample } from './contract.ts';
 import type { Blocked, BlockReason, QuotaFacts, QuotaPolicy, QuotaPreparation, QuotaRequest, QuotaSample } from './contract.ts';
 import type { SchedulerDatabase } from '../sqlite/database.ts';
 import { Ledger } from './database.ts';
 import { emptyWindow, ingest, restrict, windowBlock } from './window.ts';
+import { glossaryIssue61 } from '../self-host/scope.ts';
 import type { Reading, Window } from './window.ts';
 
 export type { Blocked, BlockReason, QuotaFacts, QuotaPolicy, QuotaPreparation, QuotaRequest, QuotaSample };
+export { issue61OneShot };
+/** Internal exact durable pilot preflight; a veto only on an already fixed
+ * isolated lane. Called under quota admission, so no I/O or async reads. */
+type Issue61Check = (pre: QuotaPreparation) => boolean;
+const issued = new WeakMap<object, { path: string; authorize: Issue61Check }>();
+export type Issue61Admission = Readonly<{ kind: typeof issue61OneShot }>;
+/** Internal SelfHostController composition only; policy data or an arbitrary
+ * callback cannot be passed to Scheduler as authority. Never exposed to GUI. */
+export function scopedIssue61Admission(path: string, spec: QuotaPreparation['spec'], authorize: Issue61Check): Issue61Admission {
+  const pinned = snapshot(spec);
+  requireQuota(isAbsolute(path) && realpathSync(dirname(path)) === dirname(path)
+    && basename(path) === 'scheduler.sqlite' && basename(dirname(path)) === 'self-host-pilot'
+    && pinned.diff.base === glossaryIssue61.base && pinned.diff.head === glossaryIssue61.base
+    && pinned.intent.kind === 'fresh' && pinned.stage === 'implement'
+    && pinned.route.backend.kind === 'remote' && pinned.route.backend.spend === 'included_only', 'quota_local_pilot_policy');
+  const capability = Object.freeze({ kind: issue61OneShot });
+  issued.set(capability, { path, authorize: pre => pre.repositoryId === glossaryIssue61.repositoryId
+    && isDeepStrictEqual(pre.spec, pinned) && authorize(pre) === true });
+  return capability;
+}
 
 type Prepared = { kind: 'prepared'; replay: boolean };
 type Granted<K extends 'reserved' | 'authorized' | 'projected'> = { kind: K; facts: QuotaFacts };
@@ -91,12 +114,22 @@ function align(db: DatabaseSync, policy: QuotaPolicy, pre: QuotaPreparation, exp
   });
 }
 
-function assess(db: DatabaseSync, policy: QuotaPolicy, pre: QuotaPreparation, held: boolean, now: number) {
+function assess(db: DatabaseSync, policy: QuotaPolicy, pre: QuotaPreparation, held: boolean, now: number,
+  issue61?: Issue61Check) {
   const { route, expiresAt } = pre.spec;
   if (now >= expiresAt) return blocked('expired');
   const { backend } = route;
   const configured = policy.routes.find(item => sameRoute(item.route, route));
   if (!configured || backend.kind !== 'remote') return blocked('topology');
+  const localAttempt = configured.capacityMode === issue61OneShot;
+  if (localAttempt) {
+    // This is not a provider reservation. Keep the existing hold and pool
+    // joins solely to bind negative evidence and settle the exact launch.
+    if (issue61?.(structuredClone(pre)) !== true) return blocked('capacity_unknown');
+    const other = held ? db.prepare('SELECT 1 FROM holds WHERE reservation<>?').get(pre.spec.reservationId)
+      : db.prepare('SELECT 1 FROM holds').get();
+    if (other) return blocked('capacity');
+  }
   const billing = policy.budgets.find(b => b.providerId === route.providerId
     && b.billingScope === pre.billingScope && b.accountIds.includes(backend.profile.accountId));
   if (!billing || backend.spend === 'explicit_budget' && !billing.extraSpendAuthorized) return blocked('spend');
@@ -122,7 +155,7 @@ function assess(db: DatabaseSync, policy: QuotaPolicy, pre: QuotaPreparation, he
     const counts = db.prepare(`SELECT COUNT(*) AS used FROM units JOIN holds USING(reservation)
         WHERE pool=? AND (state='held' OR state='used' AND settled>=?)`)
       .get(pool.id, sample?.observation.observedAt ?? 0);
-    const deny = windowBlock(window, now, Number(counts?.used) + (held ? 0 : 1));
+    const deny = windowBlock(window, now, Number(counts?.used) + (held ? 0 : 1), localAttempt);
     if (deny) blocks.push(deny);
     if (sample) observations.push(sample.observation);
   }
@@ -139,10 +172,16 @@ function assess(db: DatabaseSync, policy: QuotaPolicy, pre: QuotaPreparation, he
 export class QuotaManager {
   readonly #ledger: Ledger;
   readonly #clock: Clock;
+  readonly #issue61?: Issue61Check;
 
-  constructor(path: string | SchedulerDatabase, clock: Clock) {
+  constructor(path: string | SchedulerDatabase, clock: Clock, issue61?: Issue61Admission) {
+    const scope = issue61 && issued.get(issue61);
+    requireQuota(!issue61 || (typeof path !== 'string' && scope && path.db.location('main') === scope.path),
+      'quota_local_pilot_policy');
+    if (issue61) issued.delete(issue61); // Do not rebind to a second connection or reopen/restart.
     this.#ledger = new Ledger(path);
     this.#clock = clock;
+    this.#issue61 = scope?.authorize;
   }
 
   close() { this.#ledger.db.close(); }
@@ -151,6 +190,8 @@ export class QuotaManager {
   configure(input: QuotaPolicy) {
     const policy = snapshot(input);
     validatePolicy(policy);
+    requireQuota(!policy.routes.some(route => route.capacityMode === issue61OneShot) || this.#issue61,
+      'quota_local_pilot_policy');
     this.#ledger.write(db => {
       if (db.prepare('SELECT id FROM control').get()) {
         requireQuota(isDeepStrictEqual(configuration(db), policy), 'quota_policy_changed');
@@ -170,12 +211,14 @@ export class QuotaManager {
     if (this.#ledger.integrated) validateSample(sample);
     const result = this.#ledger.write(db => {
       const now = clockAt(db, this.#clock);
-      if (now !== null) return record(db, configuration(db), sample, now, 'measured');
+      const policy = configuration(db);
+      requireQuota(!policy.routes.some(route => route.capacityMode === issue61OneShot), 'quota_local_pilot_status_only');
+      if (now !== null) return record(db, policy, sample, now, 'measured');
       if (this.#ledger.integrated) {
         const high = Number(db.prepare('SELECT high FROM control').get()?.high);
         // Even "available" may be a lower balance than the old reading.
         // Retain the sequence and any count, never spend it on a skewed clock.
-        record(db, configuration(db), sample, high, 'skew');
+        record(db, policy, sample, high, 'skew');
       }
       return null;
     });
@@ -238,7 +281,7 @@ export class QuotaManager {
     const hold = db.prepare("SELECT binding FROM holds WHERE reservation=? AND run=? AND state='held'")
       .get(pre.spec.reservationId, run);
     if (!hold || !isDeepStrictEqual(JSON.parse(String(hold.binding)), pre)) return blocked('binding');
-    const result = assess(db, configuration(db), pre, true, now);
+    const result = assess(db, configuration(db), pre, true, now, this.#issue61);
     if (result.kind === 'blocked') return result;
     if (expected.length !== result.facts.observations.length || !result.facts.observations.every(o =>
       expected.some(value => isDeepStrictEqual(o, value)))) return blocked('observation_mismatch');
@@ -299,7 +342,7 @@ export class QuotaManager {
         }
       }
       if (!aligned) return blocked('observation_mismatch');
-      const result = assess(db, policy, pre, !!hold, now);
+      const result = assess(db, policy, pre, !!hold, now, this.#issue61);
       if (result.kind === 'blocked') return result;
       if (operation === 'preview') return { kind: 'projected', facts: result.facts };
       if (!hold) {
