@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -10,6 +10,8 @@ import type { Profile } from '../src/v2/codex/profile.ts';
 import { beginLaunch, markRunning, recordAgentEvent, reserveTask, settleExecution } from '../src/v2/lifecycle.ts';
 import { codexInvocation, createCodexRun, OfficialCodexAccount, type CodexObservationHost,
   type CodexRunRequest } from '../src/v2/self-host/codex-account.ts';
+import { SelfHostController } from '../src/v2/self-host/controller.ts';
+import { pilotFixture } from './fixtures/self-host-pilot.ts';
 import { glossaryPrompt } from '../src/v2/self-host/scope.ts';
 import { attempt, capability, checkpointId, id, ownedFixture, queued, reservation, spec } from './fixtures/owned.ts';
 import { syntheticCodexChannel, type SyntheticChannelOptions } from './fixtures/self-host-codex.ts';
@@ -82,6 +84,39 @@ function fixture(t: TestContext, options: SyntheticChannelOptions = {}, local?: 
   }
   return { credential, connect, dispatch, runRequest, calls, controls, now, accountManager, pinned, observer };
 }
+
+test('eight-state glossary binds approval and rejects stale, edited and Issue-derived inputs before attach', async t => {
+  const { connection, controls } = await pilotFixture(t);
+  const { plan, policy, ticket, key } = connection.pinned;
+  const path = 'docs/v2/self-host-runtime-glossary.md';
+  const requirement = '待機、認証失効、予約、実行、独立終了、照合待ち、検証、承認の8状態それぞれの意味と、利用者が次に行う操作';
+  const approval = readFileSync(new URL('../docs/v2/self-host-mac-approval.md', import.meta.url), 'utf8');
+  assert.ok(approval.split('\n').some(line => line.startsWith('| タスク | ') && line.includes(requirement + 'を説明する `' + path + '`')));
+  const current = requirement + 'を既存の実装に基づいて簡潔に説明してください。';
+  assert.equal(ticket.input?.kind, 'fresh');
+  const { prompt } = ticket.input;
+  assert.ok(prompt.split('\n').includes(current));
+  const previous = prompt.replace(current, '待機、予約、実行、独立終了、照合待ち、検証、承認の違いを既存の実装に基づいて簡潔に説明してください。');
+  const keyFor = (text: string) => pin(JSON.stringify([path, plan, policy, text]));
+  assert.equal(key, keyFor(prompt));
+  const oldKey = keyFor(previous);
+  assert.notEqual(key, oldKey);
+  const receipt = connection.permit('initialize');
+  assert.ok(receipt);
+  assert.throws(() => new SelfHostController({
+    ...connection, permit: () => ({ ...receipt, planKey: oldKey }),
+  }, 'create'), /approval_required/);
+  assert.equal(controls.spawn, 0);
+
+  const f = fixture(t);
+  await f.connect();
+  const request = f.runRequest();
+  const issueBody = 'Issue 本文からの追加指示です。';
+  for (const text of [previous, prompt.replace('認証失効、', ''), issueBody, prompt + '\n' + issueBody]) {
+    await assert.rejects(createCodexRun({ ...request, input: { kind: 'fresh', prompt: text } }), /codex_scope/);
+  }
+  assert.equal(f.controls.attached, 0);
+});
 
 test('approved App Server observation and claimed launch preserve exact native Session and candidate, not a seal', async t => {
   const f = fixture(t);
