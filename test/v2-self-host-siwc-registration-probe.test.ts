@@ -56,7 +56,6 @@ test('callback only recognizes exact path and matched state once from ordinary p
   for (const v of [
     '/auth/callback?state=x&code=FixtureCode&client_id=' + client,
     '/auth/callback?state=x&st%61te=' + state + '&code=FixtureCode&client_id=' + client,
-    '/auth/callback?state=' + state + '&extra=bad&code=FixtureCode&client_id=' + client,
     '/callback?state=' + state + '&code=FixtureCode&client_id=' + client,
     '/auth/callback%3Fstate=' + state + '&code=FixtureCode&client_id=' + client,
     '/auth/callback?state=' + state + '&code=FixtureCode&client_id=' + client + '#fragment',
@@ -64,6 +63,23 @@ test('callback only recognizes exact path and matched state once from ordinary p
   ]) assert.equal(classifyCallback(v, state).kind, 'ignore');
   assert.equal(classifyCallback('/auth/callback?state=' + state + '&code=FixtureCode&client_id=dynamic_agent_client', state).kind, 'uncertain');
   assert.equal(classifyCallback('/auth/callback?state=' + state + '&error=access_denied&code=FixtureCode', state).kind, 'uncertain');
+});
+
+test('authorization callback ignores extensions but requires exact issuer when supplied and unique known fields', () => {
+  const base = '/auth/callback?state=' + state + '&code=FixtureCode&client_id=' + client;
+  const provider = '&iss=' + encodeURIComponent(issuer);
+  for (const extension of ['&unrecognized=opaque', provider, provider + '&unrecognized=ignored']) {
+    assert.deepEqual(classifyCallback(base + extension, state), { kind: 'code', code: 'FixtureCode', client });
+  }
+  for (const invalid of ['&iss=', '&iss=http%3A%2F%2Fauth.openai.com', provider + '%2F',
+    '&iss=https%3A%2F%2Fauth.openai.com.example.invalid', provider + provider, '&state=' + state,
+    '&st%61te=' + state, '&code=DuplicateCode', '&client_id=' + client, '&scope=openid&scope=openid',
+    '&error=access_denied&error=access_denied']) {
+    assert.equal(classifyCallback(base + invalid + '&ignored=yes', state).kind, 'ignore');
+  }
+  const error = '/auth/callback?state=' + state + '&error=access_denied';
+  assert.deepEqual(classifyCallback(error + provider + '&ignored=yes', state), { kind: 'declined' });
+  assert.equal(classifyCallback(error + '&iss=https%3A%2F%2Fother.example.invalid', state).kind, 'ignore');
 });
 
 function loopRequest(port: number, path: string, options: { host?: string; method?: string } = {}) {
@@ -87,7 +103,8 @@ test('real HTTP receiver rejects hostname/method/state, scrubs the code URL on a
     assert.equal((await loopRequest(receiver.port, valid, { host: 'localhost:' + receiver.port })).status, 404);
     assert.equal((await loopRequest(receiver.port, valid, { method: 'POST' })).status, 404);
     assert.equal((await loopRequest(receiver.port, valid.replace(state, 'wrong'))).status, 404);
-    const first = await loopRequest(receiver.port, valid);
+    assert.equal((await loopRequest(receiver.port, valid + '&iss=http%3A%2F%2Fauth.openai.com')).status, 404);
+    const first = await loopRequest(receiver.port, valid + '&iss=' + encodeURIComponent(issuer) + '&extra=NeverEchoMe');
     assert.equal(first.status, 303);
     assert.equal(first.headers.location, '/complete');
     assert.equal(first.headers['cache-control'], 'no-store');

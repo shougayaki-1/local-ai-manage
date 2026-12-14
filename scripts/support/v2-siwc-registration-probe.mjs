@@ -80,11 +80,16 @@ export function classifyCallback(path, currentState) {
     const params = new URLSearchParams(path.slice(callbackPath.length + 1));
     const map = new Map();
     for (const [k, v] of params) {
-      require(['state', 'code', 'client_id', 'scope', 'error', 'error_description', 'error_uri'].includes(k) && !map.has(k));
+      // RFC 6749 §4.1.2: ignore extensions we do not interpret.
+      if (!['state', 'code', 'client_id', 'scope', 'error', 'error_description', 'error_uri', 'iss'].includes(k)) continue;
+      require(!map.has(k));
       map.set(k, v);
     }
     const state = map.get('state');
     require(opaque(state, 128) && constant(state, currentState));
+    // When an authorization response identifies its issuer, require the
+    // exact fixed provider URI (RFC 9207); never use it to select endpoints.
+    require(!map.has('iss') || map.get('iss') === issuer);
     if (map.has('error')) {
       if (map.has('code') || map.has('client_id')) return { kind: 'uncertain' };
       return { kind: map.get('error') === 'access_denied' ? 'declined' : 'uncertain' };
