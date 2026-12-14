@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { AccountManager } from '../src/v2/account-manager/index.ts';
+import { AccountManager, type ProfileProbe } from '../src/v2/account-manager/index.ts';
+import { randomUUID } from 'node:crypto';
 import type { Invocation } from '../src/v2/codex/adapter.ts';
 import type { Profile } from '../src/v2/codex/profile.ts';
 import { beginLaunch, markRunning, recordAgentEvent, reserveTask, settleExecution } from '../src/v2/lifecycle.ts';
@@ -21,15 +22,16 @@ const route = { ...spec.route, model: 'fixture-model', effort: 'low' };
 const native = id<'native'>(538);
 const cwd = '/isolated/worktree';
 
-function fixture(t: TestContext, options: SyntheticChannelOptions = {}, local?: { binary: string; pin: string; home: string }) {
+function fixture(t: TestContext, options: SyntheticChannelOptions = {},
+  local?: { binary: string; pin: string; home: string }, release?: { version: string; binaryIdentity: string }) {
   const { goodFacts, intent } = ownedFixture(t);
   const { backend } = goodFacts;
   assert.equal(backend.kind, 'remote');
   const now = { value: 100 };
   const calls: string[] = [];
   const controls = { observe: true, execute: true, claim: true, attached: 0, seen: 0 };
-  const agent = { ...goodFacts.agent, adapterVersion: 'codex-v2.4', protocolVersion: '0.172.0',
-    binaryIdentity: local?.pin ?? pin('synthetic') };
+  const agent = { ...goodFacts.agent, adapterVersion: 'codex-v2.4', protocolVersion: release?.version ?? '0.172.0',
+    binaryIdentity: release?.binaryIdentity ?? local?.pin ?? pin('synthetic') };
   const { account, profile } = backend;
   const auth = { ...profile, status: 'unknown' as const, credentialRef: 'managed:' + profile.id + ':1' };
   const proof = { ...capability, route, binaryIdentity: agent.binaryIdentity, protocolVersion: agent.protocolVersion,
@@ -41,6 +43,7 @@ function fixture(t: TestContext, options: SyntheticChannelOptions = {}, local?: 
   };
   const expectedProbe = codexInvocation(pinned, route);
   let sequence = 0;
+  const sequenceCount = () => sequence;
   const observer: CodexObservationHost = {
     now: () => now.value, nextQuotaSequence: () => ++sequence, binary: local?.binary ?? '/isolated/no-real-cli',
     permitted(invocation) { assert.deepEqual(invocation, expectedProbe); return controls.observe; },
@@ -82,7 +85,7 @@ function fixture(t: TestContext, options: SyntheticChannelOptions = {}, local?: 
         } },
     };
   }
-  return { credential, connect, dispatch, runRequest, calls, controls, now, accountManager, pinned, observer };
+  return { credential, connect, dispatch, runRequest, calls, controls, now, accountManager, pinned, observer, sequenceCount };
 }
 
 test('eight-state glossary binds approval and rejects stale, edited and Issue-derived inputs before attach', async t => {
@@ -142,6 +145,51 @@ test('approved App Server observation and claimed launch preserve exact native S
   const exposed = JSON.stringify([events, done, f.accountManager.history(), f.accountManager.snapshot(f.pinned.auth.id)]);
   for (const forbidden of ['example.invalid', f.pinned.home, f.pinned.loginSessionId, glossaryPrompt, 'safe_to_open_pr']) {
     assert.ok(!exposed.includes(forbidden));
+  }
+});
+
+test('pinned 0.177.4 macOS binary is observation-only and cannot create an execution invocation', async t => {
+  const pinned = { version: '0.177.4',
+    binaryIdentity: 'sha256:6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53' };
+  const f = fixture(t, { respond(name, result) {
+    return name === 'initialize' ? { ...result, userAgent: 'codex_cli_rs/0.177.4' } : result;
+  } }, undefined, pinned);
+  assert.equal((await f.connect()).status, 'unknown');
+  assert.equal(codexInvocation(f.pinned, route).version, pinned.version);
+  assert.equal(f.accountManager.snapshot(f.pinned.auth.id).sample, null);
+  assert.throws(f.dispatch, /account_binding/);
+  assert.throws(f.runRequest, /account_binding/);
+  assert.equal(f.sequenceCount(), 0);
+  const probe: ProfileProbe = { requestedAt: f.now.value, requestId: randomUUID(), route,
+    agent: f.pinned.agent, credentialRef: f.pinned.auth.credentialRef, method: 'official_cli' };
+  const reading = await f.credential.observe(probe);
+  assert.equal(reading.authorization, 'unknown');
+  assert.deepEqual(reading.observations, []);
+  assert.equal(f.credential.isCurrent(probe), false);
+  assert.deepEqual(f.credential.diagnosticStatus(probe),
+    { modelListed: true, effortListed: true, expiresAt: f.now.value + 30_000 });
+  assert.equal(f.credential.diagnosticStatus({ ...probe, requestId: randomUUID() }), null);
+  f.now.value += 30_000;
+  assert.equal(f.credential.diagnosticStatus(probe), null);
+  assert.equal(f.controls.attached, 0);
+  assert.equal(f.calls.includes('thread/start'), false);
+  assert.equal(f.calls.includes('turn/start'), false);
+  assert.throws(() => fixture(t, {}, undefined, { ...pinned, binaryIdentity: pin('wrong') }), /codex_profile/);
+  assert.throws(() => fixture(t, {}, undefined, { ...pinned, version: '0.177.5' }), /codex_profile/);
+  assert.throws(() => fixture(t, {}, undefined, { ...pinned, version: '0.172.0' }), /codex_profile/);
+  assert.throws(() => codexInvocation({ ...f.pinned, proofTransport: 'exec' }, route), /codex_profile/);
+});
+
+test('observation checks exact requested CLI version in both directions before any account read', async t => {
+  const pinned = { version: '0.177.4',
+    binaryIdentity: 'sha256:6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53' };
+  for (const [release, incoming] of [[undefined, '0.177.4'], [pinned, '0.172.0'],
+    [pinned, '0.177.40'], [pinned, '0.177.4-beta']] as const) {
+    const f = fixture(t, { respond(name, result) {
+      return name === 'initialize' ? { ...result, userAgent: 'codex_cli_rs/' + incoming } : result;
+    } }, undefined, release);
+    assert.notEqual((await f.connect()).status, 'authorized');
+    assert.deepEqual(f.calls, ['initialize']);
   }
 });
 

@@ -1,6 +1,8 @@
 import type { Account, Agent, AuthProfile, Capability, Id, QuotaObservation, RunRoute } from '../model.ts';
 import type { Rpc } from './stdio.ts';
 import { check, object, token } from './stdio.ts';
+import type { PinnedPilot } from '../self-host/plan.ts';
+import { exactIssue61, legacyCodexRoute, pinnedCodexObservation } from './protocol-version.ts';
 
 export type Profile = {
   agent: Agent;
@@ -19,11 +21,19 @@ export type Profile = {
   }[];
 };
 
-export function validateProfileBinding(profile: Profile, route: RunRoute) {
+export function validateProfileBinding(
+  profile: Profile,
+  route: RunRoute,
+  purpose: 'execute' | 'observe' = 'execute',
+  pilot?: PinnedPilot,
+) {
   const { agent, account, auth } = profile;
   const { backend } = route;
   check(agent.kind === 'codex' && agent.id === route.agentId && agent.availability === 'available'
-    && agent.adapterVersion === 'codex-v2.4' && agent.protocolVersion === '0.172.0' && agent.binaryIdentity
+    && agent.adapterVersion === 'codex-v2.4' && agent.binaryIdentity
+    && (legacyCodexRoute(agent, route)
+      || (profile.proofTransport === 'app-server' && pinnedCodexObservation(agent)
+        && (purpose === 'observe' || exactIssue61(pilot, agent, route))))
     && account.providerId === route.providerId && account.ownership === 'verified'
     && account.subject && account.billingScope && profile.loginSessionId
     && auth.agentId === agent.id && auth.accountId === account.id
@@ -32,8 +42,8 @@ export function validateProfileBinding(profile: Profile, route: RunRoute) {
     && backend.profile.namespace === auth.namespace && backend.profile.generation === auth.generation, 'codex_profile');
 }
 
-export function validateProfile(profile: Profile, route: RunRoute) {
-  validateProfileBinding(profile, route);
+export function validateProfile(profile: Profile, route: RunRoute, pilot?: PinnedPilot) {
+  validateProfileBinding(profile, route, 'execute', pilot);
   check(profile.auth.status === 'authorized', 'codex_profile');
 }
 

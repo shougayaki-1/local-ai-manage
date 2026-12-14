@@ -1,4 +1,5 @@
 import { isDeepStrictEqual as equal } from 'node:util';
+import { restrictedCodex } from '../codex/protocol-version.ts';
 import { issue61OneShot } from '../quota-manager/contract.ts';
 import { nativeLocalEvidence } from './issue61-local-admission.ts';
 import { inspectIssue61Start } from './issue61-start.ts';
@@ -71,6 +72,14 @@ export function assembleMacPilot(options: MacOptions) {
   if (start === 'create') authorize('initialize');
   const {accountManager, credential} = authority.codex;
   const profile = copyData(authority.codex.profile);
+  // Do not grant general use of a diagnostic or pilot credential. The
+  // Scheduler and the pre-DB check share this same closed-over exact pilot.
+  const accounts: Services['accounts'] = restrictedCodex(profile.agent)
+    ? { forDispatch(route, agent) {
+      requireMac(equal(route, plan.spec.route) && equal(agent, profile.agent));
+      credential.assertObserved(accountManager, profile, route, true);
+      return accountManager.forIssue61(pilot, agent, credential);
+    } } : accountManager;
   if (start === 'create' && policy.quota?.routes[0]?.capacityMode === issue61OneShot) {
     // Before constructing the Mac machine or opening ANY database. This
     // supplements, never substitutes for, the controller's later checks.
@@ -83,14 +92,14 @@ export function assembleMacPilot(options: MacOptions) {
     requireMac(runtime && runtime.agent.binaryIdentity === worker.binaryIdentity
       && profile.agent.binaryIdentity === worker.binaryIdentity);
     credential.assertObserved(accountManager, profile, plan.spec.route, true);
-    const account = accountManager.forDispatch(copyData(plan.spec.route), copyData(runtime.agent));
+    const account = accounts.forDispatch(copyData(plan.spec.route), copyData(runtime.agent));
     nativeLocalEvidence(pilot, runtime, account, options.nativeSpendDenial(), services.clock.now());
     authorize('initialize');
   }
   const {host, external} = macGlossaryWorker(worker, authority);
   const controller = new SelfHostController({isolatedRoot, pinned: pilot, permit: p => options.permit(p),
     scopeEvidence: () => scope && copyData(scope),
-    services: {...services, host, external, accounts: accountManager, preflight: refresh},
+    services: {...services, host, external, accounts, preflight: refresh},
     measureIncludedCapacity: options.measureIncludedCapacity ? () => options.measureIncludedCapacity!() : undefined,
     nativeSpendDenial: options.nativeSpendDenial ? () => options.nativeSpendDenial!() : undefined,
     nativeCurrentCreditsClear() {

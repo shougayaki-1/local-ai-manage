@@ -4,6 +4,7 @@ import { isTimestamp, sameRoute } from '../authority.ts';
 import type { RunRoute } from '../model.ts';
 import { copyData, fields, token } from '../project-registry/policy.ts';
 import type { Runtime } from '../scheduler/ports.ts';
+import { exactIssue61, legacyCodexRoute } from '../codex/protocol-version.ts';
 import type { PinnedPilot } from './plan.ts';
 
 type Profile = Extract<RunRoute['backend'], { kind: 'remote' }>['profile'];
@@ -52,7 +53,7 @@ export function nativeLocalEvidence(pinned: PinnedPilot, runtime: Runtime, accou
     && denial.protectedThroughPlanExpiry === true
     && fresh(denial.observedAt, denial.validUntil) && denial.validUntil - denial.observedAt <= 30_000
     && runtime.agent.kind === 'codex' && runtime.agent.id === route.agentId && runtime.agent.availability === 'available'
-    && runtime.agent.adapterVersion === 'codex-v2.4' && runtime.agent.protocolVersion === '0.172.0'
+    && (legacyCodexRoute(runtime.agent, route) || exactIssue61(pinned, runtime.agent, route))
     && runtime.agent.binaryIdentity === denial.binaryIdentity && /^sha256:[0-9a-f]{64}$/.test(denial.binaryIdentity)
     && runtime.provider.kind === 'remote' && runtime.provider.enabled === true && runtime.provider.id === route.providerId
     && runtime.machineId === policy.machineId && runtime.ownerEpoch === repository?.ownerEpoch
