@@ -267,3 +267,51 @@ test('Registry: dedicated Git clone and linked tree, no alias, wrong owner, extr
   run(clone, 'update-ref', 'refs/remotes/origin/develop/v2', 'HEAD');
   assert.throws(inspect, /checkout_unverified/);
 });
+
+test('Registry: a pause observed during clock rollback fences intervening and same-revision grants', () => {
+  for (const state of ['paused', 'disabled'] as const) {
+    const { registry, setNow, update } = projectFixture(spec);
+    registry.launch(spec);
+    setNow(99);
+    update({ revision: 3, state });
+    assert.throws(() => registry.launch(spec), /clock_rollback/);
+    setNow(101);
+    for (const revision of [2, 3]) {
+      update({ revision, state: 'enabled' });
+      assert.throws(() => registry.launch(spec), /observation_replay/);
+      assert.throws(() => registry.verification(spec, spec.diff), /observation_replay/);
+      assert.throws(() => registry.publication(spec, spec.diff), /observation_replay/);
+    }
+    update({ revision: 4, observedAt: 101 });
+    assert.equal(registry.launch(spec).now, 101);
+  }
+});
+
+test('Registry: a higher revision cannot predate a bound pause read during clock rollback', () => {
+  const { registry, setNow, update } = projectFixture(spec);
+  setNow(120);
+  registry.launch(spec);
+  setNow(110);
+  update({ revision: 3, state: 'paused', observedAt: 108 });
+  assert.throws(() => registry.launch(spec), /clock_rollback/);
+  setNow(121);
+  update({ revision: 4, state: 'enabled', observedAt: 102 });
+  assert.throws(() => registry.launch(spec), /stale_observation/);
+  assert.throws(() => registry.publication(spec, spec.diff));
+  update({ revision: 5, observedAt: 121 });
+  assert.equal(registry.launch(spec).now, 121);
+});
+
+test('Registry: a foreign or future sample cannot pin the project clock during rollback', () => {
+  for (const patch of [{ issueId: id<'issue'>(99), observedAt: 115 }, { observedAt: 9999 }]) {
+    const { registry, setNow, update, observation } = projectFixture(spec);
+    setNow(120);
+    registry.launch(spec);
+    setNow(110);
+    update({ revision: 3, state: 'disabled', ...patch });
+    assert.throws(() => registry.launch(spec), /clock_rollback/);
+    setNow(121);
+    update({ ...observation, revision: 4, observedAt: 102 });
+    assert.equal(registry.launch(spec).now, 121);
+  }
+});

@@ -435,3 +435,26 @@ test('when Store is the Inbox, a second Inbox cannot bypass its envelope checks'
   gateValue(await settleOwnedLaunch(f.deps, f.intent, f.audit));
   assert.equal(checks, pending.length);
 });
+
+test('journal rejects lossy SQLite delivery IDs on both append and acknowledgement', t => {
+  const { journal, intent, path } = setup(t);
+  const valid = 'delivery-\uFFFD';
+  const delivery = { id: valid, report: progress(1), observedAt: 110 };
+  journal.transaction(intent, tx => tx.append(delivery));
+  for (const key of ['delivery-\uD800', 'delivery-\uDC00', 'delivery-\0tail']) {
+    assert.throws(() => journal.transaction(intent, tx => tx.acknowledge(key)), /journal_id/);
+    assert.throws(() => journal.transaction(intent, tx => tx.append({ ...delivery, id: 'new-' + key })), /journal_id/);
+    assert.deepEqual(journal.pending(intent), [delivery]);
+  }
+  const other = { ...intent, taskId: id<'task'>(950), attemptId: id<'attempt'>(951), gateRunId: 'other' };
+  assert.throws(() => journal.transaction(other, tx => tx.acknowledge(valid)), /journal_id/);
+  assert.throws(() => journal.transaction(other, tx => tx.append(delivery)), /journal_id/);
+  journal.transaction(intent, tx => tx.append(delivery));
+  const second = new SQLiteSupervisorJournal(path);
+  try {
+    assert.deepEqual(second.pending(intent), [delivery]);
+    second.transaction(intent, tx => tx.acknowledge(valid));
+    assert.deepEqual(journal.pending(intent), []);
+    assert.deepEqual(journal.history(intent), [delivery]);
+  } finally { second.close(); }
+});

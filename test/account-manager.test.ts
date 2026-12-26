@@ -292,3 +292,37 @@ test('login denied while a replacement is pending cannot reach observe or author
   assert.equal(manager.snapshot(profile).profile.generation, 2);
   assert.throws(dispatch);
 });
+
+test('a clock rollback before refresh starts revokes the previous admission until fresh evidence arrives', async t => {
+  const { backend, clock, connect, refresh, dispatch } = fixture(t);
+  await connect();
+  const now = clock.now();
+  clock.now = () => now - 1;
+  await assert.rejects(refresh(), /account_binding/);
+  clock.now = () => now;
+  assert.equal(backend.reads.length, 1);
+  assert.throws(dispatch, /account_binding/);
+  await refresh();
+  assert.equal(backend.reads.length, 2);
+  assert.doesNotThrow(dispatch);
+});
+
+test('probe creation never leaks a clock exception or restores earlier authorization', async t => {
+  const { connect, clock, dispatch, refresh } = fixture(t);
+  await connect();
+  const now = clock.now();
+  clock.now = () => { throw Error('private clock diagnostic'); };
+  await assert.rejects(refresh(), { message: 'account_binding' });
+  clock.now = () => now;
+  assert.throws(dispatch, /account_binding/);
+  assert.equal((await refresh()).status, 'authorized');
+});
+
+test('retirement during probe preparation prevents a stale login', async t => {
+  const { connect, clock, backend, manager, profile } = fixture(t);
+  clock.now = () => { manager.invalidate(profile, 1); return 100; };
+  await assert.rejects(connect(), /account_binding/);
+  assert.equal(backend.logins.length, 0);
+  assert.equal(backend.reads.length, 0);
+  assert.equal(manager.snapshot(profile).profile.status, 'denied');
+});

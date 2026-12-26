@@ -1493,3 +1493,56 @@ test('SQLite replays complete evidence with a later valid clock through the next
   gateValue(reserve());
   store.verify();
 });
+
+test('SQLite never acknowledges a different Inbox ID after UTF-8 replacement, including on replay', async t => {
+  const { store, apply, message, settle, reserve, intent } = await inboxAttempt(t);
+  const valid = 'delivery-\uFFFD';
+  await apply(valid, message);
+  gateValue(await settle());
+  const before = store.verify();
+  const restored = new SQLiteExecutionStore(temporaryDb(t));
+  t.after(() => restored.close());
+  for (const id of ['delivery-\uD800', 'delivery-\uDC00']) {
+    assert.throws(() => store.processed(id), /invalid_message_id/);
+    assert.throws(() => store.receive({ id, intent, evidence: message }), /invalid_message_id/);
+    assert.deepEqual(store.pending().map(p => p.id), [valid]);
+    assert.equal(reserve().ok, false);
+    const archive = structuredClone(before);
+    archive.entries.push({ change: { kind: 'processed', id }, append: [] });
+    assert.throws(() => restored.importSnapshot(archive), /invalid_message_id/);
+    assert.deepEqual(restored.verify().entries, []);
+  }
+  assert.deepEqual(store.verify(), before);
+  store.processed(valid);
+  const paired = 'delivery-\uD83D\uDE80';
+  store.receive({ id: paired, intent, evidence: message });
+  store.processed(paired);
+  restored.importSnapshot(store.verify());
+  assert.deepEqual(restored.pending(), []);
+  gateValue(reserve());
+});
+
+test('SQLite keeps canonically equivalent Inbox IDs distinct across restore and exact replay', async t => {
+  const { store, apply, message, settle, reserve, intent } = await inboxAttempt(t);
+  const first = 'delivery-\u00e9', second = 'delivery-e\u0301';
+  await apply(first, message);
+  await apply(second, message);
+  gateValue(await settle());
+  store.processed(first);
+  store.processed(first);
+  store.receive({ id: first, intent, evidence: message });
+  assert.throws(() => store.receive({ id: second, intent, evidence: { ...message, observedAt: 119 } }), /message_reuse/);
+  assert.throws(() => store.processed(second + '\0suffix'), /invalid_message_id/);
+  assert.throws(() => store.receive({ id: second + '\0suffix', intent, evidence: message }), /invalid_message_id/);
+  assert.deepEqual(store.pending().map(item => item.id), [second]);
+  assert.equal(reserve().ok, false);
+  const restored = new SQLiteExecutionStore(temporaryDb(t));
+  t.after(() => restored.close());
+  restored.importSnapshot(store.verify());
+  assert.deepEqual(restored.pending(), store.pending());
+  assert.equal(await restored.launchBlocked(intent), true);
+  restored.processed(second);
+  assert.equal(await restored.launchBlocked(intent), false);
+  store.processed(second);
+  gateValue(reserve());
+});

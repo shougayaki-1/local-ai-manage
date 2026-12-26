@@ -122,9 +122,19 @@ export class ProjectRegistry {
     };
     this.#heads.set(project.id, head);
     let current: ProjectObservation;
+    let boundRevision = head.revision;
     let now: number;
     try {
       const view = copyData(this.#port.read(project.id, issue.id));
+      // A failed clock read must not erase a newer pause or disable revision.
+      if (view && view.projectId === project.id && view.issueId === issue.id
+        && Number.isSafeInteger(view.revision)) {
+        boundRevision = view.revision;
+        // On a clock failure retain time evidence already covered by the
+        // last trusted clock. Never pin a future or foreign observation.
+        if (view.revision > head.revision && isTimestamp(view.observedAt) && view.observedAt <= this.#latestRead)
+          head.observedAt = Math.max(head.observedAt, view.observedAt);
+      }
       now = this.#clock.now(); // Read after the snapshot, not before.
       requirePolicy(isTimestamp(now) && now >= this.#latestRead, 'clock_rollback');
       this.#latestRead = now;
@@ -155,6 +165,7 @@ export class ProjectRegistry {
       head.views.set(issue.id, current);
     } catch (error) {
       // A contradictory or unavailable snapshot cannot be cleared by replaying the earlier grant.
+      head.revision = Math.max(head.revision, boundRevision);
       head.conflict = true;
       throw error;
     }

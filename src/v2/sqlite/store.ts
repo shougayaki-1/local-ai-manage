@@ -14,7 +14,7 @@ import { checkpointShape } from '../observations.ts';
 import type { AttemptRelease, AuditEvent, ExecutionSnapshot, ExecutionStore } from '../ports.ts';
 import type { Ownership } from '../execution-ownership/gate.ts';
 import type { ReconciliationEvidence } from '../execution-ownership/coordinator.ts';
-import { compareAndSwap, openDatabase, participate, SchedulerDatabase, tables, transaction } from './database.ts';
+import { compareAndSwap, openDatabase, participate, SchedulerDatabase, tables, transaction, validDeliveryId } from './database.ts';
 import { SQLiteLedger } from './ledger.ts';
 import type { GateWrite } from './ledger.ts';
 
@@ -255,9 +255,9 @@ export class SQLiteExecutionStore implements ExecutionStore {
   private message(change: Exclude<Change, Write | GateWrite>) {
     if (change.kind === 'receive') {
       const { item } = change;
+      check(validDeliveryId(item.id), 'invalid_message_id');
       const prior = this.prior(item.intent.attemptId);
-      check(typeof item.id === 'string' && item.id && !item.id.includes('\0')
-        && prior && equal(prior.execution.launchIntent, item.intent) && isTimestamp(item.evidence.observedAt));
+      check(prior && equal(prior.execution.launchIntent, item.intent) && isTimestamp(item.evidence.observedAt));
       const old = this.db.prepare('SELECT payload FROM inbox WHERE id=?').get(item.id);
       if (old) {
         check(equal(JSON.parse(String(old.payload)), item), 'message_reuse');
@@ -266,7 +266,7 @@ export class SQLiteExecutionStore implements ExecutionStore {
       this.db.prepare('INSERT INTO inbox(id,repo,payload) VALUES (?,?,?)').run(item.id, item.intent.repositoryId, encode(item));
     } else {
       if (change.kind === 'processed') {
-        check(typeof change.id === 'string' && change.id);
+        check(validDeliveryId(change.id), 'invalid_message_id');
         const row = this.db.prepare('SELECT payload FROM inbox WHERE id=? AND NOT processed').get(change.id);
         if (!row) return;
         this.assertRecorded(JSON.parse(String(row.payload)));
