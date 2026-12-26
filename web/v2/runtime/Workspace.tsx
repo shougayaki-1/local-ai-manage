@@ -280,20 +280,39 @@ function TaskDetail({ s, task: t, select }: { s: RuntimeSnapshot; task: TaskStat
       <Button onClick={() => select({ kind: 'review', id: t.id })}>変更内容と検証結果を確認</Button>}
   </>;
 }
-function AccountDetail({ s, a }: { s: RuntimeSnapshot; a: AccountStatus }) {
+function AccountDetail({ s, a, select }: { s: RuntimeSnapshot; a: AccountStatus; select: Select }) {
+  const poolIds = new Set(a.routes.flatMap(route => route.poolIds));
   return <>
     <Facts rows={[['Account ID', a.id], ['認証状態', authState[a.auth]], ['Provider ID', a.providerId]]} />
     <Observed fact={a} />
+    {poolIds.size > 0 && <Stack component="section" aria-label="関連する利用枠" spacing={1}>
+      <Typography component="h3">関連する利用枠</Typography>
+      {s.quota.filter(q => poolIds.has(q.id)).map(q =>
+        <Button variant="outlined" key={q.id} onClick={() => select({ kind: 'quota', id: q.id })}>
+          {poolWindow(q.window)} · {short(q.id)} · {poolState[q.status]} · {freshness[q.freshness]}
+        </Button>)}
+    </Stack>}
     {a.routes.map((r, i) => <Route s={s} key={i} route={r} title={'実行設定 ' + (i + 1)} />)}
   </>;
 }
-function PoolDetail({ q }: { q: QuotaStatus }) {
+function PoolDetail({ s, q, select }: { s: RuntimeSnapshot; q: QuotaStatus; select: Select }) {
+  const accounts = s.accounts.filter(a => a.routes.some(route => route.poolIds.includes(q.id)));
   return <>
     <Facts rows={[
       ['Pool ID', q.id], ['期間', q.window], ['状態', poolState[q.status]], ['残り', q.remaining === null ? '不明' : q.remaining + '枠'],
       ['予約中', q.held + '枠'], ['リセット', instant(q.resetsAt, '不明')], ['次回試行', instant(q.retryAt, '未定')],
     ]} />
     <Observed fact={q} />
+    <Stack component="section" aria-label="関連するアカウント" spacing={1}>
+      <Typography component="h3">関連するアカウント（{accounts.length}件）</Typography>
+      <Typography variant="body2" color="text.secondary">
+        {accounts.length ? '表示中の実行設定をもとに集計しています。利用枠を共有していても、課金上限は異なる場合があります。'
+          : '表示中の実行設定から関連するアカウントを確認できません。'}
+      </Typography>
+      {accounts.map(a => <Button variant="outlined" key={a.id} onClick={() => select({ kind: 'account', id: a.id })}>
+        {a.alias ? a.alias + ' · ' : ''}{short(a.id)} · {authState[a.auth]}
+      </Button>)}
+    </Stack>
   </>;
 }
 function ReviewDetail({ r, status, readOnly }: { r: ReviewStatus; status: TaskStatus['status']; readOnly: boolean }) {
@@ -335,11 +354,11 @@ function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, 
   }
   if (kind === 'account') {
     const a = s.accounts.find(a => a.id === id);
-    if (a) return [a.alias ?? short(a.id), <AccountDetail s={s} a={a} />];
+    if (a) return [a.alias ?? short(a.id), <AccountDetail s={s} a={a} select={select} />];
   }
   if (kind === 'quota') {
     const q = s.quota.find(q => q.id === id);
-    if (q) return ['利用枠 · ' + poolWindow(q.window), <PoolDetail q={q} />];
+    if (q) return ['利用枠 · ' + poolWindow(q.window), <PoolDetail s={s} q={q} select={select} />];
   }
   if (kind === 'review') {
     const r = s.reviews.find(r => r.taskId === id);
