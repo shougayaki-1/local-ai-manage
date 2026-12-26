@@ -20,9 +20,15 @@ function validName(value: unknown): value is string {
     /^(?:[a-z0-9][a-z0-9_.-]*\/)?[a-z0-9][a-z0-9_.-]*:[a-z0-9][a-z0-9_.-]*$/i.test(value);
 }
 
+export function pinProblem(pin: OllamaPin): 'invalid_pin' | 'remote' | null {
+  if (!record(pin) || !validName(pin.name) || !digest(pin.digest)) return 'invalid_pin';
+  return /(?:^|[/:._-])cloud(?:$|[/:._-])/i.test(pin.name) ? 'remote' : null;
+}
+
 /** Match one approved pin against decoded GET /api/tags JSON. Never return raw metadata. */
 export function matchOllamaPin(payload: unknown, pin: OllamaPin): OllamaMatch {
-  if (!record(pin) || !validName(pin.name) || !digest(pin.digest)) return { status: 'invalid_pin' };
+  const problem = pinProblem(pin);
+  if (problem) return { status: problem };
   if (!record(payload) || 'error' in payload || !Array.isArray(payload.models) || payload.models.length > 4096)
     return { status: 'invalid_catalog' };
 
@@ -35,7 +41,7 @@ export function matchOllamaPin(payload: unknown, pin: OllamaPin): OllamaMatch {
     candidate = row;
   }
   if (!candidate) return { status: 'missing' };
-  if ('remote_host' in candidate || 'remote_model' in candidate || /(?:^|[/:._-])cloud(?:$|[/:._-])/i.test(pin.name))
+  if ('remote_host' in candidate || 'remote_model' in candidate)
     return { status: 'remote' };
   const { size, digest: observed } = candidate;
   if (!digest(observed) || typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0)
