@@ -76,6 +76,91 @@ async function act(p, name) {
   return revision;
 }
 
+async function reviewFiles(f, revoke) {
+  const control = await launch(f, f.capabilities);
+  const { page, commands, server } = control;
+  const dialog = page.getByRole('dialog');
+  const group = dialog.getByRole('group', { name: 'ファイル別の変更', exact: true });
+  const before = f.metrics();
+  const snapshot = f.display.read(f.scope);
+  const select = async title => {
+    await page.locator('.work-description').filter({ has: page.getByText(title, { exact: true }) }).click();
+    await dialog.locator('.review-brief').waitFor();
+  };
+  const close = async () => {
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'detached' });
+  };
+  try {
+    await page.getByRole('navigation').getByRole('button', { name: /^レビュー(?: |$)/ }).click();
+    await page.getByRole('heading', { name: 'レビュー', level: 1, exact: true }).waitFor();
+    if (revoke) {
+      await select(current);
+      await group.waitFor();
+      server.revoke();
+      await page.getByText(/認証が切れました/).waitFor();
+      assert.equal(await page.locator('[aria-label="ファイル別の変更"],.saved-diff').count(), 0);
+      assert.equal(commands.length, 0);
+      return;
+    }
+    for (const [title, name, index, verdict, approval] of [
+      [current, 'action.txt', 2, '合格（指定文言「保存」）', '承認待ち'],
+      ['リンクの文言', 'link.txt', 1, '失敗（指定文言「戻る」）', '未計測'],
+    ]) {
+      await select(title);
+      await group.waitFor();
+      const diff = previewDiffs[index];
+      assert.deepEqual(await group.locator('code:visible').allTextContents(),
+        [name, ...diff.body.split('\n').slice(4, 6).map(line => line.slice(1))]);
+      const text = await group.innerText();
+      assert.ok(text.includes('copy-check · ' + verdict));
+      assert.ok(text.includes('この差分の承認 · ' + approval));
+      assert.equal(await group.locator('a, img, input, button').count(), 0);
+      const summary = group.locator('summary');
+      await summary.focus();
+      await summary.press('Enter');
+      await group.locator('details[open]').waitFor();
+      const observed = await page.locator('[data-observed-at]').getAttribute('data-observed-at');
+      await page.waitForFunction(at => Number(document.querySelector('[data-observed-at]').dataset.observedAt) > Number(at), observed);
+      assert.ok(await summary.evaluate(el => el === document.activeElement));
+      assert.deepEqual(await group.locator('details[open]').evaluate(el =>
+        Array.from(el.querySelectorAll('code'), code => code.textContent)), [diff.base, diff.head, diff.digest]);
+      if (index === 2) {
+        for (const width of [1440, 320]) {
+          await page.setViewportSize({ width, height: width === 320 ? 640 : 900 });
+          await group.scrollIntoViewIfNeeded();
+          await capture(page, 'review-file-' + width);
+          assert.ok(await group.evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
+      }
+      assert.equal(await dialog.locator('.saved-diff').textContent(), diff.body);
+      assert.ok(await dialog.locator('.saved-diff').isHidden());
+      if (index === 2) {
+        assert.equal(await dialog.getByRole('checkbox').isChecked(), false);
+        assert.ok(await button(dialog, 'この差分を承認').isDisabled());
+      } else assert.equal(await dialog.getByRole('checkbox').count(), 0);
+      await close();
+    }
+    await select('見出しの修正');
+    await dialog.locator('.review-brief[data-status=not_generated]').waitFor();
+    assert.equal(await group.count(), 0);
+    await close();
+    await select(current);
+    await group.waitFor();
+    const target = snapshot.reviews.find(r => r.diff?.digest === previewDiffs[2].digest);
+    await page.clock.setFixedTime(new Date(target.independent.validUntil));
+    await close();
+    await select(current);
+    await dialog.locator('.review-brief[data-status=stale]').waitFor();
+    assert.equal(await group.count(), 0);
+    assert.equal(await dialog.getByRole('checkbox').count(), 0);
+    assert.equal(commands.length, 0);
+    assert.deepEqual(f.metrics(), before);
+    assert.equal(f.display.read(f.scope).cursor, snapshot.cursor);
+  } finally { await control.close(); }
+}
+
 async function main(f) {
   const control = await launch(f, f.capabilities);
   const { page, context, commands, server } = control;
@@ -180,6 +265,8 @@ async function main(f) {
 try {
   const f = await controlScenario(Date.now, {}, { workbench: true });
   try {
+    await reviewFiles(f, true);
+    await reviewFiles(f, false);
     await main(f);
     for (const capabilities of [undefined, ['pause']]) {
       const limited = await launch(f, capabilities);
