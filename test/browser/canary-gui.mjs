@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
+import { canarySlots } from '../../src/v2/runtime-status/canary-catalog.ts';
 import { actionPath } from '../../src/v2/runtime-status/actions-contract.ts';
 import { statusPaths } from '../../src/v2/runtime-status/contract.ts';
 import { openStatusServer } from '../../src/v2/runtime-status/server.ts';
@@ -11,8 +12,35 @@ import { canaryScenario } from '../fixtures/runtime-canary.ts';
 
 const output = process.env.RUNTIME_GUI_SCREENSHOTS;
 if (output) await mkdir(output, { recursive: true });
-const fixture = await canaryScenario();
-const server = await openStatusServer({ ...fixture, intervalMs: 350, webRoot: 'dist/runtime' });
+const faults = { holdProof: true, loseDraftResponse: true };
+const fixture = await canaryScenario(Date.now, faults);
+// Delay only the HTTP acknowledgement. The original operator grant, command
+// validation and synthetic scheduler still handle every mutation.
+let interrupt;
+const actions = {
+  menu: grant => fixture.actions.menu(grant),
+  async execute(grant, command) {
+    const pause = interrupt;
+    if (pause) {
+      const option = fixture.actions.menu(grant)?.actions.find(o => o.id === command.optionId);
+      if (pause.claimed || command.cursor !== pause.cursor || command.optionId !== pause.optionId
+        || option?.kind !== 'launch_issue' || !option.available || option.taskId !== pause.target.task
+        || option.issueId !== pause.target.issue || option.projectId !== pause.target.id) {
+        problems.add('unexpected command during launch');
+        pause.committed.resolve({ status: 'rejected' });
+        return { status: 'rejected', reason: 'stale', cursor: null };
+      }
+      pause.claimed = true;
+    }
+    const result = await fixture.actions.execute(grant, command);
+    if (pause) {
+      pause.committed.resolve(result);
+      await pause.resume.promise;
+    }
+    return result;
+  },
+};
+const server = await openStatusServer({ ...fixture, actions, intervalMs: 350, webRoot: 'dist/runtime' });
 const problems = new Set(), requests = new Set();
 const current = () => fixture.display.read(fixture.scope);
 let browser, dropNextStream = false, dropped = 0, streams = 0;
@@ -82,6 +110,69 @@ try {
     await send(candidate, 'Issueを取得');
     await navigate('Issue');
   }
+  async function interruptLaunch() {
+    const sent = requests.size;
+    const target = canarySlots.find(slot => slot.ordinal === 2);
+    const before = current();
+    const task = () => current().tasks.find(t => t.id === target.task
+      && t.projectId === target.id && t.issueId === target.issue);
+    assert.equal(task().attempt, null);
+    assert.deepEqual(fixture.metrics().processes, []);
+    const menu = fixture.actions.menu({ ...fixture.scope, capabilities: fixture.capabilities, authorized: () => true });
+    assert.equal(menu.cursor, before.cursor);
+    const launches = menu.actions.filter(o => o.kind === 'launch_issue' && o.available
+      && o.projectId === target.id && o.issueId === target.issue && o.taskId === target.task);
+    assert.equal(launches.length, 1);
+    const pause = { target, cursor: menu.cursor, optionId: launches[0].id, claimed: false,
+      committed: Promise.withResolvers(), resume: Promise.withResolvers() };
+    function checkWorker(id) {
+      assert.deepEqual(fixture.metrics().processes, [{ repositoryId: target.repositoryId, attempt: id,
+        stopped: true, calls: ['app-server:observe', 'app-server:execute'] }]);
+      assert.deepEqual(current().tasks.filter(t => t.attempt).map(t => t.id), [target.task]);
+    }
+    interrupt = pause;
+    let timer, attempt, cursor;
+    try {
+      await button(dialog, 'この設定で合成実行').click();
+      const result = await Promise.race([
+        pause.committed.promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(Error('Launch did not settle')), 15000); }),
+      ]);
+      assert.equal(result.status, 'held');
+      assert.equal(result.reason, 'reconciling');
+      cursor = result.cursor;
+      assert.equal(current().cursor, cursor);
+      assert.notEqual(cursor, before.cursor);
+      attempt = task().attempt;
+      checkWorker(attempt.id);
+      assert.equal(attempt.reservation, 'reconciling');
+      assert.equal(attempt.gateConfirmed, false);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+    } finally {
+      clearTimeout(timer);
+      interrupt = undefined;
+      pause.resume.resolve();
+    }
+    await ready();
+    await button(panel, '終了状態を再照合').waitFor();
+    assert.equal(requests.size, sent + 1);
+    assert.equal(current().cursor, cursor);
+    assert.deepEqual(task().attempt, attempt);
+    assert.equal(current().reviews.length, 0);
+    checkWorker(attempt.id);
+    for (const name of ['この設定で合成実行', 'この差分を検証', 'この差分を承認']) {
+      assert.equal(await button(page, name).count(), 0);
+    }
+    faults.holdProof = false;
+    await send(panel, '終了状態を再照合');
+    const settled = task().attempt;
+    assert.equal(settled.id, attempt.id);
+    assert.equal(settled.gateConfirmed, true);
+    assert.equal(settled.reservation, 'released');
+    assert.equal(settled.pendingReports, 0);
+    assert.equal(current().reviews.find(r => r.taskId === target.task).verification, 'unmeasured');
+    checkWorker(attempt.id);
+  }
   async function run(title) {
     const item = row(title).filter({ has: page.locator('strong').filter({ hasText: new RegExp('^' + (title === '次のIssue' ? '次のIssue：保存ボタンの文言' : title) + '$') }) });
     await send(item, '待機列に追加');
@@ -90,13 +181,15 @@ try {
     if (title === '見出しの修正') {
       await send(dialog, '高');
       await capture('canary-02-route');
+      await interruptLaunch();
+    } else {
+      await send(dialog, 'この設定で合成実行');
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      await navigate('ダッシュボード');
+      const decision = page.locator('.decision-open').filter({ hasText: title });
+      if ((await decision.getAttribute('aria-pressed') ?? await decision.getAttribute('aria-expanded')) !== 'true') await decision.click();
     }
-    await send(dialog, 'この設定で合成実行');
-    await page.keyboard.press('Escape');
-    await dialog.waitFor({ state: 'hidden' });
-    await navigate('ダッシュボード');
-    const decision = page.locator('.decision-open').filter({ hasText: title });
-    if ((await decision.getAttribute('aria-pressed') ?? await decision.getAttribute('aria-expanded')) !== 'true') await decision.click();
     await send(panel, 'この差分を検証');
   }
   async function accept(title) {
@@ -125,7 +218,22 @@ try {
     await send(panel, '合成Draft PRを作成', 'publication_unknown');
     assert.equal(fixture.metrics().drafts, before + 1);
     assert.equal(current().reviews.filter(r => r.draftPrId).length, before);
-    if (title === '見出しの修正') await capture('canary-04-response-loss');
+    if (title === '見出しの修正') {
+      await capture('canary-04-response-loss');
+      const cursor = current().cursor, sent = requests.size, pushes = fixture.metrics().pushes;
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await ready();
+      await button(panel, '合成Draft PRの結果を照合').waitFor();
+      assert.equal(await button(panel, '合成Draft PRを作成').count(), 0);
+      await navigate('Issue');
+      await row('次のIssue').first().waitFor();
+      assert.equal(await button(row('次のIssue'), '待機列に追加').count(), 0);
+      await navigate('ダッシュボード');
+      assert.equal(requests.size, sent);
+      assert.equal(current().cursor, cursor);
+      assert.equal(fixture.metrics().pushes, pushes);
+      assert.equal(fixture.metrics().drafts, before + 1);
+    }
     await send(panel, '合成Draft PRの結果を照合');
     assert.equal(fixture.metrics().drafts, before + 1);
     assert.equal(current().reviews.filter(r => r.draftPrId).length, before + 1);
@@ -184,6 +292,7 @@ try {
   }
   await capture('canary-08-wait');
   assert.equal(current().tasks.length, 7);
+  assert.equal(requests.size, 38, 'two reloads must not add commands');
   assert.deepEqual([...problems], []);
   console.log('Canary: 6 repositories / 5 attempts / 2 reconciled fake Drafts / 1 rejected diff / 1 dropped SSE / 2 blocked / ' + requests.size + ' explicit commands');
 } finally {

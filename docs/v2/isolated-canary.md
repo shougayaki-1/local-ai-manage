@@ -48,10 +48,14 @@ npm run preview:canary
 ## 確認範囲と再現方法
 
 ```sh
-node --test --test-concurrency=1 test/v2-canary.test.ts test/v2-scheduler.test.ts
+node --test --test-concurrency=1 test/v2-canary.test.ts test/v2-scheduler.test.ts test/v2-cutover-rehearsal.test.ts
 npm run build:runtime
 npm run test:canary-gui
 ```
+
+起動の記録が確定して応答が届く前と、合成 Draft の応答を失った後に画面を再読み込みします。終了証明が届くまで同じ試行と予約を保持し、再照合だけで続行します。再読み込みを含めて38回の明示操作となり、確認欄や送信要求を引き継ぎません。
+
+移管試験は独立した一時台帳とバックアップを使います。一方の移管直後に応答を失い、別のリポジトリで旧プロセスの証拠が不足する状況を作ります。切り戻しには新しい承認を要求します。復元試験は保留中と終了済みの予約を区別し、保守停止、使用済みの枠、古いバックアップの拒否を確かめます。実運用中のプロセスと保存領域には接続しません。
 
 ブラウザ試験はPlaywrightのChromiumを使用します。既存の実行ファイルは `RUNTIME_GUI_CHROMIUM`、画面保存先は `RUNTIME_GUI_SCREENSHOTS` で任意指定できます。デスクトップとスマートフォン幅の合成操作者が6repo、7件の待機列、5試行、Draft照合2件、誤字による修正依頼、SSE接続失敗と再接続、利用枠待ち・認証失効を確認します。これは実機や人間の承認試験ではありません。
 
