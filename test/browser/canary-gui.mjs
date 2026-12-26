@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
+import { canarySlots } from '../../src/v2/runtime-status/canary-catalog.ts';
 import { actionPath } from '../../src/v2/runtime-status/actions-contract.ts';
 import { statusPaths } from '../../src/v2/runtime-status/contract.ts';
 import { openStatusServer } from '../../src/v2/runtime-status/server.ts';
@@ -20,7 +21,17 @@ const actions = {
   menu: grant => fixture.actions.menu(grant),
   async execute(grant, command) {
     const pause = interrupt;
-    interrupt = undefined;
+    if (pause) {
+      const option = fixture.actions.menu(grant)?.actions.find(o => o.id === command.optionId);
+      if (pause.claimed || command.cursor !== pause.cursor || command.optionId !== pause.optionId
+        || option?.kind !== 'launch_issue' || !option.available || option.taskId !== pause.target.task
+        || option.issueId !== pause.target.issue || option.projectId !== pause.target.id) {
+        problems.add('unexpected command during launch');
+        pause.committed.resolve({ status: 'rejected' });
+        return { status: 'rejected', reason: 'stale', cursor: null };
+      }
+      pause.claimed = true;
+    }
     const result = await fixture.actions.execute(grant, command);
     if (pause) {
       pause.committed.resolve(result);
@@ -101,7 +112,24 @@ try {
   }
   async function interruptLaunch() {
     const sent = requests.size;
-    const pause = { committed: Promise.withResolvers(), resume: Promise.withResolvers() };
+    const target = canarySlots.find(slot => slot.ordinal === 2);
+    const before = current();
+    const task = () => current().tasks.find(t => t.id === target.task
+      && t.projectId === target.id && t.issueId === target.issue);
+    assert.equal(task().attempt, null);
+    assert.deepEqual(fixture.metrics().processes, []);
+    const menu = fixture.actions.menu({ ...fixture.scope, capabilities: fixture.capabilities, authorized: () => true });
+    assert.equal(menu.cursor, before.cursor);
+    const launches = menu.actions.filter(o => o.kind === 'launch_issue' && o.available
+      && o.projectId === target.id && o.issueId === target.issue && o.taskId === target.task);
+    assert.equal(launches.length, 1);
+    const pause = { target, cursor: menu.cursor, optionId: launches[0].id, claimed: false,
+      committed: Promise.withResolvers(), resume: Promise.withResolvers() };
+    function checkWorker(id) {
+      assert.deepEqual(fixture.metrics().processes, [{ repositoryId: target.repositoryId, attempt: id,
+        stopped: true, calls: ['app-server:observe', 'app-server:execute'] }]);
+      assert.deepEqual(current().tasks.filter(t => t.attempt).map(t => t.id), [target.task]);
+    }
     interrupt = pause;
     let timer, attempt, cursor;
     try {
@@ -113,7 +141,10 @@ try {
       assert.equal(result.status, 'held');
       assert.equal(result.reason, 'reconciling');
       cursor = result.cursor;
-      attempt = current().tasks[0].attempt;
+      assert.equal(current().cursor, cursor);
+      assert.notEqual(cursor, before.cursor);
+      attempt = task().attempt;
+      checkWorker(attempt.id);
       assert.equal(attempt.reservation, 'reconciling');
       assert.equal(attempt.gateConfirmed, false);
       await page.reload({ waitUntil: 'domcontentloaded' });
@@ -126,21 +157,21 @@ try {
     await button(panel, '終了状態を再照合').waitFor();
     assert.equal(requests.size, sent + 1);
     assert.equal(current().cursor, cursor);
-    assert.deepEqual(current().tasks[0].attempt, attempt);
+    assert.deepEqual(task().attempt, attempt);
     assert.equal(current().reviews.length, 0);
-    assert.equal(fixture.metrics().processes.length, 1);
+    checkWorker(attempt.id);
     for (const name of ['この設定で合成実行', 'この差分を検証', 'この差分を承認']) {
       assert.equal(await button(page, name).count(), 0);
     }
     faults.holdProof = false;
     await send(panel, '終了状態を再照合');
-    const settled = current().tasks[0].attempt;
+    const settled = task().attempt;
     assert.equal(settled.id, attempt.id);
     assert.equal(settled.gateConfirmed, true);
     assert.equal(settled.reservation, 'released');
     assert.equal(settled.pendingReports, 0);
-    assert.equal(current().reviews[0].verification, 'unmeasured');
-    assert.equal(fixture.metrics().processes.length, 1);
+    assert.equal(current().reviews.find(r => r.taskId === target.task).verification, 'unmeasured');
+    checkWorker(attempt.id);
   }
   async function run(title) {
     const item = row(title).filter({ has: page.locator('strong').filter({ hasText: new RegExp('^' + (title === '次のIssue' ? '次のIssue：保存ボタンの文言' : title) + '$') }) });
@@ -261,6 +292,7 @@ try {
   }
   await capture('canary-08-wait');
   assert.equal(current().tasks.length, 7);
+  assert.equal(requests.size, 38, 'two reloads must not add commands');
   assert.deepEqual([...problems], []);
   console.log('Canary: 6 repositories / 5 attempts / 2 reconciled fake Drafts / 1 rejected diff / 1 dropped SSE / 2 blocked / ' + requests.size + ' explicit commands');
 } finally {
