@@ -60,3 +60,19 @@ test('truncation, invalid terminal frames and tool calls cannot count as complet
     { message: { ...message, role: 'user' } }, { message: { ...message, tool_calls: [{}] } }, { message: null },
   ]) assert.deepEqual(await run({ ...reply, ...patch }), unknown);
 });
+
+test('explicit runner expiry requires a trusted clock and a fresh observation before exchange', async () => {
+  const timed = { ...fixture, runners: { models: [
+    { ...row, context_length: 24, expires_at: '1970-01-01T00:00:00.110Z' },
+  ] } };
+  let calls = 0;
+  const port: SyntheticChatPort = async () => {
+    calls++;
+    return { kind: 'response', status: 200, body: reply };
+  };
+  for (const clock of [undefined, { now: () => 110 }, { now: () => NaN }, { now() { throw Error('private'); } }])
+    assert.equal((await rehearseLocalInference(timed, port, clock)).status, 'unverified');
+  assert.equal(calls, 0);
+  assert.equal((await rehearseLocalInference(timed, port, { now: () => 109 })).status, 'completed');
+  assert.equal(calls, 1);
+});

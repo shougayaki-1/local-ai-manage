@@ -1,7 +1,9 @@
+import { isTimestamp } from '../authority.ts';
+import type { Clock } from '../ports.ts';
 import type { AgentSignal } from '../observations.ts';
 import { matchOllamaPin, type OllamaPin } from './catalog.ts';
 import { checkLocalContext } from './context.ts';
-import { runnerContext } from './runner.ts';
+import { runnerWindow } from './runner.ts';
 
 // In-memory protocol rehearsal only. No host, live transport, user prompt or
 // AgentAdapter.start. Observation is never a substitute for Supervisor admission.
@@ -42,10 +44,18 @@ function failure(kind?: 'network_error' | 'machine_overloaded'): Rehearsal {
   return { status: 'failed', signals: kind ? [{ kind, evidence: 'structured' }] : [] };
 }
 
-export async function rehearseLocalInference(fixture: Fixture, exchange: SyntheticChatPort): Promise<Rehearsal> {
+export async function rehearseLocalInference(fixture: Fixture, exchange: SyntheticChatPort, clock?: Clock): Promise<Rehearsal> {
   const installed = matchOllamaPin(fixture.catalog, fixture.pin);
   if (installed.status !== 'matched') return { status: 'unverified' };
-  const limit = runnerContext(fixture.runners, installed.model);
+  const runner = runnerWindow(fixture.runners, installed.model);
+  if (!runner) return { status: 'unverified' };
+  const { limit, expiresAt } = runner;
+  if (expiresAt !== null) {
+    try {
+      const now = clock?.now();
+      if (now === undefined || !isTimestamp(now) || now >= expiresAt) return { status: 'unverified' };
+    } catch { return { status: 'unverified' }; }
+  }
   const { renderedTokens, outputTokens } = fixture;
   const budget = checkLocalContext(limit, renderedTokens, outputTokens);
   if (budget.status === 'unknown') return { status: 'unverified' };

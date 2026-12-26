@@ -116,12 +116,18 @@ test('Scheduler refuses revoked or exhausted observations and owns the sole loca
   }, f.clock);
   for (const entry of entries) projects.register(entry.project);
   let observed = snapshot;
+  let time = 90;
+  function refresh(patch: Partial<LocalSnapshot> = {}) {
+    time++;
+    observed = Object.fromEntries(Object.entries({ ...snapshot, ...patch }).map(([key, value]) =>
+      [key, { ...value, observedAt: time }])) as LocalSnapshot;
+  }
   let revokeAfterRead = false;
   const services: Services = { ...f.services, projects, accounts: { forDispatch() { throw Error('no remote account'); } },
     runtime: bindLocalRuntime(target, request => {
       const current = entries.find(e => e.project.id === request.scope.projectId);
       const result = current ? { runtime: current.runtime, snapshot: observed } : null;
-      if (revokeAfterRead) observed = { ...snapshot, cloudDisabled: sample(false) };
+      if (revokeAfterRead) refresh({ cloudDisabled: sample(false) });
       return result;
     }, f.clock) };
   const path = f.path + '.local';
@@ -131,22 +137,22 @@ test('Scheduler refuses revoked or exhausted observations and owns the sole loca
     for (const e of entries) await scheduler.control(e.repo, 'resume', audit);
     await scheduler.setPaused(false, audit);
     for (const load of [{ status: 'unknown', availableSlots: null }, { status: 'overloaded', availableSlots: 0 }] as const) {
-      observed = { ...snapshot, capacity: sample(load) };
+      refresh({ capacity: sample(load) });
       const machine = services.runtime(a.spec)?.local?.machine;
       assert.equal(machine?.localInferenceSlots, 0);
       assert.equal(machine?.status, load.status === 'unknown' ? 'unknown' : 'unavailable');
       assert.deepEqual(await scheduler.dispatch(a, audit), { kind: 'hold', reason: 'machine_capacity' });
     }
-    observed = { ...snapshot, cloudDisabled: sample(false) };
+    refresh({ cloudDisabled: sample(false) });
     assert.equal((await scheduler.dispatch(a, audit)).kind, 'hold');
-    observed = { ...snapshot, runners: { ...snapshot.runners, validUntil: 100 } };
+    refresh({ runners: { ...snapshot.runners, validUntil: 100 } });
     assert.equal((await scheduler.dispatch(a, audit)).kind, 'hold');
-    observed = snapshot;
+    refresh();
     revokeAfterRead = true;
     assert.equal((await scheduler.dispatch(a, audit)).kind, 'hold');
     revokeAfterRead = false;
     assert.equal(f.controls.spawn, 0);
-    observed = snapshot;
+    refresh();
     for (const ticket of [a, b]) {
       const run = await scheduler.dispatch(ticket, audit);
       assert.equal(run.kind, 'committed', JSON.stringify(run));
@@ -158,4 +164,47 @@ test('Scheduler refuses revoked or exhausted observations and owns the sole loca
     assert.equal(f.controls.activate, 2);
     assert.deepEqual(query(path, 'SELECT * FROM holds'), []);
   } finally { scheduler.close(); }
+});
+
+test('the selected runner expiry shortens but cannot extend controller freshness', () => {
+  const other = { ...row, model: 'other:2', name: 'other:2', expires_at: '1970-01-01T00:00:00Z' };
+  const withExpiry = (expires_at: unknown) => ({ ...snapshot, runners: sample({
+    models: [other, { ...row, context_length: 8192, expires_at }],
+  }) });
+  const short = withExpiry('1970-01-01T01:00:00.110999999+01:00');
+  assert.equal(project(short)?.validUntil, 110);
+  assert.equal(project(short, 110), null);
+  assert.equal(project(withExpiry('2026-12-20T10:00:00Z'))?.validUntil, 125);
+  for (const value of [null, 111, '', '2026-02-29T00:00:00Z', '2026-12-20T10:00:00',
+    '1970-01-01T00:00:00.100Z']) assert.equal(project(withExpiry(value)), null);
+});
+
+test('a newer overloaded reading fences an older positive even if another probe is fresher', () => {
+  let incoming: LocalSnapshot = { ...snapshot, capacity: {
+    ...snapshot.capacity, observedAt: 98, value: { status: 'overloaded', availableSlots: 0 },
+  } };
+  const rt = bindLocalRuntime(target, () => ({ runtime: base, snapshot: incoming }), { now: () => 100 });
+  const request = { ...spec, route };
+  assert.equal(rt(request)?.local?.machine.status, 'unavailable');
+  incoming = { ...snapshot, tags: { ...snapshot.tags, observedAt: 99 } };
+  assert.equal(rt(request), null);
+  incoming = { ...incoming, capacity: { ...snapshot.capacity, observedAt: 100 } };
+  assert.equal(rt(request)?.local?.machine.status, 'available');
+});
+
+test('a contradictory observation is held until a strictly newer sample, including across clock regression', () => {
+  let now = 100, incoming = snapshot;
+  const rt = bindLocalRuntime(target, () => ({ runtime: base, snapshot: incoming }), { now: () => now });
+  const request = { ...spec, route };
+  assert.ok(rt(request));
+  incoming = { ...snapshot, capacity: { ...snapshot.capacity, value: { availableSlots: 2, status: 'available' } } };
+  assert.ok(rt(request));
+  now = 98;
+  incoming = { ...snapshot, cloudDisabled: { ...snapshot.cloudDisabled, value: false } };
+  assert.equal(rt(request), null);
+  now = 100;
+  incoming = snapshot;
+  assert.equal(rt(request), null);
+  incoming = { ...snapshot, cloudDisabled: { ...snapshot.cloudDisabled, observedAt: 92 } };
+  assert.ok(rt(request));
 });
