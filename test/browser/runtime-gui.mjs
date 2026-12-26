@@ -114,6 +114,12 @@ try {
   await open('セッション', 1440);
   const sessions = page.getByRole('region', { name: 'セッション一覧' }).getByRole('button');
   assert.ok(await sessions.count() >= 2);
+  const sessionSearch = page.getByRole('searchbox', { name: 'セッションを検索' });
+  const total = await sessions.count();
+  await sessionSearch.fill('存在しないセッション');
+  assert.equal(await sessions.count(), 0);
+  await sessionSearch.clear();
+  assert.equal(await sessions.count(), total);
   await sessions.first().click();
   await page.getByRole('dialog').getByText('Attempt ID', { exact: true }).waitFor();
   await page.getByRole('dialog').getByText('Session ID', { exact: true }).waitFor();
