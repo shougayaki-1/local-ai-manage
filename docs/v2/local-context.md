@@ -14,3 +14,11 @@ node scripts/v2-local-context.mjs "$MODEL_TAG" "$MODEL_DIGEST" 4096 1024
 - unavailable は接続・HTTP エラーです。一覧取得の失敗から契約枠や推論キューの状態は推定しません。
 
 fits 以外は非ゼロ終了です。結果は観測時点の目安です。マシン資源の予約や実行許可には使えません。
+
+## モデル照合で停止した場合
+
+- invalid_pin はタグ付きの名前または小文字の16進数64桁の digest が不正です。
+- remote は cloud 指定またはリモートモデルの情報を検出したため対象外です。
+- missing は /api/tags に指定名がありません。自動取得は行いません。
+- digest_mismatch は /api/tags の digest が指定値と異なります。導入済みモデルと許可内容を確認してください。導入済みの照合後に /api/ps で異なる digest を検出した場合は unknown です。
+- invalid_catalog は一覧の形式やサイズが不正、または導入済みモデルの候補を一意に特定できない状態です。
