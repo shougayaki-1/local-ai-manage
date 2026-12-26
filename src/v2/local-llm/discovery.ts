@@ -2,7 +2,7 @@ import { get, type IncomingMessage } from 'node:http';
 import { matchOllamaPin, type OllamaMatch, type OllamaPin } from './catalog.ts';
 
 // Observation only. No redirects, remote endpoints, inference or model installation.
-export async function discoverOllamaModel(pin: OllamaPin, port = 11434): Promise<OllamaMatch | { status: 'unavailable' }> {
+export async function discoverOllamaModel(pin: OllamaPin, port = 11434): Promise<OllamaMatch | { status: 'unavailable' | 'machine_overloaded' }> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return { status: 'unavailable' };
   const approved = { name: pin?.name, digest: pin?.digest };
   let response: IncomingMessage | undefined;
@@ -11,6 +11,7 @@ export async function discoverOllamaModel(pin: OllamaPin, port = 11434): Promise
       get({ hostname: '127.0.0.1', port, path: '/api/tags', agent: false,
         signal: AbortSignal.timeout(3000) }, resolve).on('error', reject);
     });
+    if (response.statusCode === 503) return { status: 'machine_overloaded' };
     if (response.statusCode !== 200) return { status: 'unavailable' };
     const chunks: Buffer[] = [];
     let length = 0;

@@ -14,6 +14,8 @@ test('loopback discovery only reads tags and never follows redirects or pulls mi
       case 2: return res.end('{"models":[]}');
       case 3: return res.writeHead(302, { Location: '/api/pull' }).end();
       case 4: return res.end(' '.repeat(1024 * 1024) + '{"models":[]}');
+      case 5: return res.writeHead(503).end();
+      case 6: return res.writeHead(429).end('quota');
       default: return res.end('invalid private data');
     }
   });
@@ -22,8 +24,8 @@ test('loopback discovery only reads tags and never follows redirects or pulls mi
   await once(server, 'listening');
   const address = server.address();
   assert.ok(address && typeof address === 'object');
-  for (const status of ['matched', 'missing', 'unavailable', 'invalid_catalog', 'invalid_catalog']) {
+  for (const status of ['matched', 'missing', 'unavailable', 'invalid_catalog', 'machine_overloaded', 'unavailable', 'invalid_catalog']) {
     assert.equal((await discoverOllamaModel(pin, address.port)).status, status);
   }
-  assert.deepEqual(calls, Array(5).fill('GET /api/tags'));
+  assert.deepEqual(calls, Array(7).fill('GET /api/tags'));
 });
