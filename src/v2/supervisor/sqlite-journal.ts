@@ -1,4 +1,4 @@
-import { participate, SchedulerDatabase } from '../sqlite/database.ts';
+import { participate, SchedulerDatabase, validDeliveryId } from '../sqlite/database.ts';
 import { schema } from './schema.ts';
 import { closeSync, lstatSync, openSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -10,6 +10,12 @@ import type { Delivery, RecordState, SupervisorJournal } from './ports.ts';
 
 function definition(db: DatabaseSync) {
   return db.prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all();
+}
+
+// Match Inbox IDs exactly. Reject lossy UTF-8 conversion before any SQLite
+// lookup, including ACKs that would otherwise match a different delivery.
+function checkDeliveryId(id: unknown) {
+  if (!validDeliveryId(id)) throw new Error('journal_id');
 }
 
 function encode(value: unknown) {
@@ -100,6 +106,7 @@ export class SQLiteSupervisorJournal implements SupervisorJournal {
         }
       }
       for (const row of db.prepare('SELECT id,payload FROM deliveries').iterate()) {
+        checkDeliveryId(row.id);
         if (JSON.parse(String(row.payload)).id !== row.id) throw new Error('journal_id');
       }
     } finally { db.exec('ROLLBACK'); }
@@ -175,7 +182,7 @@ export class SQLiteSupervisorJournal implements SupervisorJournal {
         },
         append(item) {
           guard();
-          if (!item.id) throw new Error('journal_id');
+          checkDeliveryId(item.id);
           const payload = encode(item);
           const old = db.prepare('SELECT attempt,payload FROM deliveries WHERE id=?').get(item.id);
           if (old) {
@@ -190,6 +197,7 @@ export class SQLiteSupervisorJournal implements SupervisorJournal {
         },
         acknowledge(id) {
           guard();
+          checkDeliveryId(id);
           if (!db.prepare('UPDATE deliveries SET ack=1 WHERE attempt=? AND id=?').run(intent.attemptId, id).changes) {
             throw new Error('journal_id');
           }

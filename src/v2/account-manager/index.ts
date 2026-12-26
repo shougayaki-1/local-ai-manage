@@ -268,12 +268,20 @@ export class AccountManager {
     const state = this.#lookup(route, agent);
     const { profile, registration } = state;
     check(login !== state.connected);
-    const probe: ProfileProbe = { requestId: randomUUID(), requestedAt: this.#now(),
-      route: structuredClone(route), agent: structuredClone(agent),
-      credentialRef: profile.credentialRef, method: registration.method };
+    // Even preparing a probe can fail (e.g. clock rollback). Never reuse prior evidence.
+    this.#set(state, 'unknown');
     const current = () => this.#states.get(profile.id) === state && !state.retired;
     state.busy = true;
-    this.#set(state, 'unknown'); // Never fall back to the old sample on failure or while awaiting I/O.
+    let probe: ProfileProbe;
+    try {
+      probe = { requestId: randomUUID(), route: structuredClone(route), agent: structuredClone(agent),
+        credentialRef: profile.credentialRef, method: registration.method, requestedAt: this.#now() };
+      // The injected clock can re-enter, replace or retire this profile.
+      check(current());
+    } catch {
+      state.busy = false;
+      throw new Error('account_binding');
+    }
     try {
       if (login) await this.#backend.login(structuredClone(probe));
       check(current());

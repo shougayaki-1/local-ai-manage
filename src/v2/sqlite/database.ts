@@ -10,6 +10,12 @@ import { closeSync, lstatSync, openSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { RepositoryAdmission } from '../execution-ownership/gate.ts';
 
+// SQLite binds JS strings as UTF-8. Reject IDs that could alias a literal
+// replacement character or be truncated when read by the other ledger.
+export function validDeliveryId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && !id.includes('\0') && !/\p{Surrogate}/u.test(id);
+}
+
 const migration1 = `
 CREATE TABLE changes(id INTEGER PRIMARY KEY, payload TEXT NOT NULL) STRICT;
 CREATE TABLE tasks(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, head INTEGER NOT NULL REFERENCES changes) STRICT;
