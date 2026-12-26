@@ -138,7 +138,16 @@ try {
       assert.ok(await row.evaluate(node => node === document.activeElement), 'Escape restores keyboard focus');
       await open('ダッシュボード', width);
       await page.getByRole('region', { name: '利用枠', exact: true }).getByRole('button').first().click();
-      await dialog.getByText('Pool ID', { exact: true }).waitFor();
+      const poolLabel = dialog.getByText('Pool ID', { exact: true });
+      await poolLabel.waitFor();
+      const poolId = await poolLabel.evaluate(node => node.nextElementSibling.textContent);
+      const accounts = dialog.getByRole('region', { name: '関連するアカウント' });
+      await accounts.getByRole('button').first().click();
+      await dialog.getByText('Account ID', { exact: true }).waitFor();
+      const pools = dialog.getByRole('region', { name: '関連する利用枠' });
+      await pools.getByRole('button').filter({ hasText: poolId.slice(-8) }).click();
+      await poolLabel.waitFor();
+      assert.equal(await poolLabel.evaluate(node => node.nextElementSibling.textContent), poolId);
       await dialog.getByRole('button', { name: '閉じる', exact: true }).click();
     }
     if (width === 390) {
