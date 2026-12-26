@@ -2,14 +2,15 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { openLoopback, token } from './loopback.ts';
 import { actionPath, reviewActions, type ActionKind, type ActionPort } from './actions-contract.ts';
 import { actionLane } from './action-http.ts';
-import { statusPaths, type RuntimeSnapshot } from './contract.ts';
+import { historyPaths, statusPaths, type RuntimeSnapshot } from './contract.ts';
 import { decodeSnapshot } from './decode.ts';
+import { decodeDetail, decodeDetailRequest, detailBytes, detailHeader, detailPath } from './detail-contract.ts';
 import type { Scope } from './projection.ts';
 import type { RuntimeStatus } from './store.ts';
 import { StatusStream } from './stream.ts';
 
 export type StatusOptions = {
-  display: Pick<RuntimeStatus, 'read' | 'publicStatus' | 'continuous'>;
+  display: Pick<RuntimeStatus, 'read' | 'publicStatus' | 'continuous'> & Partial<Pick<RuntimeStatus, 'detail'>>;
   scope: Scope;
   /** Both are opt-in and must come from the isolated synthetic controller. */
   actions?: ActionPort;
@@ -56,9 +57,40 @@ export async function openStatusServer(options: StatusOptions) {
     previous = frame;
     return frame;
   }
+  function summary() {
+    // Keep the canonical frame intact for other viewers and same-revision checks.
+    const frame = structuredClone(read());
+    for (const task of frame.tasks) if (task.attempt?.session) delete task.attempt.session.history;
+    return frame;
+  }
+  function detail(req: IncomingMessage, res: ServerResponse, authorized: () => boolean) {
+    if (!display.detail) return res.writeHead(404).end();
+    const raw = req.headers[detailHeader];
+    if (typeof raw !== 'string' || raw.length > 1024 || req.headersDistinct[detailHeader]?.length !== 1)
+      return res.writeHead(400).end();
+    let request;
+    try {
+      request = decodeDetailRequest(JSON.parse(raw));
+      if (JSON.stringify(request) !== raw) return res.writeHead(400).end();
+    } catch { return res.writeHead(400).end(); }
+    try {
+      const frame = read();
+      if (!authorized()) return res.writeHead(401).end();
+      if (request.cursor !== frame.cursor || !scope.projects.includes(request.projectId)
+        || !scope.accounts.includes(request.accountId)) return res.writeHead(409).end();
+      const record = display.detail(scope, structuredClone(request));
+      const body = JSON.stringify(decodeDetail(record, request, frame, !materials));
+      if (!authorized()) return res.writeHead(401).end();
+      if (Buffer.byteLength(body) > detailBytes) return res.writeHead(503).end();
+      return res.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
+    } catch {
+      // Stale selection, missing evidence and foreign bindings share one empty response.
+      return res.writeHead(authorized() ? 409 : 401).end();
+    }
+  }
   function subscribe(request: IncomingMessage, response: ServerResponse, authorized: () => boolean) {
     if (viewers.size >= 8) return response.writeHead(429).end();
-    const stream = new StatusStream({ sink: response, read, authorized,
+    const stream = new StatusStream({ sink: response, read: request.url === historyPaths.events ? read : summary, authorized,
       previousId: request.headers['last-event-id'] as string | undefined,
       continuous: (cursor, revision) => display.continuous(cursor, revision) });
     response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
@@ -87,9 +119,10 @@ export async function openStatusServer(options: StatusOptions) {
       viewers.clear();
     },
     read(req, res, authorized) {
-      if (req.url === statusPaths.events) return subscribe(req, res, authorized);
-      if (req.url !== statusPaths.snapshot) return res.writeHead(404).end();
-      const body = JSON.stringify(read());
+      if (req.url === detailPath) return detail(req, res, authorized);
+      if (req.url === statusPaths.events || req.url === historyPaths.events) return subscribe(req, res, authorized);
+      if (req.url !== statusPaths.snapshot && req.url !== historyPaths.snapshot) return res.writeHead(404).end();
+      const body = JSON.stringify(req.url === historyPaths.snapshot ? read() : summary());
       if (!authorized()) return res.writeHead(401).end();
       return res.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
     },

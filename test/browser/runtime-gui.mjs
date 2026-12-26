@@ -117,6 +117,41 @@ try {
   await sessions.first().click();
   await page.getByRole('dialog').getByText('Attempt ID', { exact: true }).waitFor();
   await page.getByRole('dialog').getByText('Session ID', { exact: true }).waitFor();
+  const history = page.getByRole('dialog').getByRole('region', { name: '今回の実行履歴' });
+  const kinds = history.getByRole('combobox', { name: '履歴の種類' });
+  await history.getByText('#1 セッション記録', { exact: true }).waitFor();
+  await history.scrollIntoViewIfNeeded();
+  await capture('session-history');
+  await kinds.selectOption('progress');
+  assert.equal(await history.getByRole('listitem').count(), 1);
+  await history.getByText('#2 進捗報告', { exact: true }).waitFor();
+  await kinds.selectOption('quota');
+  await history.getByText('表示範囲に該当する記録はありません。').waitFor();
+  await kinds.selectOption('');
+  assert.ok(await history.getByRole('listitem').count() >= 2);
+  const inspect = page.getByRole('button', { name: '実行記録の詳細を見る' });
+  const report = page.getByRole('region', { name: '実行記録の詳細' });
+  const selectReport = report.getByRole('combobox', { name: '詳細の種類' });
+  await inspect.click();
+  await report.getByText('進捗を記録しました。本文は省略しています。').waitFor();
+  await report.getByText(/会話本文.*検証ログは未取得/).waitFor();
+  await report.scrollIntoViewIfNeeded();
+  await capture('session-report');
+  assert.doesNotMatch(await report.innerText(), /private-session|messageRef|not-for-display|nativeId|diagnosticRef/);
+  await selectReport.selectOption('progress');
+  const reportRevision = await revision();
+  await page.waitForFunction(old => Number(document.querySelector('[data-revision]')?.dataset.revision) > old, reportRevision);
+  await report.getByText('2件中 1件を表示').waitFor();
+  assert.equal(await selectReport.inputValue(), 'progress');
+  await page.setViewportSize({ width: 320, height: 568 });
+  await report.scrollIntoViewIfNeeded();
+  assert.ok(await report.evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+  await capture('session-report-320');
+  await selectReport.selectOption('quota');
+  await report.getByText('表示範囲にこの種類の記録はありません。').waitFor();
+  await page.getByRole('button', { name: '実行履歴の概要に戻る' }).click();
+  await history.waitFor();
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   for (const width of [1440, 390, 844, 320, 1024]) {
@@ -167,7 +202,7 @@ try {
   // Interrupt one authenticated lookup, then resume the real loopback GET
   // and event stream. Never return replacement data from a test double.
   injectedStatus = 503;
-  await page.route('**/api/v2/snapshot', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
+  await page.route('**/api/v2/history/snapshot', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
   await page.getByRole('button', { name: '最新の状態を取得' }).click();
   await page.locator('[data-feed="offline"]').getByText(/最後に確認できた情報/).waitFor();
   const floor = await revision();
@@ -176,7 +211,7 @@ try {
   // A synthetic failed re-authorization must clear the current view, not
   // silently substitute the #38 fixture or redisplay the last privileged data.
   injectedStatus = 401;
-  await page.route('**/api/v2/snapshot', route => route.fulfill({ status: 401, body: '' }));
+  await page.route('**/api/v2/history/snapshot', route => route.fulfill({ status: 401, body: '' }));
   await page.getByRole('button', { name: '最新の状態を取得' }).click();
   await page.getByText(/認証が切れました/).waitFor();
   assert.equal(await page.locator('[data-revision]').count(), 0);

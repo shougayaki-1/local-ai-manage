@@ -7,6 +7,7 @@ import { chromium } from 'playwright';
 import { controlScenario } from '../fixtures/runtime-controls.ts';
 import { openStatusServer } from '../../src/v2/runtime-status/server.ts';
 import { previewDiffs } from '../../src/v2/runtime-status/actions-contract.ts';
+import { historyChecks } from './history-checks.mjs';
 
 const output = process.env.RUNTIME_GUI_SCREENSHOTS;
 if (output) await mkdir(output, { recursive: true });
@@ -202,5 +203,6 @@ try {
       await capture(page, 'review-unverified');
     } finally { await sample.close(); }
   } finally { await missing.close(); }
+  await historyChecks(launch);
   console.log('PASS: current synthetic explanations, images, optional code, phone keyboard, peer SSE, holds, lost revision request, revoke and read-only.');
 } finally { await browser.close(); }

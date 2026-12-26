@@ -48,7 +48,7 @@ test('GUI only publishes whole verified snapshots and never passes authenticatio
   const unsubscribe = feed.subscribe(() => { const data = feed.get().snapshot; if (data) seen.push(data.revision); });
   t.after(unsubscribe);
   await feed.refresh();
-  assert.deepEqual(calls, ['/api/v2/snapshot', '/api/v2/events']);
+  assert.deepEqual(calls, ['/api/v2/history/snapshot', '/api/v2/history/events']);
   latest().send(empty(5, 101));
   latest().send({ ...empty(6, 102), paused: true });
   assert.equal(feed.get().link, 'live');

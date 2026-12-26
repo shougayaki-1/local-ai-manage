@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { request } from 'node:http';
 import test, { type TestContext } from 'node:test';
 import { decodeSnapshot, openStatusServer, type StatusOptions } from '../src/v2/runtime-status/index.ts';
+import { historyPaths, statusPaths } from '../src/v2/runtime-status/contract.ts';
 import { scenario } from './fixtures/runtime-status.ts';
 
 async function local(t: TestContext, options: Partial<StatusOptions> = {}) {
@@ -102,10 +103,34 @@ test('external status uses an independent enum only, even with extra internal fi
   assert.equal(await failed.text(), '');
 });
 
+test('session details are opt-in for both GET and SSE, with the same auth and revocation as summaries', async t => {
+  const f = await local(t);
+  for (const path of Object.values(historyPaths)) assert.equal((await fetch(f.origin + path)).status, 401);
+  const headers = await f.auth();
+  for (const path of Object.values(historyPaths)) {
+    assert.equal((await fetch(f.origin + path, { headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403);
+  }
+  for (const paths of [historyPaths, statusPaths, historyPaths]) {
+    const response = await fetch(f.origin + paths.snapshot, { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const snapshot = decodeSnapshot(await response.json());
+    const watcher = await events(await fetch(f.origin + paths.events, { headers, signal: AbortSignal.timeout(6000) }));
+    const frame = decodeSnapshot(JSON.parse((await watcher.frame()).split('\n')[2]!.slice(6)), snapshot);
+    await watcher.close();
+    const sessions = frame.tasks.flatMap(t => t.attempt?.session ? [t.attempt.session] : []);
+    assert.ok(sessions.length > 0);
+    assert.ok(sessions.every(s => Object.hasOwn(s, 'history') === (paths === historyPaths)));
+    assert.doesNotMatch(JSON.stringify(frame), /nativeId|diagnosticRef|messageRef|private-session/);
+  }
+  f.revoke();
+  for (const path of Object.values(historyPaths)) assert.equal((await fetch(f.origin + path, { headers })).status, 401);
+});
+
 test('SSE full replacement, no-op frames, verified reconnect, gap reset, rollback refusal and revocation', { timeout: 15_000 }, async t => {
   const f = await local(t);
   const headers = await f.auth();
-  const connect = (cursor?: string) => fetch(f.origin + '/api/v2/events', {
+  const connect = (cursor?: string) => fetch(f.origin + historyPaths.events, {
     headers: { ...headers, ...(cursor !== undefined ? { 'Last-Event-ID': cursor } : {}) },
     signal: AbortSignal.timeout(7000),
   }).then(events);

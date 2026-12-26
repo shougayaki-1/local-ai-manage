@@ -5,6 +5,8 @@ import type { Policy } from '../scheduler/ports.ts';
 import { assertPreviewReader, transaction } from '../sqlite/database.ts';
 import { check } from './catalog.ts';
 import { cursorPattern } from './decode.ts';
+import { projectDetail } from './detail-catalog.ts';
+import type { DetailRequest } from './detail-contract.ts';
 import { projectStatus, publicStatus, type Scope } from './projection.ts';
 
 /** The only database handle held by this adapter is opened read-only. */
@@ -44,6 +46,11 @@ export class RuntimeStatus {
     }, true);
     this.#floor = { ...result.stamp, observedAt: result.frame.observedAt };
     return result.frame;
+  }
+
+  detail(scope: Scope, request: DetailRequest) {
+    const allowed = structuredClone(scope);
+    return projectDetail(this.#reader, this.read(allowed), allowed, request);
   }
 
   publicStatus() { return transaction(this.#reader, () => publicStatus(this.#reader), true); }

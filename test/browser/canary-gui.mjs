@@ -5,7 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { actionPath } from '../../src/v2/runtime-status/actions-contract.ts';
-import { statusPaths } from '../../src/v2/runtime-status/contract.ts';
+import { historyPaths } from '../../src/v2/runtime-status/contract.ts';
 import { openStatusServer } from '../../src/v2/runtime-status/server.ts';
 import { canaryScenario } from '../fixtures/runtime-canary.ts';
 
@@ -28,7 +28,7 @@ try {
     if (url.origin !== server.origin || url.search || url.username || url.password || !['GET', 'POST'].includes(request.method())) {
       problems.add('unexpected destination'); return route.abort();
     }
-    if (url.pathname === statusPaths.events) {
+    if (url.pathname === historyPaths.events) {
       if (dropNextStream) {
         dropNextStream = false;
         dropped++;

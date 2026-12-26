@@ -36,7 +36,14 @@ export type ProjectStatus = {
   gate: 'idle' | 'reserved' | 'released' | 'reconciling';
   issues: IssueStatus[];
 };
+export const historyLimit = 8;
+export type SessionEvent = {
+  kind: 'session' | 'progress' | 'quota' | 'complete';
+  sequence: number;
+  occurredAt: number;
+};
 export type SessionStatus = {
+  history?: SessionEvent[] | null;
   id: string;
   status: 'active' | 'resumable' | 'invalid' | 'unknown';
   lastSequence: number;
@@ -119,3 +126,6 @@ export type RuntimeSnapshot = {
   reviews: ReviewStatus[];
 };
 export const statusPaths = { snapshot: '/api/v2/snapshot', events: '/api/v2/events' } as const;
+
+// Explicit opt-in keeps the original strict v1 wire shape readable by older previews.
+export const historyPaths = { snapshot: '/api/v2/history/snapshot', events: '/api/v2/history/events' } as const;

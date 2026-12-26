@@ -1,5 +1,5 @@
 import { sameBriefTarget } from './brief-catalog.ts';
-import type { RuntimeSnapshot } from './contract.ts';
+import { historyLimit, type RuntimeSnapshot } from './contract.ts';
 
 export const maxSnapshotBytes = 512 * 1024;
 export const cursorPattern = /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):([1-9][0-9]{0,15}):([0-9a-f]{64})$/;
@@ -39,7 +39,11 @@ const issue: Rule = value => plainIssue(value) || plannedIssue(value);
 const project = object({ id, repositoryId: matches(/^[1-9][0-9]{0,21}$/), repository: optional(repository),
   policyRevision: optional(positive), status: one('enabled paused disabled'),
   gate: one('idle reserved released reconciling'), issues: list(issue) });
-const session = object({ id, status: one('active resumable invalid unknown'), lastSequence: integer, progressEvents: integer });
+const sessionEvent = object({ kind: one('session progress quota complete'), sequence: positive, occurredAt: integer });
+const sessionFields = { id, status: one('active resumable invalid unknown'), lastSequence: integer, progressEvents: integer };
+const summarySession = object(sessionFields);
+const historySession = object({ ...sessionFields, history: optional(list(sessionEvent, historyLimit)) });
+const session: Rule = value => summarySession(value) || historySession(value);
 const attempt = object({ id, number: positive, status: one('reserved launching running succeeded failed interrupted reconcile_required'),
   stage: one('plan implement repair'), reservation: one('reserved launching active reconciling released'),
   gateConfirmed: flag, route, effectiveRoute: optional(route), session: optional(session), lastSequence: integer, pendingReports: integer });
@@ -99,11 +103,25 @@ function assertScope(snapshot: RuntimeSnapshot) {
     assert(r.poolIds.every(id => quota.some(q => q.id === id)));
   }
   for (const a of accounts) assert(a.routes.every(r => r.accountId === a.id && r.providerId === a.providerId));
+  assert(noDuplicates(tasks.flatMap(t => t.attempt ? [t.attempt.id] : [])));
   for (const t of tasks) {
     assert(projects.some(p => p.id === t.projectId && p.issues.some(i => i.id === t.issueId)));
     assert(t.telemetry.heartbeatAt === null || t.telemetry.heartbeatAt <= observedAt);
     if (t.attempt?.session) assert(t.attempt.lastSequence === t.attempt.session.lastSequence
       && t.attempt.session.progressEvents <= t.attempt.lastSequence);
+    const session = t.attempt?.session;
+    if (session?.history) {
+      const { history, lastSequence, progressEvents } = session;
+      const omitted = lastSequence - history.length;
+      assert(history.length === Math.min(lastSequence, historyLimit));
+      assert(history.every((event, i) => event.sequence === omitted + i + 1
+        && event.occurredAt <= observedAt && event.occurredAt <= 8640000000000000
+        && (event.kind !== 'complete' || event.sequence === lastSequence)));
+      const visibleProgress = history.filter(event => event.kind === 'progress').length;
+      assert(visibleProgress <= progressEvents && progressEvents <= visibleProgress + omitted);
+      // A native resume inherits its session from the claim and can report
+      // progress (or complete) without repeating the session event.
+    }
   }
   for (const r of reviews) {
     const boundTask = tasks.find(t => t.id === r.taskId && t.checkpointId === r.checkpointId);

@@ -10,6 +10,7 @@ import type {
   AccountStatus, AgentStatus, Freshness, IssueStatus, Observation, ProjectStatus, QuotaStatus,
   ReviewStatus, RouteStatus, RuntimeSnapshot, TaskStatus,
 } from '../../../src/v2/runtime-status/contract.ts';
+import { SessionInspector } from './SessionInspector.tsx';
 import { AppShell } from '../components/AppShell.tsx';
 import { DetailDialog } from '../components/DetailDialog.tsx';
 import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
@@ -252,7 +253,9 @@ function IssueDetail({ s, issue, select }: { s: RuntimeSnapshot; issue: IssueSta
       <Button key={t.id} onClick={() => select({ kind: 'task', id: t.id })}>タスク {short(t.id)} · {state[t.status]}</Button>)}</Stack>
   </>;
 }
-function TaskDetail({ s, task: t, select }: { s: RuntimeSnapshot; task: TaskStatus; select: Select }) {
+function TaskDetail({ s, task: t, select, expire }: {
+  s: RuntimeSnapshot; task: TaskStatus; select: Select; expire?: () => void;
+}) {
   const { issue, project } = identity(s, t), a = t.attempt, session = a?.session;
   return <>
     <Facts rows={[
@@ -272,6 +275,8 @@ function TaskDetail({ s, task: t, select }: { s: RuntimeSnapshot; task: TaskStat
         ['Session ID', session.id], ['状態', sessionState[session.status]], ['進捗報告', session.progressEvents + '件'],
         ['最終応答', instant(t.telemetry.heartbeatAt)],
       ]} /> : <Typography variant="body2">セッションは未確認です</Typography>}
+      {session && <SessionInspector key={a.id + (expire ? ':live' : ':offline')} frame={s}
+        taskId={t.id} session={session} expire={expire} />}
       <Observed fact={t.telemetry} />
       <Route s={s} route={a.effectiveRoute} title="実行時の確認値" />
       <Route s={s} route={a.route} title="予約時の設定値" />
@@ -310,7 +315,7 @@ function ReviewDetail({ r, status, readOnly }: { r: ReviewStatus; status: TaskSt
 }
 // Keep only identity in local state. Each open detail resolves again against
 // the very same immutable snapshot that supplies the parent list and badges.
-function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, ReactNode] | undefined {
+function selected(s: RuntimeSnapshot, detail: Detail, select: Select, expire?: () => void): [string, ReactNode] | undefined {
   const { id, kind } = detail;
   if (kind === 'project') {
     const p = s.projects.find(p => p.id === id);
@@ -322,7 +327,7 @@ function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, 
   }
   if (kind === 'task') {
     const t = s.tasks.find(t => t.id === id);
-    if (t) return [identity(s, t).label, <TaskDetail s={s} task={t} select={select} />];
+    if (t) return [identity(s, t).label, <TaskDetail s={s} task={t} select={select} expire={expire} />];
   }
   if (kind === 'agent') {
     const a = s.agents.find(a => a.id === id);
@@ -347,8 +352,8 @@ function selected(s: RuntimeSnapshot, detail: Detail, select: Select): [string, 
     if (r && t) return ['レビュー · ' + identity(s, t).label, <ReviewDetail r={r} status={t.status} readOnly={s.readOnly} />];
   }
 }
-export function Workspace({ view, refresh, operator }: {
-  view: View & { snapshot: RuntimeSnapshot }; refresh: () => void; operator: Operator;
+export function Workspace({ view, refresh, operator, expire }: {
+  view: View & { snapshot: RuntimeSnapshot }; refresh: () => void; operator: Operator; expire: () => void;
 }) {
   const operation = useSyncExternalStore(operator.subscribe, operator.get);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -356,7 +361,8 @@ export function Workspace({ view, refresh, operator }: {
   const [detail, setDetail] = useState<Detail>();
   const { mode, setMode } = useColorScheme();
   const s = view.snapshot, connected = view.link === 'live';
-  const detailContent = useMemo(() => detail && selected(s, detail, setDetail), [s, detail]);
+  const detailContent = useMemo(() => detail && selected(s, detail, setDetail, connected ? expire : undefined),
+    [s, detail, connected, expire]);
   const title = NAV_ITEMS.find(n => n.id === page)!.label;
   const navigate = (next: NavSection) => {
     if (page === next) window.scrollTo(0, 0);
