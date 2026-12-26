@@ -174,7 +174,7 @@ export class SQLitePublicationOutbox implements PublicationOutbox {
   read(taskId: Id<'task'>) { return this.transaction(() => this.load(taskId)); }
 
   pending() {
-    return this.transaction(() => this.db.prepare(`SELECT task FROM delivery WHERE phase='intended'
+    return this.transaction(() => this.db.prepare(`SELECT task FROM delivery
       EXCEPT SELECT task FROM delivery WHERE phase='acknowledged'`).all()
       .map(row => this.load(String(row.task))!.intent.job));
   }
@@ -191,7 +191,7 @@ export class SQLitePublicationOutbox implements PublicationOutbox {
       if (this.clocked) this.advanceClock(next.audit.observedAt);
       if (!tip) {
         // Never open another generation over an unresolved issue, or remap its external identity.
-        const old = this.db.prepare(`SELECT task FROM delivery WHERE phase='intended' AND repo=?
+        const old = this.db.prepare(`SELECT DISTINCT task FROM delivery WHERE repo=?
           AND (issue=? OR json_extract(payload,'$.intent.target.issueNumber')=?
           OR json_extract(payload,'$.intent.scope.issueId')=?)`)
           .all(job.repositoryId, target.issueExternalId, target.issueNumber, next.intent.scope.issueId);

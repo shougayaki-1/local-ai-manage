@@ -15,7 +15,7 @@ import type {
   Publisher, RemotePull, Target,
 } from '../src/v2/publication/ports.ts';
 import { publishDraft } from '../src/v2/publication/publish.ts';
-import { publishKey } from '../src/v2/publication/remote.ts';
+import { publishKey, refs } from '../src/v2/publication/remote.ts';
 import { admissionFor } from '../src/v2/sqlite/database.ts';
 import { SQLiteExecutionStore } from '../src/v2/sqlite/store.ts';
 import { supervisorChecks } from '../src/v2/supervisor/delivery.ts';
@@ -679,4 +679,40 @@ test('explicit clocked reopen never creates an empty replacement on a missing pa
   const path = join(dir, 'missing.db');
   assert.throws(() => new SQLitePublicationOutbox(path, 'open-clocked'), /publication_missing_clock/);
   assert.equal(existsSync(path), false);
+});
+
+test('a lost initial delivery cannot hide an unresolved push or free its Issue lane', async t => {
+  for (const mode of [undefined, 'create-clocked'] as const) {
+    const f = await sqlite(t, mode);
+    f.github.lose = 'push';
+    await assert.rejects(f.publish(), /response_unknown/);
+    const box = f.db().outbox;
+    const tip = box.read(taskId)!;
+    const raw = new DatabaseSync(f.path);
+    try {
+      const trigger = raw.prepare("SELECT sql FROM sqlite_schema WHERE name='retain'").get()!;
+      raw.exec("DROP TRIGGER retain; DELETE FROM delivery WHERE phase='intended'; " + trigger.sql);
+    } finally { raw.close(); }
+    const key = publishKey(tip.intent.target.repositoryId, tip.intent.target.issueExternalId, 2);
+    const conflicting: Publication = { phase: 'intended', pull: null,
+      audit: { ...tip.audit, reason: 'intended' }, intent: { ...tip.intent, key, generation: 2,
+        target: { ...tip.intent.target, ...refs(key) }, draftPrId: id<'pullRequest'>(79),
+        scope: { ...scope, taskId: id<'task'>(80) }, job: { ...job, taskId: id<'task'>(80) } } };
+    assert.throws(() => box.append(null, conflicting), /publication_transition/);
+    assert.throws(() => box.pending(), /publication_transition/);
+    assert.deepEqual(f.github.calls, ['push']);
+  }
+});
+
+test('reentrant writes on the dispatch connection cannot roll back its outer transaction', async t => {
+  const f = await sqlite(t, 'create-clocked');
+  const box = f.db().outbox;
+  let fenced = 0;
+  f.github.beforeSend = () => {
+    assert.throws(() => box.observeTime!(500), /within a transaction/);
+    ++fenced;
+  };
+  assert.equal((await f.publish()).phase, 'acknowledged');
+  assert.equal(fenced, 2);
+  assert.deepEqual(f.github.calls, ['push', 'draft']);
 });
