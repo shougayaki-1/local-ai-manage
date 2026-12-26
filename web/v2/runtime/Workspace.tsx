@@ -15,12 +15,12 @@ import { DetailDialog } from '../components/DetailDialog.tsx';
 import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
 import { NAV_ITEMS } from '../i18n/ja.ts';
 import type { NavSection, ThemeModeSetting } from '../types/v2.ts';
-import { agentName, approval, freshness, gateState, identity, instant, poolWindow, quotaWait, reason, reconciling, reserveState, short, state, verification } from './presentation.ts';
+import { agentName, approval, freshness, gateState, identity, instant, poolWindow, quotaWait, reason, reconciling, reserveState, sessionTasks, short, state, verification } from './presentation.ts';
 import type { View } from './feed.ts';
 import { draftLabels } from './operation-labels.ts';
 import { ActionInbox } from './ActionInbox.tsx';
 import { BatchResults } from './BatchResults.tsx';
-import { WorkList } from './WorkList.tsx';
+import { SessionSearch, WorkList } from './WorkList.tsx';
 import { inboxRows, type Detail, type Select } from './decisions.ts';
 import { OperationContext, OperationNotice, OperationPanel, IssueProgress, type Operator } from './OperationPanel.tsx';
 
@@ -158,6 +158,13 @@ function Dashboard({ s, select }: { s: RuntimeSnapshot; select: Select }) {
         <Accounts s={s} select={select} onlyAlerts />
       </Stack>
     </div>
+  </>;
+}
+function Sessions({ s, select }: { s: RuntimeSnapshot; select: Select }) {
+  const [query, setQuery] = useState('');
+  return <>
+    <SessionSearch query={query} setQuery={setQuery} />
+    <Group name="セッション一覧"><TaskRows s={s} tasks={sessionTasks(s, query)} select={select} sessions /></Group>
   </>;
 }
 function Issues({ s, select }: { s: RuntimeSnapshot; select: Select }) {
@@ -377,7 +384,7 @@ export function Workspace({ view, refresh, operator }: {
     dashboard: <Dashboard s={s} select={setDetail} />,
     projects: workList('projects', <Projects s={s} select={setDetail} />),
     issues: workList('issues', <Issues s={s} select={setDetail} />),
-    sessions: workList('sessions', <Group name="セッション一覧"><TaskRows s={s} tasks={s.tasks.filter(t => t.attempt?.session)} select={setDetail} sessions /></Group>),
+    sessions: workList('sessions', <Sessions s={s} select={setDetail} />),
     agents: <Agents s={s} select={setDetail} />,
     reviews: workList('reviews', <Reviews s={s} select={setDetail} />),
     settings: <Settings s={s} themeMode={mode ?? 'system'} onTheme={setMode} />,

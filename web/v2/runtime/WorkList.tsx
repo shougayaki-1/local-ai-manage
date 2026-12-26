@@ -7,7 +7,7 @@ import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
 import { bulkKind, choiceKey, preflight, type BatchTarget, type BulkKind } from './batch.ts';
 import { nextAction, nextDetail, nextReason, priorityNames, sources, suggested, type Detail, type Select } from './decisions.ts';
 import { draftLabels, operationLabel, operationReason } from './operation-labels.ts';
-import { agentName, approval, gateState, identity, short, state, verification } from './presentation.ts';
+import { agentName, approval, gateState, identity, reason, sessionTasks, short, state, verification } from './presentation.ts';
 import { OperationPanel, useOperations } from './OperationPanel.tsx';
 
 type Surface = 'issues' | 'projects' | 'sessions' | 'reviews';
@@ -29,7 +29,7 @@ function routeLabel(s: RuntimeSnapshot, r: RouteStatus) {
     agent ? agentName[agent.kind] : short(r.agentId), r.model ?? 'モデル未計測', r.effort ?? '強度未計測'].join(' / ');
 }
 
-function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface): Row[] {
+function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface, query: string): Row[] {
   if (surface === 'projects') return s.projects.map(p => {
     const candidate = menu.actions.find(o => o.projectId === p.id && (o.kind === 'register_project' || o.kind === 'fetch_issues'));
     const slot = candidate && canarySlot(p);
@@ -64,11 +64,12 @@ function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface): Row[]
       command: command && command.kind === 'queue' ? command : undefined,
       action: a && (a.next !== 'queue' || command) ? nextAction[a.next] : '詳細を確認' };
   })).sort((a, b) => Number(!!b.command) - Number(!!a.command));
-  if (surface === 'sessions') return s.tasks.filter(t => t.attempt?.session).map(t => {
+  if (surface === 'sessions') return sessionTasks(s, query).map(t => {
     const { issue, label } = identity(s, t);
     const { session, effectiveRoute } = t.attempt!;
     const title = issue?.title ?? short(t.id);
     return { id: t.id, title, label: label + ' ' + title, reference: label, status: state[t.status],
+      sub: t.stopReason || t.waitReason ? reason(t.stopReason ?? t.waitReason) : undefined,
       meta: short(session!.id) + ' · 進捗 ' + session!.progressEvents + '件 · ' + (effectiveRoute?.model ?? 'モデル未計測')
         + ' / ' + (effectiveRoute?.effort ?? '強度未計測'), detail: { kind: 'task', id: t.id }, action: '進捗を確認' };
   });
@@ -203,10 +204,11 @@ export function WorkList({ surface, select }: { surface: Surface; select: Select
   const menu = operation.stage === 'ready' && !operation.batch?.running && operation.menu?.cursor === s.cursor
     ? operation.menu : undefined;
   const needle = query.trim().toLocaleLowerCase('ja-JP');
-  const rows = menu ? listRows(s, menu, surface).filter(row => row.label.toLocaleLowerCase('ja-JP').includes(needle)) : [];
+  const rows = menu ? listRows(s, menu, surface, needle).filter(row => surface !== 'issues' || row.label.toLocaleLowerCase('ja-JP').includes(needle)) : [];
   return <section aria-label={names[surface]}>
     <div className="section-heading">
       <Typography component="h2">{names[surface]}{menu && ' · ' + rows.length + '件'}</Typography>
+      {surface === 'sessions' && <SessionSearch query={query} setQuery={setQuery} />}
       {surface === 'issues' && <TextField size="small" label="Issueを検索" placeholder="リポジトリ名・番号・件名" type="search" value={query}
         sx={{ width: '100%', maxWidth: 420 }} onChange={e => setQuery(e.target.value)} />}
     </div>
@@ -215,4 +217,9 @@ export function WorkList({ surface, select }: { surface: Surface; select: Select
       {operation.stage === 'unavailable' ? '操作候補を取得できません。画面を更新してください。' : '保存された状態を照合しています。'}
     </Typography>}
   </section>;
+}
+
+export function SessionSearch({ query, setQuery }: { query: string; setQuery: (value: string) => void }) {
+  return <TextField size="small" label="セッションを検索" placeholder="Issue・ID・状態・理由・モデル（空白で絞り込み）"
+    type="search" value={query} sx={{ width: '100%', maxWidth: 420 }} onChange={e => setQuery(e.target.value)} />;
 }

@@ -226,6 +226,15 @@ try {
   await close();
 
   await navigate('sessions');
+  const sessionSearch = page.getByRole('searchbox', { name: 'セッションを検索' });
+  const sessionRows = page.locator('.work-rows > li');
+  await sessionRows.first().waitFor();
+  const target = sessionRows.filter({ hasText: '検索結果の並び順' }).getByRole('checkbox');
+  await target.check();
+  await sessionSearch.fill('実行中　検索結果');
+  assert.equal(await sessionRows.count(), 1);
+  assert.equal(await target.isChecked(), false);
+  await sessionSearch.clear();
   await select('セッション一覧', '検索結果の並び順');
   await button(dialog, '実行を中止').click();
   await button(dialog, 'やめる').click();
