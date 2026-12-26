@@ -594,3 +594,27 @@ test('unrelated writes on every authority read do not consume the one-shot permi
   f.finish(f.a.plan);
   assert.equal((await one.done).kind, 'settled');
 });
+
+test('conflicting reports cannot shorten the latest shared reset after reopen', async t => {
+  const f = await setup(t);
+  const prior = f.a.samples[0]!;
+  for (const resetsAt of [110, 130, 110]) {
+    assert.equal(f.scheduler.observe({ observation: { ...prior, status: 'limited', resetsAt },
+      remaining: null, source: 'official' }), false);
+  }
+  f.setNow(110);
+  f.b.samples[0] = { ...prior, sequence: 2, observedAt: 110 };
+  await f.accounts.refresh(f.b.plan.route, f.b.agent);
+  f.reopen().observe({ observation: f.b.samples[0], remaining: 1, source: 'official' });
+  const decision = await f.scheduler.dispatch(f.b.ticket, audit);
+  assert.equal(decision.kind, 'hold');
+  assert.equal(decision.reason, 'quota_limited');
+  empty(f);
+  f.setNow(130);
+  f.b.samples[0] = { ...prior, sequence: 3, observedAt: 130 };
+  await f.accounts.refresh(f.b.plan.route, f.b.agent);
+  f.scheduler.observe({ observation: f.b.samples[0], remaining: 1, source: 'official' });
+  const run = await active(f, await f.scheduler.dispatch(f.b.ticket, audit));
+  f.finish(f.b.plan);
+  await run.done;
+});

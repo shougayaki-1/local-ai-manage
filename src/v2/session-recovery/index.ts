@@ -56,13 +56,20 @@ export type RecoveryPlan =
 const present = (s: unknown): s is string => typeof s === 'string' && s.trim().length > 0;
 
 function lastSession(e: Execution) {
-  const event = e.events?.findLast(value => value.kind === 'session');
-  return event?.kind === 'session' ? event.session : resumeSource(e);
+  // The producer cursor orders reports, not session revisions. A later
+  // report must not roll back the launch claim or any earlier observation.
+  let saved = resumeSource(e);
+  for (const event of e.events ?? []) {
+    if (event.kind !== 'session') continue;
+    if (saved && event.session.revision < saved.revision) return null;
+    saved = event.session;
+  }
+  return saved;
 }
 
 function nativeSource(current: Execution, creator: Execution, spec: RunSpec, observed?: Session): Session | null {
   const saved = lastSession(current);
-  const original = lastSession(creator);
+  const original = creator === current ? saved : lastSession(creator);
   if (!observed || !saved || !original || creator.attempt.id !== saved.createdBy
     || creator.attempt.spec.intent.kind === 'native_resume' || original.status !== 'active'
     || current.task.sessionId !== saved.id || current.attempt.sessionId !== saved.id
