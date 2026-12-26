@@ -29,11 +29,13 @@ function check(state: RecordState, prior?: RecordState) {
   const old = prior?.decision;
   if (!validLaunchIntent(intent) || prior && !sameLaunchIntent(intent, prior.intent)
     || old && old.kind !== next?.kind || prior?.terminal && !equal(prior.terminal, terminal)
-    || next && next.kind !== 'spent' && next.kind !== 'revoked') throw new Error('journal_binding');
+    || next !== undefined && (!next || next.kind !== 'spent' && !equal(next, { kind: 'revoked' }))) {
+    throw new Error('journal_binding');
+  }
   if (next?.kind === 'spent') {
     const { key, process: id } = next;
     if (![key.boot, key.nonce, key.supervisor].every(value => typeof value === 'string' && value)
-      || id && (!Number.isSafeInteger(id.pid) || id.pid < 2 || id.group !== id.pid
+      || id !== undefined && (!id || !Number.isSafeInteger(id.pid) || id.pid < 2 || id.group !== id.pid
         || id.boot !== key.boot || id.supervisor !== key.supervisor || id.nonce !== key.nonce)
       || (next.death || next.stopRequested) && !id
       || old?.kind === 'spent' && (!equal(key, old.key) || old.process && !equal(old.process, id)
@@ -41,7 +43,9 @@ function check(state: RecordState, prior?: RecordState) {
       throw new Error('journal_identity');
     }
   }
-  if (terminal && (!next
+  // SQL treats false, 0 and empty strings as non-NULL. They must not
+  // masquerade as completed launches in the unresolved query.
+  if (terminal !== undefined && (!terminal || !next
     || terminal.kind !== (next.kind === 'spent' && next.process ? 'exit_confirmed' : 'never_started_confirmed')
     || !terminal.launchIntent || !sameLaunchIntent(intent, terminal.launchIntent)
     || terminal.workerId !== intent.workerId || terminal.attemptId !== intent.attemptId
@@ -137,7 +141,10 @@ export class SQLiteSupervisorJournal implements SupervisorJournal {
 
   unresolved(repo: string) {
     return this.db.prepare(`SELECT * FROM launches l WHERE repo=? AND
-      (json_extract(state,'$.terminal') IS NULL OR EXISTS
+      (json_extract(state,'$.terminal.attemptId') IS NOT l.attempt
+       OR json_extract(state,'$.terminal.launchIntent.gateRunId') IS NOT l.run
+       OR json_extract(state,'$.terminal.launchIntent.repositoryId') IS NOT l.repo
+       OR EXISTS
        (SELECT 1 FROM deliveries d WHERE d.attempt=l.attempt AND ack=0))`)
       .all(repo).map(row => this.decode(row).intent);
   }

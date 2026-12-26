@@ -176,8 +176,13 @@ export class WorkerSupervisor {
       });
     });
     if (target) {
-      const inventory = await host.inspect(target, target);
-      if (inventory.status !== 'live' || target.supervisor !== this.instance) throw new Error('control_lost');
+      const inventory = await host.inspect(structuredClone(target), structuredClone(target));
+      // Inspection can race terminal recovery. Do not signal a stale target.
+      const current = journal.read(intent);
+      if (inventory.status !== 'live' || !Array.isArray(inventory.members) || !inventory.members.includes(target.pid)
+        || target.supervisor !== this.instance || target.boot !== host.boot || current?.terminal
+        || current?.decision?.kind !== 'spent' || !current.decision.stopRequested
+        || !isDeepStrictEqual(current.decision.process, target)) throw new Error('control_lost');
       host.requestStop(target);
     }
     return this.recover(intent, audit);
@@ -232,15 +237,20 @@ export class WorkerSupervisor {
     let status = 'unknown';
     if (record && decision && !record.terminal) {
       const revoked = decision.kind === 'revoked';
-      status = revoked ? 'revoked' : (await host.inspect(decision.key, decision.process)).status;
-      if (revoked || !decision.process || status === 'empty') {
+      const inventory = revoked || decision.key.boot !== host.boot ? null
+        : await host.inspect(structuredClone(decision.key), structuredClone(decision.process));
+      status = revoked ? 'revoked' : inventory?.status ?? 'unknown';
+      // A lost PID may require an independent bootstrap fence, but a
+      // contradictory live inventory cannot certify an empty process tree.
+      if (revoked || inventory && Array.isArray(inventory.members) && inventory.members.length === 0
+        && (status === 'empty' || !decision.process && status === 'unknown')) {
         const proof = await external.verify(structuredClone(record));
         const sealed = !revoked && !decision.process && proof === 'bootstrap_fenced_no_effects';
         if (sealed || (revoked ? proof === 'no_effects' : decision.process && proof === 'terminated_and_reconciled')) {
           await deps.withAdmission(intent.repositoryId, async () => {
             await this.active(intent);
             journal.transaction(intent, tx => {
-              if (!isDeepStrictEqual(tx.current, record)) return;
+              if (!isDeepStrictEqual(tx.current, record) || !revoked && decision.key.boot !== host.boot) return;
               const terminal: ExitReceipt = { ...receipt(intent), kind: revoked || sealed ? 'never_started_confirmed' : 'exit_confirmed' };
               tx.save({ ...record, terminal });
               tx.append(this.item(terminal));

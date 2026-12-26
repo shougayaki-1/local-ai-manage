@@ -53,12 +53,15 @@ export function classifyTree(rows: readonly Row[], identity: ProcessIdentity, ma
   const leader = rows.find(row => row.pid === identity.pid);
   const members = new Set(rows.filter(row => row.group === identity.group).map(row => row.pid));
   if (leader && (!matches || leader.group !== identity.group)) return { status: 'reused', members: [...members] };
+  // A partial snapshot may omit the leader while retaining a child that
+  // moved to a different group. Keep its descendants in the inventory.
+  if (!leader) for (const row of rows) if (row.parent === identity.pid) members.add(row.pid);
   const count = members.size;
   for (let size = -1; size !== members.size;) {
     size = members.size;
     for (const row of rows) if (members.has(row.parent)) members.add(row.pid);
   }
-  if (!members.size) return { status: 'empty', members: [] };
+  if (!members.size) return { status: attached ? 'unknown' : 'empty', members: [] };
   return { status: leader && attached && members.size === count ? 'live' : 'orphan', members: [...members] };
 }
 

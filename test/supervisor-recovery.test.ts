@@ -8,9 +8,10 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { settleOwnedLaunch } from '../src/v2/execution-ownership/coordinator.ts';
+import { classifyTree } from '../src/v2/supervisor/macos.ts';
 import { fakeRun } from '../src/v2/fakes.ts';
 import { supervisorChecks } from '../src/v2/supervisor/delivery.ts';
-import type { ProcessHost, Reconciler } from '../src/v2/supervisor/ports.ts';
+import type { ProcessHost, Reconciler, RecordState } from '../src/v2/supervisor/ports.ts';
 import { SQLiteSupervisorJournal } from '../src/v2/supervisor/sqlite-journal.ts';
 import { LaunchDeliveryError, nonReentrant, WorkerSupervisor } from '../src/v2/supervisor/supervisor.ts';
 import { clear } from './fixtures/execution-ownership.ts';
@@ -457,4 +458,105 @@ test('journal rejects lossy SQLite delivery IDs on both append and acknowledgeme
     assert.deepEqual(journal.pending(intent), []);
     assert.deepEqual(journal.history(intent), [delivery]);
   } finally { second.close(); }
+});
+
+test('a malformed terminal cannot hide an unresolved run from admission or survive journal reopen', t => {
+  const { journal, intent, path } = setup(t);
+  const record = { intent, decision: { kind: 'revoked' as const } };
+  journal.transaction(intent, tx => tx.save(record));
+  for (const terminal of [false, 0, '', null]) {
+    const broken = { ...record, terminal } as unknown as RecordState;
+    assert.throws(() => journal.transaction(intent, tx => tx.save(broken)), /journal_terminal/);
+    assert.deepEqual(journal.unresolved(intent.repositoryId), [intent]);
+  }
+  const other = new DatabaseSync(path);
+  try {
+    for (const terminal of [false, {}, { kind: 'never_started_confirmed', attemptId: id(999) }]) {
+      other.prepare('UPDATE launches SET state=? WHERE attempt=?')
+        .run(JSON.stringify({ ...record, terminal }), intent.attemptId);
+      assert.throws(() => journal.unresolved(intent.repositoryId), /journal_terminal/);
+      assert.throws(() => new SQLiteSupervisorJournal(path), /journal_terminal/);
+    }
+  } finally { other.close(); }
+});
+
+test('recovery cannot release a spent launch while inventory still contains process members', async t => {
+  for (const lostPid of [true, false]) {
+    const f = setup(t);
+    if (lostPid) {
+      f.host.spawn = () => { throw Error('spawn_lost'); };
+      await assert.rejects(f.start(), /spawn_lost/);
+      f.external.verify = async () => 'bootstrap_fenced_no_effects';
+    } else await f.start();
+    const restart = new WorkerSupervisor(f);
+    for (const status of ['live', 'orphan', 'reused', 'unknown', 'empty'] as const) {
+      f.host.inspect = async () => ({ status, members: [10] });
+      const result = await restart.recover(f.intent, f.audit);
+      assert.equal(result.terminal, undefined);
+      assert.notEqual((await f.state()).reservation.status, 'released');
+      assert.deepEqual(f.journal.unresolved(f.intent.repositoryId), [f.intent]);
+    }
+    f.host.inspect = async () => ({ status: 'empty', members: [] });
+    assert.equal((await restart.recover(f.intent, f.audit)).terminal?.kind,
+      lostPid ? 'never_started_confirmed' : 'exit_confirmed');
+  }
+});
+
+test('a live inventory without the bound leader cannot authorize cancellation', async t => {
+  const f = setup(t);
+  await f.start();
+  let stops = 0;
+  f.host.requestStop = () => { stops++; };
+  f.host.inspect = async () => ({ status: 'live', members: [11] });
+  await assert.rejects(f.supervisor.cancel(f.intent, f.audit), /control_lost/);
+  assert.equal(stops, 0);
+  assert.equal(f.journal.read(f.intent)?.terminal, undefined);
+  f.host.inspect = async () => ({ status: 'live', members: [10, 11] });
+  await f.supervisor.cancel(f.intent, f.audit);
+  assert.equal(stops, 1);
+  assert.notEqual((await f.state()).reservation.status, 'released');
+});
+
+test('boot changes fence a lost PID even when an independent bootstrap proof is returned', async t => {
+  const f = setup(t);
+  f.host.spawn = () => { throw Error('spawn_lost'); };
+  await assert.rejects(f.start(), /spawn_lost/);
+  const restart = new WorkerSupervisor({ ...f, host: { ...f.host, boot: 'later',
+    inspect: async () => ({ status: 'unknown', members: [] }) },
+    external: { verify: async () => 'bootstrap_fenced_no_effects' } });
+  assert.equal((await restart.recover(f.intent, f.audit)).terminal, undefined);
+  assert.deepEqual(f.journal.unresolved(f.intent.repositoryId), [f.intent]);
+});
+
+test('an attached control or an escaped child contradicts a missing group', () => {
+  const identity = { pid: 30, group: 30, nonce: 'a', supervisor: 'b', boot: 'c' };
+  assert.equal(classifyTree([], identity, false, true).status, 'unknown');
+  assert.deepEqual(classifyTree([{ pid: 31, parent: 30, group: 31 }], identity, false, false),
+    { status: 'orphan', members: [31] });
+  assert.equal(classifyTree([], identity, false, false).status, 'empty');
+});
+
+test('a terminal committed while inspecting a leader prevents a stale stop', async t => {
+  const f = setup(t);
+  await f.start();
+  let calls = 0;
+  f.host.requestStop = () => { calls++; };
+  f.host.inspect = async () => {
+    f.host.inspect = async () => ({ status: 'empty', members: [] });
+    assert.equal((await f.supervisor.recover(f.intent, f.audit)).terminal?.kind, 'exit_confirmed');
+    return { status: 'live', members: [10] };
+  };
+  await assert.rejects(f.supervisor.cancel(f.intent, f.audit), /control_lost/);
+  assert.equal(calls, 0);
+});
+
+test('a malformed decision cannot look unspent or hide a process behind revocation', t => {
+  const { journal, intent } = setup(t);
+  const key = { boot: 'boot', supervisor: 's', nonce: 'n' };
+  for (const decision of [false, null, { kind: 'revoked', process: { ...key, pid: 10, group: 10 } },
+    { kind: 'spent', key, process: false }]) {
+    assert.throws(() => journal.transaction(intent, tx => tx.save({ intent, decision } as unknown as RecordState)),
+      /journal_binding|journal_identity/);
+    assert.equal(journal.read(intent), null);
+  }
 });
