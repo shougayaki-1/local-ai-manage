@@ -1,3 +1,4 @@
+import { uniqueProofs } from '../capability-proof.ts';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { sameRoute, supports, type DispatchFacts } from '../authority.ts';
@@ -137,14 +138,12 @@ export class SyntheticClaudeAdapter implements AgentAdapter {
     const now = this.host.now();
     requireFact(Number.isSafeInteger(now) && now >= 0 && Number.isSafeInteger(now + 30_000));
     const observed = channel && this.verified(route, channel);
+    const rows = uniqueProofs(proofs, agent, route, now, this.binding?.execution.attempt.spec.capabilityRevision);
     return (['execute', 'native_resume', 'cancel', 'steer'] as const).map((operation): Capability => {
       const unsupported = transport !== 'sdk' || operation === 'steer' || route.effort !== null
         || (observed && !channel.models.includes(route.model));
-      const proof = proofs.find(p => p.operation === operation && p.status === 'supported'
-        && p.evidence === 'runtime' && p.evidenceRef && sameRoute(route, p.route)
-        && p.adapterVersion === agent.adapterVersion && p.protocolVersion === agent.protocolVersion
-        && p.binaryIdentity === agent.binaryIdentity && Number.isSafeInteger(p.observedAt) && p.observedAt >= 0
-        && p.observedAt <= now && now < p.validUntil && Number.isSafeInteger(p.validUntil));
+      const proof = rows.find(p => p.operation === operation && p.status === 'supported'
+        && p.evidence === 'runtime' && p.evidenceRef);
       if (!unsupported && channel && this.ready(route, channel) && proof)
         return structuredClone(proof);
       return { id: parseId(randomUUID()), route, operation, revision: agent.revision, adapterVersion: agent.adapterVersion,
@@ -159,7 +158,9 @@ export class SyntheticClaudeAdapter implements AgentAdapter {
     const now = this.host.now();
     requireFact(this.host.mode === 'synthetic' && Number.isSafeInteger(facts.now) && facts.now >= 0 && facts.now <= now && equal(agent, facts.agent) && facts.backend.kind === 'remote'
       && equal(identity, facts.backend.identity) && facts.backend.extraSpendAuthorized === false);
-    const capabilities = facts.capabilities.filter(c => proofs.some(p => equal(p, c)));
+    const registered = uniqueProofs(proofs, agent, spec.route, now, spec.capabilityRevision);
+    const capabilities = uniqueProofs(facts.capabilities, agent, spec.route, now, spec.capabilityRevision)
+      .filter(c => registered.some(p => equal(p, c)));
     authorizeAgentStart(execution, { ...facts, capabilities, now });
     requireFact(capabilities.some(c => supports(c, 'cancel', agent, spec, now)));
   }

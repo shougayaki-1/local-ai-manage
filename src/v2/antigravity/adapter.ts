@@ -1,3 +1,4 @@
+import { uniqueProofs } from '../capability-proof.ts';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { isTimestamp, sameRoute, sameScope, sameWorktree, supports, type DispatchFacts } from '../authority.ts';
 import { Evidence } from '../codex/evidence.ts';
@@ -100,8 +101,9 @@ export function syntheticAntigravity(protocol: Protocol, binding: Execution, hos
       && agent.kind === 'antigravity' && agent.adapterVersion === 'agy.synthetic.2'
       && agent.protocolVersion === protocol && agent.binaryIdentity === 'agy.fixture'
       && backend.kind === 'remote' && backend.extraSpendAuthorized === false);
-    const capabilities = facts.capabilities.filter(c => supports(c, c.operation, agent, spec, now)
-      && ['execute', 'cancel', 'native_resume'].includes(c.operation));
+    const capabilities = uniqueProofs(facts.capabilities, agent, spec.route, now, spec.capabilityRevision)
+      .filter(c => supports(c, c.operation, agent, spec, now)
+        && ['execute', 'cancel', 'native_resume'].includes(c.operation));
     return { ...facts, now, capabilities };
   }
 

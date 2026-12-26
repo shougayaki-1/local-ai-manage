@@ -435,3 +435,47 @@ test('OpenCode cannot prompt a matching owner under another Gate run', async () 
   await assert.rejects(f.adapter.start(f.current, stale, f.input));
   assert.deepEqual(f.calls, []);
 });
+
+test('OpenCode refuses contradictory live execution proofs even with an unambiguous profile', async () => {
+  const f = fixture();
+  const current = f.port.assertCurrent;
+  f.port.assertCurrent = owner => {
+    const state = current(owner);
+    const negative = { ...state.facts.capabilities[0]!, id: id<'capability'>(999), status: 'unsupported' as const };
+    return { ...state, facts: { ...state.facts, capabilities: [...state.facts.capabilities, negative] } };
+  };
+  await assert.rejects(f.start());
+  assert.deepEqual(f.calls, []);
+});
+
+test('OpenCode profile checks the active revision before filtering supported proofs', async () => {
+  for (const resume of [false, true]) {
+    const operation = resume ? 'native_resume' : 'execute';
+    const f = fixture(resume);
+    const row = f.options.proofs.find(p => p.operation === operation)!;
+    for (const proofs of [
+      [...f.options.proofs, { ...row, id: id<'capability'>(808), evidenceRef: '', status: 'unsupported' as const }],
+      f.options.proofs.map(p => p !== row ? p : { ...p, observedAt: -1 }),
+      f.options.proofs.map(p => p !== row ? p : { ...p, validUntil: Infinity }),
+    ]) {
+      const adapter = new OpenCodeAdapter({ ...f.options, proofs }, f.port, f.execution);
+      await assert.rejects(adapter.start(f.current, owner, f.input));
+      assert.deepEqual(f.calls, []);
+    }
+  }
+});
+
+test('OpenCode unrelated negative profile proofs do not disable resume or owner cancellation', async () => {
+  const f = fixture(true);
+  const row = { ...f.options.proofs.find(p => p.operation === 'native_resume')!, status: 'unsupported' as const };
+  const other = { ...route, backend: { ...route.backend, profile: { ...profile, generation: 2 } } };
+  const proofs = [...f.options.proofs, { ...row, validUntil: 100 }, { ...row, observedAt: 101 },
+    { ...row, revision: 1 }, { ...row, route: other }];
+  const adapter = new OpenCodeAdapter({ ...f.options, proofs }, f.port, f.execution);
+  const run = await adapter.start(f.current, owner, f.input);
+  await adapter.cancel(owner);
+  f.result.resolve({ kind: 'cancelled' });
+  f.idle.resolve(true);
+  assert.deepEqual(f.calls, ['native_resume', 'cancel']);
+  assert.equal((await run.completion)?.outcome.kind, 'interrupted');
+});

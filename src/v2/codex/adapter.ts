@@ -1,3 +1,4 @@
+import { uniqueProofs } from '../capability-proof.ts';
 import { effective, validateThread } from './permissions.ts';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { isAbsolute, resolve, basename, dirname } from 'node:path';
@@ -146,11 +147,15 @@ export class CodexAdapter implements AgentAdapter {
     try { return await catalog(rpc); } finally { rpc.close(); }
   }
 
-  private proof(route: RunRoute, operation: CapabilityOperation, revision?: number, now = this.host.now()) {
+  private proof(route: RunRoute, operation: CapabilityOperation, revision?: number, now = this.host.now(), discovery = false) {
     const { agent, proofs } = this.profile;
     if ((this.binding?.transport ?? 'app-server') !== this.profile.proofTransport) return;
     if (this.binding?.transport === 'exec' && (operation === 'steer' || operation === 'cancel')) return;
-    return proofs.find(p => p.operation === operation && p.status === 'supported' && p.evidence === 'runtime'
+    // Preserve the established stop path for an already owned turn. It
+    // still requires its own valid runtime proof and owner/turn checks.
+    const rows = operation === 'cancel' && !discovery ? proofs
+      : uniqueProofs(proofs, agent, route, now, revision);
+    return rows.find(p => p.operation === operation && p.status === 'supported' && p.evidence === 'runtime'
       && p.evidenceRef && p.adapterVersion === agent.adapterVersion && p.protocolVersion === agent.protocolVersion
       && p.binaryIdentity === agent.binaryIdentity && sameRoute(p.route, route)
       && (revision === undefined || revision === p.revision)
@@ -164,7 +169,7 @@ export class CodexAdapter implements AgentAdapter {
     const now = this.host.now();
     const matches = route.effort && models?.get(route.model)?.includes(route.effort);
     return operations.map((operation): Capability => {
-      const proof = this.proof(route, operation);
+      const proof = this.proof(route, operation, this.binding?.execution.attempt.spec.capabilityRevision, now, true);
       if (matches && proof) return structuredClone(proof);
       const { agent } = this.profile;
       return { operation, route, id: parseId(randomUUID()), revision: agent.revision,

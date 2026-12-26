@@ -280,3 +280,17 @@ test('Claude cannot launch a matching owner under another Gate run', async t => 
   assert.deepEqual(f.targets, []);
   assert.deepEqual(f.requests, []);
 });
+
+test('Claude rejects conflicting profile and live proofs independently before query', async t => {
+  for (const op of ['execute', 'native_resume', 'cancel'] as const) {
+    const f = fixture(t, 1, op === 'native_resume');
+    const negative = { ...f.config.proofs.find(c => c.operation === op)!, id: id<'capability'>(999), status: 'unsupported' as const };
+    const proofs = [...f.config.proofs, negative];
+    const adapter = new SyntheticClaudeAdapter(f.host, { ...f.config, proofs }, { execution: f.execution, checkpointId });
+    assert.equal((await adapter.discover(f.route)).find(c => c.operation === op)?.status, 'unknown');
+    await assert.rejects(adapter.start(f.spec, f.owner, f.input));
+    f.update({ capabilities: proofs });
+    await assert.rejects(f.start());
+    assert.equal(f.requests.length, 0);
+  }
+});

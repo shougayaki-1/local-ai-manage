@@ -1,3 +1,4 @@
+import { uniqueProofs } from '../capability-proof.ts';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { matchesExecution, validLaunchIntent } from '../launch-intent.ts';
 import { parseId } from '../model.ts';
@@ -212,9 +213,13 @@ export class OpenCodeAdapter implements AgentAdapter {
         const { facts } = evidence;
         const now = this.port.now();
         const capabilities = this.capabilities(observation, now);
+        // An empty reference cannot make an overlapping denial disappear.
+        // Keep the established independent stop path for an owned turn.
+        const registered = uniqueProofs(this.profile.proofs, facts.agent, spec.route, now, spec.capabilityRevision);
         const supported = (operation: Capability['operation']) => {
           const matches = capabilities.filter(c => c.operation === operation && c.revision === spec.capabilityRevision);
-          return matches.length === 1 && matches[0]?.status === 'supported' && matches[0].evidence === 'runtime';
+          return matches.length === 1 && matches[0]?.status === 'supported' && matches[0].evidence === 'runtime'
+            && (operation === 'cancel' || registered.some(c => equal(c, matches[0])));
         };
         check(observation.idle === true && supported('execute') && (!source || supported('native_resume')));
         check(this.port.mode === 'synthetic' && Number.isSafeInteger(now) && facts.now === now && now < Math.min(r.expiresAt, spec.expiresAt)
@@ -222,7 +227,8 @@ export class OpenCodeAdapter implements AgentAdapter {
           && facts.agent.protocolVersion === this.profile.protocolVersion && facts.agent.adapterVersion === this.profile.adapterVersion
           && facts.backend.kind === 'remote' && facts.backend.extraSpendAuthorized === false
           && equal(facts.backend.identity, observation.active));
-        authorizeAgentStart(e, facts);
+        const live = uniqueProofs(facts.capabilities, facts.agent, spec.route, now, spec.capabilityRevision);
+        authorizeAgentStart(e, { ...facts, capabilities: live });
         return supported('cancel') && facts.capabilities.some(c => c.operation === 'cancel'
           && c.revision === spec.capabilityRevision && capabilities.some(proof => equal(proof, c)));
       };

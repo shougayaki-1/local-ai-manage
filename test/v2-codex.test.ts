@@ -1048,3 +1048,54 @@ test('Codex a claimed Gate run cannot supply a different repository or run at co
     assert.deepEqual(f.calls, []);
   }
 });
+
+test('Codex conflicts for one active capability cannot authorize execution or resume in either order', async () => {
+  for (const operation of ['execute', 'native_resume'] as const) {
+    const negative: Capability = { ...capability, id: id(950), operation, status: 'unsupported' };
+    for (const proofs of [[negative, ...capabilities], [...capabilities, negative]]) {
+      const f = fixture(operation === 'execute' ? 'fresh' : 'native_resume', {}, 'app-server', undefined, { proofs });
+      await assert.rejects(f.start(), /codex_capability/);
+      assert.equal(f.calls.length, 0);
+      assert.equal((await f.adapter.discover(route)).find(p => p.operation === operation)?.status, 'unknown');
+    }
+  }
+});
+
+test('Codex ignores unrelated negative proofs and keeps interruption independent of steering', async () => {
+  const negative: Capability = { ...capability, id: id(950), status: 'unsupported' };
+  const proofs: Capability[] = [{ ...negative, revision: 1 }, { ...negative, validUntil: 100 },
+    { ...negative, observedAt: 101 }, { ...negative, binaryIdentity: 'other' },
+    { ...negative, route: { ...route, model: 'other' } }, { ...negative, operation: 'steer' }, ...capabilities];
+  const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+  const run = await f.start();
+  await f.adapter.cancel(owner);
+  f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'interrupted', error: null } });
+  assert.equal((await run.completion)?.outcome.kind, 'interrupted');
+});
+
+test('Codex ambiguous cancellation discovery does not remove an existing owner-bound stop', async () => {
+  const proofs: Capability[] = [...capabilities, { ...capability, id: id(959), operation: 'cancel', status: 'unsupported' }];
+  const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+  assert.equal((await f.adapter.discover(route)).find(c => c.operation === 'cancel')?.status, 'unknown');
+  const run = await f.start();
+  await f.adapter.cancel(owner);
+  f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'interrupted', error: null } });
+  assert.equal((await run.completion)?.outcome.kind, 'interrupted');
+});
+
+test('Codex duplicate positive rows with overlapping lifetimes are not separate grants', async () => {
+  const proofs = [...capabilities, { ...capability, id: id<'capability'>(960), observedAt: 90, validUntil: 140 }];
+  const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+  await assert.rejects(f.start(), /codex_capability/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('Codex cannot use a blank runtime reference or ignore a conflicting row with an empty reference', async () => {
+  const blank = { ...capability, id: id<'capability'>(961), evidenceRef: '  ' };
+  for (const proofs of [[blank], [...capabilities, { ...blank, status: 'unsupported' as const }]]) {
+    const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+    await assert.rejects(f.start(), /codex_capability/);
+    assert.equal(f.calls.length, 0);
+    assert.equal((await f.adapter.discover(route)).find(c => c.operation === 'execute')?.status, 'unknown');
+  }
+});

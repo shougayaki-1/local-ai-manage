@@ -226,3 +226,13 @@ test('a stopped owner cannot reopen a channel from a stale launching snapshot', 
   await assert.rejects(f.start(), /agy_unverified/);
   assert.equal(f.state.opens, 0);
 });
+
+test('Antigravity does not hide contradictory capability evidence by projecting only positive rows', async t => {
+  const f = fixture(t);
+  const { facts } = f.state;
+  const negative = { ...facts.capabilities[0]!, id: id<'capability'>(999), status: 'unsupported' as const };
+  f.state.facts = { ...facts, capabilities: [negative, ...facts.capabilities] };
+  await assert.rejects(f.start());
+  assert.equal(f.state.opens, 0);
+  assert.ok(!(await f.adapter.discover(spec.route)).some(c => c.operation === 'execute' && c.status === 'supported'));
+});
