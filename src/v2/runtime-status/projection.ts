@@ -13,7 +13,8 @@ import { matchingRecord } from './synthetic-review.ts';
 import type { SavedReview } from './fixture-ledger.ts';
 import { acceptedSeal } from '../session-recovery/evidence.ts';
 import { check, observation, refresh, routeView, time, type Catalog } from './catalog.ts';
-import { decodeSnapshot } from './decode.ts';
+import { historyLimit, type SessionEvent } from './contract.ts';
+import { decodeSnapshot, maxSnapshotBytes } from './decode.ts';
 import type {
   AccountStatus, AgentStatus, Observation, ProjectStatus, QuotaStatus, ReviewStatus, RouteStatus, RuntimeSnapshot, TaskStatus,
 } from './contract.ts';
@@ -86,6 +87,33 @@ export function executionSummary(db: DatabaseSync, row: Record<string, unknown>)
   return e;
 }
 
+// The private journal stays in SQLite. Only a bounded suffix of typed headers
+// can leave the reader; disputed evidence is not an ordered event stream.
+export function sessionHistory(db: DatabaseSync, e: Execution): SessionEvent[] | null {
+  const { task, attempt } = e;
+  if (e.evidenceConflict || !attempt.sessionId) return null;
+  check(attempt.spec.scope.taskId === task.id && attempt.spec.scope.issueId === task.issueId
+    && attempt.spec.scope.projectId === task.projectId && attempt.sessionId === task.sessionId);
+  if (attempt.spec.intent.kind === 'native_resume') check(attempt.spec.intent.sessionId === attempt.sessionId);
+  const rows = db.prepare(`SELECT position, json_extract(item,'$.kind') AS kind,
+    json_extract(item,'$.sequence') AS sequence, json_extract(item,'$.occurredAt') AS occurredAt,
+    (json_type(item,'$.version')='integer' AND json_extract(item,'$.version')=1
+      AND json_type(item,'$.sequence')='integer' AND json_type(item,'$.occurredAt')='integer'
+      AND json_extract(item,'$.attemptId')=?
+      AND (json_extract(item,'$.kind')!='session' OR
+        (json_extract(item,'$.session.id')=? AND json_extract(item,'$.session.taskId')=?))) AS bound
+    FROM journal WHERE attempt=? AND stream='events' ORDER BY position DESC LIMIT ?`)
+    .all(attempt.id, attempt.sessionId, task.id, attempt.id, historyLimit);
+  check(rows.length === Math.min(historyLimit, attempt.lastSequence));
+  return rows.reverse().map((row, index) => {
+    const { kind, sequence, occurredAt } = row;
+    check(row.bound === 1 && typeof sequence === 'number' && sequence === Number(row.position) + 1
+      && sequence === attempt.lastSequence - rows.length + index + 1
+      && typeof occurredAt === 'number' && (kind === 'session' || kind === 'progress' || kind === 'quota' || kind === 'complete'));
+    return { kind, sequence, occurredAt };
+  });
+}
+
 function taskView(db: DatabaseSync, e: Execution, row: Record<string, unknown>, interactive: boolean): TaskStatus {
   const { task, attempt, reservation } = e;
   const { id, projectId, issueId, status, checkpointId } = task;
@@ -114,7 +142,7 @@ function taskView(db: DatabaseSync, e: Execution, row: Record<string, unknown>, 
       reservation: reservation.status, gateConfirmed: confirmed, lastSequence: attempt.lastSequence,
       route: routeView(attempt.spec.route), effectiveRoute: attempt.effectiveRoute ? routeView(attempt.effectiveRoute) : null,
       pendingReports: Number(row.pending), session: !sessionId ? null : {
-        id: sessionId, status: session?.id === sessionId && reservation.status === 'active'
+        history: sessionHistory(db, e), id: sessionId, status: session?.id === sessionId && reservation.status === 'active'
           ? session.status as 'active' | 'resumable' | 'invalid' : 'unknown',
         lastSequence: attempt.lastSequence, progressEvents: Number(progress.total),
       } } };
@@ -261,7 +289,23 @@ export function projectStatus(db: DatabaseSync, policy: Policy, stamp: Position,
   const frame: RuntimeSnapshot = { schemaVersion: 1, source: 'synthetic', readOnly: !interactive,
     generation: stamp.generation, revision: stamp.revision, cursor: [stamp.generation, stamp.revision, stamp.root].join(':'),
     observedAt: now, paused: Boolean(settings.paused), projects, tasks, reviews, accounts, agents, quota };
-  return decodeSnapshot(frame, undefined, now);
+  return decodeSnapshot(boundHistory(frame), undefined, now);
+}
+
+// History is supplemental. Use stable upper bounds for fields whose rendered
+// length changes on expiry without a new revision. A cursor must never alternate
+// between a summary and an expanded frame just because an observation aged.
+export function boundHistory(frame: RuntimeSnapshot): RuntimeSnapshot {
+  const upper = JSON.stringify(frame, (key, value) => {
+    if (key === 'observedAt') return Number.MAX_SAFE_INTEGER;
+    if (key === 'freshness' || key === 'approval') return 'x'.repeat(12);
+    if (key === 'brief') return 'x'.repeat(320);
+    return value;
+  });
+  if (Buffer.byteLength(upper) > maxSnapshotBytes) {
+    for (const task of frame.tasks) if (task.attempt?.session) delete task.attempt.session.history;
+  }
+  return frame;
 }
 
 // Different schema and different SQL. Never construct an external payload

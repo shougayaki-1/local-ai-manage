@@ -1,4 +1,4 @@
-import { statusPaths, type RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
+import { historyPaths, type RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
 import { decodeSnapshot, maxSnapshotBytes } from '../../../src/v2/runtime-status/decode.ts';
 
 type Link = 'loading' | 'connecting' | 'live' | 'refreshing' | 'offline' | 'invalid' | 'expired';
@@ -48,7 +48,7 @@ export function createFeed(inputs: Inputs = browser) {
     retry = setTimeout(() => { if (ticket === epoch) void sync(); }, delay);
   }
   function connect(ticket: number, snapshot: RuntimeSnapshot) {
-    source = inputs.stream(statusPaths.events);
+    source = inputs.stream(historyPaths.events);
     previous = snapshot;
     // The preview emits a complete frame every 2s. The EventSource open
     // event is not proof of a healthy stream. Re-authenticate on silence.
@@ -85,7 +85,7 @@ export function createFeed(inputs: Inputs = browser) {
     deadline = setTimeout(() => { if (epoch === ticket) recover('offline'); }, 12000);
     set({ snapshot: view.snapshot, link: view.snapshot ? 'refreshing' : 'loading' });
     try {
-      const response = await inputs.fetch(statusPaths.snapshot, {
+      const response = await inputs.fetch(historyPaths.snapshot, {
         credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: request.signal,
         headers: { Accept: 'application/json' },
       });

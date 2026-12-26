@@ -10,6 +10,7 @@ import type {
   AccountStatus, AgentStatus, Freshness, IssueStatus, Observation, ProjectStatus, QuotaStatus,
   ReviewStatus, RouteStatus, RuntimeSnapshot, TaskStatus,
 } from '../../../src/v2/runtime-status/contract.ts';
+import { SessionHistory } from './SessionHistory.tsx';
 import { AppShell } from '../components/AppShell.tsx';
 import { DetailDialog } from '../components/DetailDialog.tsx';
 import { MaterialSymbol } from '../components/MaterialSymbol.tsx';
@@ -272,6 +273,7 @@ function TaskDetail({ s, task: t, select }: { s: RuntimeSnapshot; task: TaskStat
         ['Session ID', session.id], ['状態', sessionState[session.status]], ['進捗報告', session.progressEvents + '件'],
         ['最終応答', instant(t.telemetry.heartbeatAt)],
       ]} /> : <Typography variant="body2">セッションは未確認です</Typography>}
+      {session && <SessionHistory key={a.id} session={session} />}
       <Observed fact={t.telemetry} />
       <Route s={s} route={a.effectiveRoute} title="実行時の確認値" />
       <Route s={s} route={a.route} title="予約時の設定値" />

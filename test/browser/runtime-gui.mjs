@@ -117,6 +117,18 @@ try {
   await sessions.first().click();
   await page.getByRole('dialog').getByText('Attempt ID', { exact: true }).waitFor();
   await page.getByRole('dialog').getByText('Session ID', { exact: true }).waitFor();
+  const history = page.getByRole('dialog').getByRole('region', { name: '今回の実行履歴' });
+  const kinds = history.getByRole('combobox', { name: '履歴の種類' });
+  await history.getByText('#1 セッション記録', { exact: true }).waitFor();
+  await history.scrollIntoViewIfNeeded();
+  await capture('session-history');
+  await kinds.selectOption('progress');
+  assert.equal(await history.getByRole('listitem').count(), 1);
+  await history.getByText('#2 進捗報告', { exact: true }).waitFor();
+  await kinds.selectOption('quota');
+  await history.getByText('表示範囲に該当する記録はありません。').waitFor();
+  await kinds.selectOption('');
+  assert.ok(await history.getByRole('listitem').count() >= 2);
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   for (const width of [1440, 390, 844, 320, 1024]) {
@@ -167,7 +179,7 @@ try {
   // Interrupt one authenticated lookup, then resume the real loopback GET
   // and event stream. Never return replacement data from a test double.
   injectedStatus = 503;
-  await page.route('**/api/v2/snapshot', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
+  await page.route('**/api/v2/history/snapshot', route => route.fulfill({ status: 503, body: '' }), { times: 1 });
   await page.getByRole('button', { name: '最新の状態を取得' }).click();
   await page.locator('[data-feed="offline"]').getByText(/最後に確認できた情報/).waitFor();
   const floor = await revision();
@@ -176,7 +188,7 @@ try {
   // A synthetic failed re-authorization must clear the current view, not
   // silently substitute the #38 fixture or redisplay the last privileged data.
   injectedStatus = 401;
-  await page.route('**/api/v2/snapshot', route => route.fulfill({ status: 401, body: '' }));
+  await page.route('**/api/v2/history/snapshot', route => route.fulfill({ status: 401, body: '' }));
   await page.getByRole('button', { name: '最新の状態を取得' }).click();
   await page.getByText(/認証が切れました/).waitFor();
   assert.equal(await page.locator('[data-revision]').count(), 0);

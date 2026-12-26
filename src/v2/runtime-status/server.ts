@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { openLoopback, token } from './loopback.ts';
 import { actionPath, reviewActions, type ActionKind, type ActionPort } from './actions-contract.ts';
 import { actionLane } from './action-http.ts';
-import { statusPaths, type RuntimeSnapshot } from './contract.ts';
+import { historyPaths, statusPaths, type RuntimeSnapshot } from './contract.ts';
 import { decodeSnapshot } from './decode.ts';
 import type { Scope } from './projection.ts';
 import type { RuntimeStatus } from './store.ts';
@@ -56,9 +56,15 @@ export async function openStatusServer(options: StatusOptions) {
     previous = frame;
     return frame;
   }
+  function summary() {
+    // Keep the canonical frame intact for other viewers and same-revision checks.
+    const frame = structuredClone(read());
+    for (const task of frame.tasks) if (task.attempt?.session) delete task.attempt.session.history;
+    return frame;
+  }
   function subscribe(request: IncomingMessage, response: ServerResponse, authorized: () => boolean) {
     if (viewers.size >= 8) return response.writeHead(429).end();
-    const stream = new StatusStream({ sink: response, read, authorized,
+    const stream = new StatusStream({ sink: response, read: request.url === historyPaths.events ? read : summary, authorized,
       previousId: request.headers['last-event-id'] as string | undefined,
       continuous: (cursor, revision) => display.continuous(cursor, revision) });
     response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'X-Accel-Buffering': 'no' });
@@ -87,9 +93,9 @@ export async function openStatusServer(options: StatusOptions) {
       viewers.clear();
     },
     read(req, res, authorized) {
-      if (req.url === statusPaths.events) return subscribe(req, res, authorized);
-      if (req.url !== statusPaths.snapshot) return res.writeHead(404).end();
-      const body = JSON.stringify(read());
+      if (req.url === statusPaths.events || req.url === historyPaths.events) return subscribe(req, res, authorized);
+      if (req.url !== statusPaths.snapshot && req.url !== historyPaths.snapshot) return res.writeHead(404).end();
+      const body = JSON.stringify(req.url === historyPaths.snapshot ? read() : summary());
       if (!authorized()) return res.writeHead(401).end();
       return res.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
     },
