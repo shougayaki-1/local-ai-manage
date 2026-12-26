@@ -116,6 +116,14 @@ try {
   assert.ok(await sessions.count() >= 2);
   const sessionSearch = page.getByRole('searchbox', { name: 'セッションを検索' });
   const total = await sessions.count();
+  const statusFilter = page.getByRole('combobox', { name: 'セッションの状態' });
+  await statusFilter.selectOption('running');
+  assert.ok(await sessions.count() > 0);
+  await sessionSearch.fill('独立枠で実行中');
+  assert.equal(await sessions.count(), 1);
+  await statusFilter.selectOption('completed');
+  assert.equal(await sessions.count(), 0);
+  await statusFilter.selectOption('');
   await sessionSearch.fill('存在しないセッション');
   assert.equal(await sessions.count(), 0);
   await sessionSearch.clear();

@@ -29,7 +29,7 @@ function routeLabel(s: RuntimeSnapshot, r: RouteStatus) {
     agent ? agentName[agent.kind] : short(r.agentId), r.model ?? 'モデル未計測', r.effort ?? '強度未計測'].join(' / ');
 }
 
-function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface, query: string): Row[] {
+function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface, query: string, status: string): Row[] {
   if (surface === 'projects') return s.projects.map(p => {
     const candidate = menu.actions.find(o => o.projectId === p.id && (o.kind === 'register_project' || o.kind === 'fetch_issues'));
     const slot = candidate && canarySlot(p);
@@ -64,7 +64,7 @@ function listRows(s: RuntimeSnapshot, menu: ActionMenu, surface: Surface, query:
       command: command && command.kind === 'queue' ? command : undefined,
       action: a && (a.next !== 'queue' || command) ? nextAction[a.next] : '詳細を確認' };
   })).sort((a, b) => Number(!!b.command) - Number(!!a.command));
-  if (surface === 'sessions') return sessionTasks(s, query).map(t => {
+  if (surface === 'sessions') return sessionTasks(s, query, status).map(t => {
     const { issue, label } = identity(s, t);
     const { session, effectiveRoute } = t.attempt!;
     const title = issue?.title ?? short(t.id);
@@ -200,26 +200,36 @@ function WorkRows({ menu, surface, select, rows, reviewed, markReviews }: {
 export function WorkList({ surface, select }: { surface: Surface; select: Select }) {
   const { s, operation } = useOperations();
   const [query, setQuery] = useState('');
+  const [status, setStatus] = useState('');
   const [reviewed, markReviews] = useState<string[]>([]);
   const menu = operation.stage === 'ready' && !operation.batch?.running && operation.menu?.cursor === s.cursor
     ? operation.menu : undefined;
   const needle = query.trim().toLocaleLowerCase('ja-JP');
-  const rows = menu ? listRows(s, menu, surface, needle).filter(row => surface !== 'issues' || row.label.toLocaleLowerCase('ja-JP').includes(needle)) : [];
+  const rows = menu ? listRows(s, menu, surface, needle, status).filter(row => surface !== 'issues' || row.label.toLocaleLowerCase('ja-JP').includes(needle)) : [];
   return <section aria-label={names[surface]}>
     <div className="section-heading">
       <Typography component="h2">{names[surface]}{menu && ' · ' + rows.length + '件'}</Typography>
-      {surface === 'sessions' && <SessionSearch query={query} setQuery={setQuery} />}
+      {surface === 'sessions' && <SessionSearch query={query} setQuery={setQuery} status={status} setStatus={setStatus} />}
       {surface === 'issues' && <TextField size="small" label="Issueを検索" placeholder="リポジトリ名・番号・件名" type="search" value={query}
         sx={{ width: '100%', maxWidth: 420 }} onChange={e => setQuery(e.target.value)} />}
     </div>
-    {menu ? <WorkRows key={JSON.stringify([menu.cursor, operation.menuVersion, surface, needle])} rows={rows} surface={surface}
+    {menu ? <WorkRows key={JSON.stringify([menu.cursor, operation.menuVersion, surface, needle, status])} rows={rows} surface={surface}
       select={select} menu={menu} reviewed={reviewed} markReviews={markReviews} /> : <Typography variant="body2">
       {operation.stage === 'unavailable' ? '操作候補を取得できません。画面を更新してください。' : '保存された状態を照合しています。'}
     </Typography>}
   </section>;
 }
 
-export function SessionSearch({ query, setQuery }: { query: string; setQuery: (value: string) => void }) {
-  return <TextField size="small" label="セッションを検索" placeholder="Issue・ID・状態・理由・モデル（空白で絞り込み）"
-    type="search" value={query} sx={{ width: '100%', maxWidth: 420 }} onChange={e => setQuery(e.target.value)} />;
+export function SessionSearch({ query, setQuery, status, setStatus }: {
+  query: string; setQuery: (value: string) => void; status: string; setStatus: (value: string) => void;
+}) {
+  return <div className="section-heading" role="group" aria-label="セッションの絞り込み">
+    <TextField size="small" label="セッションを検索" placeholder="Issue・ID・状態・理由・モデル（空白で絞り込み）"
+      type="search" value={query} sx={{ flex: '1 1 350px', minWidth: 0 }} onChange={e => setQuery(e.target.value)} />
+    <TextField size="small" select label="セッションの状態" value={status} sx={{ minWidth: 164 }}
+      slotProps={{ select: { native: true }, inputLabel: { shrink: true } }} onChange={e => setStatus(e.target.value)}>
+      <option value="">すべての状態</option>
+      {Object.entries(state).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+    </TextField>
+  </div>;
 }
