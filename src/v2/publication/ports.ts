@@ -71,6 +71,10 @@ export type Publication = Readonly<{ intent: Intent; audit: AuditEvent }> & (
 );
 
 export interface PublicationOutbox {
+  /** When supported, durably reject clock regression across all writers before evaluating grants. */
+  readonly observeTime?: (now: number) => void;
+  /** Hold the clock writer only through synchronous dispatch. Never await the network under this fence. */
+  readonly withSendClock?: <T>(expected: Publication, tick: () => number, start: (now: number) => T) => T;
   /** Detached values. Rejection/response loss requires reread. Never rewind a send marker. */
   read(taskId: Id<'task'>): Publication | null;
   pending(): readonly PublicationJob[];

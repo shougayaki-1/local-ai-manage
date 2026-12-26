@@ -9,12 +9,28 @@ import type { AuditEvent } from '../ports.ts';
 import type { Inspection, Intent, Publication, PublicationJob, Publisher, PullId } from './ports.ts';
 import { check, checkTarget, inspect, publishKey, refs } from './remote.ts';
 
+// A denied decision leaves no new outbox entry. Retain its observed time
+// across calls sharing this writer, including calls with a new deps wrapper.
+// Persisted entries still fence reads after reopening the outbox.
+const observedTimes = new WeakMap<Publisher['outbox'], number>();
+function publicationTime(deps: Publisher, previous: Publication | null, persist = true) {
+  check(Boolean(deps.outbox.observeTime) === Boolean(deps.outbox.withSendClock), 'publication_clock_port');
+  let now: number;
+  try { now = deps.clock.now(); }
+  catch { throw new Error('publication_time'); }
+  check(isTimestamp(now) && now >= (observedTimes.get(deps.outbox) ?? 0)
+    && now >= (previous?.audit.observedAt ?? 0), 'publication_time');
+  observedTimes.set(deps.outbox, now);
+  if (persist) deps.outbox.observeTime?.(now);
+  return now;
+}
+
 function audit(reason: string, now: number): AuditEvent {
   return { actorId: 'v2-publication', reason, eventAt: now, observedAt: now, requestId: parseId(randomUUID()) };
 }
 
 function append(deps: Publisher, previous: Publication | null, intent: Intent, phase: Publication['phase'], pull?: PullId) {
-  const event = { intent, audit: audit(phase, deps.clock.now()) };
+  const event = { intent, audit: audit(phase, publicationTime(deps, previous)) };
   let next: Publication;
   if (phase === 'draft' || phase === 'acknowledged') {
     check(pull);
@@ -87,8 +103,7 @@ function decision(deps: Publisher, job: PublicationJob, c: Candidate, previous: 
     ids.add(grant.id);
     decisions.add(category);
   }
-  const now = deps.clock.now();
-  check(isTimestamp(now) && (!previous || now >= previous.audit.observedAt), 'publication_time');
+  const now = publicationTime(deps, previous);
   const facts = { checkpoint, verification, currentDiff, currentPolicyRevision, requiredApprovals, approvals, now };
   const key = publishKey(repositoryId, issueExternalId, task.generation);
   const target = { repositoryId, issueExternalId, issueNumber, publisherId, baseRef, ...refs(key),
@@ -135,20 +150,35 @@ async function prepare(deps: Publisher, job: PublicationJob) {
   return result.entry;
 }
 
-function advance(deps: Publisher, c: Candidate, previous: Publication, view: Inspection) {
+type Advancement = { entry: Publication; response?: Promise<boolean> };
+
+function advance(deps: Publisher, c: Candidate, previous: Publication, view: Inspection): Advancement {
   const { intent, phase } = previous;
+  if (view?.kind === 'unknown' && (phase === 'pushing' || phase === 'creating')) {
+    throw new Error('publication_response_unknown');
+  }
   const { pushed, pull } = inspect(intent.target, view);
   decision(deps, intent.job, c, previous);
   if (phase === 'intended' || phase === 'pushed') {
     check(!pull && pushed === (phase === 'pushed'), 'remote_unexpected');
     // A committed marker is irrevocable, even on a lost commit reply or local crash before sending.
     const entry = append(deps, previous, intent, phase === 'intended' ? 'pushing' : 'creating');
-    decision(deps, intent.job, c, entry);
+    const { facts } = decision(deps, intent.job, c, entry);
     const target = structuredClone(intent.target);
     // Start under admission before yielding. A mutation response alone never proves publication.
-    const response = phase === 'intended' ? deps.github.pushNewHead(target, null)
-      : deps.github.createDraft(target, target.diff.head);
-    return { entry, response: response.then(() => true, () => false) };
+    function start(now: number) {
+      authorizePublication(c.task, { ...facts, now });
+      try {
+        const response = phase === 'intended' ? deps.github.pushNewHead(target, null)
+          : deps.github.createDraft(target, target.diff.head);
+        return { entry, response: response.then(() => true, () => false) };
+      } catch {
+        // The port may throw after sending but before returning a promise.
+        return { entry, response: Promise.resolve(false) };
+      }
+    }
+    const tick = () => publicationTime(deps, entry, false);
+    return deps.outbox.withSendClock ? deps.outbox.withSendClock(entry, tick, start) : start(tick());
   }
   if (phase === 'pushing') {
     check(pushed && !pull, 'push_reconciliation');
@@ -159,7 +189,7 @@ function advance(deps: Publisher, c: Candidate, previous: Publication, view: Ins
   return { entry };
 }
 
-async function reconcile(deps: Publisher, prior: Publication, view: Inspection) {
+async function reconcile(deps: Publisher, prior: Publication, view: Inspection): Promise<Advancement> {
   const { job } = prior.intent;
   const c = await candidate(deps, job);
   const saved = deps.outbox.read(job.taskId);
@@ -185,8 +215,12 @@ export async function publishDraft(deps: Publisher, input: PublicationJob): Prom
   check(typeof repositoryId === 'string' && /^[1-9][0-9]{0,19}$/.test(repositoryId));
   let entry = await deps.withAdmission(repositoryId, () => prepare(deps, job));
   while (entry.phase !== 'acknowledged') {
-    const view = structuredClone(await deps.github.inspect(structuredClone(entry.intent.target))
-      .catch(() => ({ kind: 'unknown' } as const)));
+    let view: Inspection;
+    try {
+      view = structuredClone(await deps.github.inspect(structuredClone(entry.intent.target)));
+    } catch {
+      view = { kind: 'unknown' };
+    }
     const result = await deps.withAdmission(repositoryId, () => reconcile(deps, entry, view));
     if (result.response && !await result.response) throw new Error('publication_response_unknown');
     entry = result.entry;
