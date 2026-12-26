@@ -25,7 +25,7 @@ import type { ProcessHost, Report, SupervisorJournal } from '../supervisor/ports
 import { SQLiteSupervisorJournal } from '../supervisor/sqlite-journal.ts';
 import { LaunchDeliveryError, nonReentrant, WorkerSupervisor } from '../supervisor/supervisor.ts';
 import { currentControls, ensure, Held, installed, order, project, record, slots, validAudit, validatePolicy } from './allocation.ts';
-import { compose, evaluate, preparation, prepare, projectObservations, received, repository, type Context } from './authority.ts';
+import { compose, evaluate, preparation, prepare, projectObservations, received, repository, requireControlPermit, type Context } from './authority.ts';
 import { position, type Position } from './checkpoint.ts';
 import type { Control, Dispatch, Hold, Policy, Recovered, Services, Ticket } from './ports.ts';
 import { plan, recheck, source, type Basis } from './requeue.ts';
@@ -108,7 +108,7 @@ export class Scheduler {
     try {
       const ledger = new FixtureLedger(scheduler.#ctx, scheduler.#store, scheduler.#deps, scheduler.#journal, dir);
       const control = (repo: string, command: Control, audit: AuditEvent, permit: () => void) =>
-        scheduler.#control(repo, command, audit, permit);
+        scheduler.controlPilot(repo, command, audit, permit);
       return { scheduler, display, ledger, control, close() { try { ledger.close(); } finally { close(); } } };
     } catch (error) { close(); throw error; }
   }
@@ -258,7 +258,7 @@ export class Scheduler {
 
   /** No new authority: the trusted local pilot fence is checked under repository admission. */
   controlPilot(repo: string, command: Control, audit: AuditEvent, permit: () => void) {
-    return this.#control(repo, command, audit, permit);
+    return this.#control(repo, command, audit, () => requireControlPermit(permit));
   }
 
   routeFor(scope: RunSpec['scope'], stage: RunSpec['stage']) {
@@ -272,7 +272,7 @@ export class Scheduler {
     ensure(typeof paused === 'boolean', 'control');
     const { system } = this.#ctx;
     return this.#all('all', async () => system.write(() => {
-      permit?.();
+      if (permit !== undefined) requireControlPermit(permit);
       system.db.prepare('UPDATE scheduler SET paused=?').run(Number(paused));
       this.#audit(null, paused ? 'pause' : 'resume', audit);
     }));
@@ -550,14 +550,15 @@ export class Scheduler {
    * A Pause/Disable is not permission to kill or abandon a live worker. */
   async sweep(audit: AuditEvent, repo?: string) {
     audit = auditCopy(audit);
+    ensure(repo === undefined || this.#ctx.policy.repositories.some(item => item.id === repo), 'repository');
     const candidates = new Map<string, LaunchIntent>();
     for (const { intent } of this.view().activeJobs) candidates.set(intent.attemptId, intent);
     for (const item of this.#ctx.policy.repositories) {
-      if (!repo || item.id === repo) {
+      if (repo === undefined || item.id === repo) {
         for (const intent of this.#journal.unresolved(item.id)) candidates.set(intent.attemptId, intent);
       }
     }
-    return Promise.all(Array.from(candidates.values()).filter(intent => !repo || intent.repositoryId === repo)
+    return Promise.all(Array.from(candidates.values()).filter(intent => repo === undefined || intent.repositoryId === repo)
       .map(intent => this.recover(intent, audit)));
   }
 

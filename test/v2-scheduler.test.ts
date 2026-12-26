@@ -61,6 +61,45 @@ async function active(f: Fixture, result: Dispatch) {
   return result;
 }
 
+test('scoped controls require synchronous permission before enabling a repo or resuming the scheduler', async t => {
+  const f = await setup(t, { paused: true });
+  await f.scheduler.control(f.a.repo, 'disable', audit);
+  const before = f.scheduler.view();
+  const controls = () => f.rows('SELECT repo,command FROM scheduler_controls');
+  const history = controls();
+  const invalid: Array<() => void> = [() => false, async () => false, async () => {}, async () => { throw Error('revoked'); }];
+  for (const permit of invalid) {
+    await assert.rejects(f.scheduler.controlPilot(f.a.repo, 'enable', audit, permit), /permission_changed/);
+    await assert.rejects(f.scheduler.setPaused(false, audit, permit), /permission_changed/);
+  }
+  assert.deepEqual(f.reopen().view(), before);
+  assert.deepEqual(controls(), history);
+  const permit = () => {};
+  await f.scheduler.controlPilot(f.a.repo, 'enable', audit, permit);
+  await f.scheduler.setPaused(false, audit, permit);
+  assert.equal(f.scheduler.view().paused, false);
+  assert.equal(f.scheduler.view().repositories.find(r => r.id === f.a.repo)?.status, 'enabled');
+});
+
+test('empty or unregistered sweep scope cannot reconcile another repository on recovery', async t => {
+  const f = await setup(t);
+  const a = await active(f, await f.scheduler.dispatch(f.a.ticket, audit));
+  f.controls.proof = false;
+  f.finish(f.a.plan);
+  assert.equal((await a.done).kind, 'hold');
+  f.controls.proof = true;
+  const before = f.reopen().view();
+  assert.equal(before.activeJobs.length, 1);
+  for (const repo of ['', '999999']) {
+    await assert.rejects(f.scheduler.sweep(audit, repo), /repository/);
+    assert.deepEqual(f.scheduler.view(), before);
+  }
+  assert.deepEqual(await f.scheduler.sweep(audit, f.b.repo), []);
+  assert.deepEqual(f.scheduler.view(), before);
+  assert.deepEqual(await f.scheduler.sweep(audit, f.a.repo), [{ kind: 'settled', intent: a.intent }]);
+  assert.equal(f.controls.spawn, 1);
+});
+
 function empty(f: Fixture) {
   assert.equal(f.scheduler.view().status, 'idle');
   for (const table of ['attempts', 'holds', 'units', 'dispatches', 'outbox', 'audit', 'reservations', 'launches']) {

@@ -20,6 +20,14 @@ export type Context = Readonly<{
   learned?: QuotaObservation[];
 }>;
 
+// A void callback can still return a boolean or Promise in TypeScript.
+// This writer cannot wait for an asynchronous permission decision.
+export function requireControlPermit(permit: () => void) {
+  const result: unknown = permit();
+  if (result instanceof Promise) void result.catch(() => {});
+  ensure(result === undefined, 'permission_changed');
+}
+
 export function repository(policy: Policy, spec: RunSpec) {
   const repo = policy.repositories.find(r => r.projectId === spec.scope.projectId);
   ensure(repo, 'repository');

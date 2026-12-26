@@ -9,7 +9,7 @@ import type { Approval, Checkpoint, RunSpec, Verification } from '../model.ts';
 import { SQLitePublicationOutbox } from '../publication/outbox.ts';
 import type { GitHubPublication, PublicationAuthority } from '../publication/ports.ts';
 import { publishDraft } from '../publication/publish.ts';
-import type { Context } from '../scheduler/authority.ts';
+import { requireControlPermit, type Context } from '../scheduler/authority.ts';
 import { position } from '../scheduler/checkpoint.ts';
 import { acceptedSeal, confirmed, readBound } from '../session-recovery/evidence.ts';
 import { operationFixture } from '../sqlite/database.ts';
@@ -45,8 +45,8 @@ export function commandJournal(inner: SupervisorJournal, admit: OperatorAdmissio
         const prior = tx.current;
         const stop = next.decision?.kind === 'spent' && next.decision.stopRequested
           && !(prior.decision?.kind === 'spent' && prior.decision.stopRequested);
-        if (stop || !prior.decision && next.decision?.kind === 'revoked') admit('cancel', prior.intent);
-        if (!prior.terminal && next.terminal) admit('reconcile', prior.intent);
+        if (stop || !prior.decision && next.decision?.kind === 'revoked') requireControlPermit(() => admit('cancel', prior.intent));
+        if (!prior.terminal && next.terminal) requireControlPermit(() => admit('reconcile', prior.intent));
         tx.save(next);
       } }));
     },
@@ -108,7 +108,7 @@ export class FixtureLedger {
     try {
       system.write(() => {
         this.#tip(cursor);
-        permit();
+        requireControlPermit(permit);
         system.db.prepare('INSERT INTO route_facts(payload,high) VALUES(?,?)').run(payload, observedAt);
       });
     } catch (error) {
@@ -212,7 +212,7 @@ export class FixtureLedger {
         // Verify the current candidate, reviewer and operator *under* the
         // writer, not on stale data sampled before acquiring it. This callback
         // is synchronous and local to the disposable fixture.
-        permit();
+        requireControlPermit(permit);
         check(equal(saved, this.#readReview(intent)), 'stale');
         const next = structuredClone(inspect(execution.attempt.spec, seal, structuredClone(saved)));
         const { verification, independent, approval } = next;
@@ -246,7 +246,7 @@ export class FixtureLedger {
         if (approval) check(saved && equal(saved.verification, verification) && verification.verdict === 'passed'
           && approval.status === 'granted' && approval.source === 'local' && approvalCovers(approval, seal.scope,
             { operation: 'publish', category: 'permission', diff: seal.diff }, now), 'approval_required');
-        permit();
+        requireControlPermit(permit);
         system.db.prepare('INSERT INTO review_facts(attempt,payload,high) VALUES(?,?,?)')
           .run(intent.attemptId, JSON.stringify(next), now);
       });
@@ -263,7 +263,7 @@ export class FixtureLedger {
         // No transaction spans the outbox, Scheduler, or fake remote.
         check(equal(target, intent), 'stale');
         this.#clear(intent);
-        permit();
+        requireControlPermit(permit);
         return action();
       },
       current: (spec, seal) => {
@@ -276,7 +276,7 @@ export class FixtureLedger {
         check(facts.requiredApprovals.length === 1 && facts.requiredApprovals[0]!.category === 'permission'
           && saved.approval && approvalCovers(saved.approval, seal.scope, facts.requiredApprovals[0]!,
             this.#ctx.services.clock.now()), 'approval_expired');
-        permit();
+        requireControlPermit(permit);
         return facts;
       },
     }, intent);
