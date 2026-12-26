@@ -30,6 +30,14 @@
 
 二つの DB と GitHub の一括 commit は仮定しない。送信前の intended は Domain の prepare より先、Draft receipt は Task の review より先、最後の ACK は Domain 再読取より後。起動時は `outbox.pending()` の各 job に同じ `publishDraft(deps, job)` を適用する。履歴の欠損、pending だった Issue の新 generation、publishing だけあって outbox がない状態を自動補完しない。復元は writer 停止後の同世代の Domain archive、Supervisor Journal、公開 outbox の組で行い、個別 DB を巻き戻さない。過去の backup と外部結果のずれがあり得るときは、外部照合と人の確認まで送信を禁止する。保護された DB ディレクトリと整合 backup の運用は移行工程の責任。
 
+### 新規環境での時刻保護
+
+新しい空の公開 outbox に限り、`new SQLitePublicationOutbox(path, 'create-clocked')` で schema v2 を選択できる。再起動時は `'open-clocked'` を指定し、空の DB や旧形式への切替を拒否する。既存の v1 を自動移行しない。引数を省略すると新規作成は従来の v1、既存 DB は形式を自動判定する。旧バイナリは v2 を開けない。運用中の v1 を空の v2 に差し替えてはならない。
+
+v2 は同じ DB の一行に全 writer 共通の観測時刻を記録する。拒否された期限判定も保存し、再起動後の時刻逆行を拒否する。送信マーカーを確定して権限を再確認した後、同じ DB の書き込み権を取得し、マーカーの一致と現在時刻、承認期限を照合して同期的に送信を開始する。応答を待つ前に書き込み権を解放する。v1 は拒否時刻の保持が同一インスタンス内に限られる。いずれも未記録の時刻、DB 全体の巻き戻しや永続化失敗をまたぐ保証はない。
+
+逆行や保存失敗時は全 writer を停止して信頼できる時計と保存状態を確認し、必要なら上記の同世代の組を復元する。時刻の値や送信記録を消去せず、時計が記録時刻に達し、承認の再確認と外部照合が済んでから同じ形式で再開する。送信済みか不明な場合は自動再送しない。
+
 ## 再現
 
 Node 24.12 以上で `node --test test/github-publication.test.ts`。fake GitHub / fake storage の並行送信、権限・差分差替え、未知の照会、誤った PR を拒否する。また、実際の SQLiteExecutionStore、OwnershipGate、SQLiteSupervisorJournal、WorkerSupervisor（合成 Host）から公開用 SQLite まで接続する。push / Draft 応答喪失後の再オープン・整合復元、6種類の outbox commit と2種類の Task commit の前後で停止した場合の収束または保留を検証する。異なる DB での本番試験、実 API の送信試験ではない。

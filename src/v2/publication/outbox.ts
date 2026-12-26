@@ -1,3 +1,4 @@
+import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { isTimestamp } from '../authority.ts';
@@ -46,29 +47,75 @@ PRAGMA application_id=35001;
 PRAGMA user_version=1;
 `;
 
+// Opt-in at creation only. Never upgrade an existing delivery database.
+const clockDdl = `
+CREATE TABLE publication_clock(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  observed INTEGER NOT NULL CHECK(observed BETWEEN 0 AND 9007199254740991)
+) STRICT;
+INSERT INTO publication_clock VALUES(1,0);
+CREATE TRIGGER keep_clock BEFORE DELETE ON publication_clock BEGIN SELECT RAISE(ABORT, 'retained'); END;
+CREATE TRIGGER advance_clock BEFORE UPDATE ON publication_clock WHEN NEW.observed < OLD.observed
+  BEGIN SELECT RAISE(ABORT, 'publication_time'); END;
+PRAGMA user_version=2;
+`;
+
 function catalog(db: DatabaseSync) {
   return JSON.stringify(db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name').all());
 }
 
-function reference() {
+function reference(extra = '') {
   const db = new DatabaseSync(':memory:');
-  try { db.exec(ddl); return catalog(db); } finally { db.close(); }
+  try { db.exec(ddl + extra); return catalog(db); } finally { db.close(); }
 }
 
 const schema = reference();
+const clockSchema = reference(clockDdl);
 
 /** Separate database: no change to #25's schema, audit delivery or archive format. */
 export class SQLitePublicationOutbox implements PublicationOutbox {
   private readonly db: DatabaseSync;
   private readonly memory: boolean;
 
-  constructor(path: string) {
+  readonly observeTime?: (now: number) => void;
+  readonly withSendClock?: PublicationOutbox['withSendClock'];
+  private readonly clocked: boolean;
+
+  constructor(path: string, mode?: 'create-clocked' | 'open-clocked') {
+    check(mode === undefined || mode === 'create-clocked' || mode === 'open-clocked', 'publication_mode');
+    if (mode === 'open-clocked') check(lstatSync(path, { throwIfNoEntry: false })?.isFile(), 'publication_missing_clock');
     this.memory = path === ':memory:';
     const db = this.db = new DatabaseSync(path, { timeout: 5000 });
     try {
       db.exec('PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE');
-      if (catalog(db) === '[]' && db.prepare('PRAGMA application_id').get()?.application_id === 0
-        && db.prepare('PRAGMA user_version').get()?.user_version === 0) db.exec(ddl);
+      const empty = catalog(db) === '[]' && db.prepare('PRAGMA application_id').get()?.application_id === 0
+        && db.prepare('PRAGMA user_version').get()?.user_version === 0;
+      if (mode === 'create-clocked') check(empty, 'publication_not_empty');
+      if (mode === 'open-clocked') check(!empty, 'publication_missing_clock');
+      if (empty) db.exec(mode === 'create-clocked' ? ddl + clockDdl : ddl);
+      this.clocked = db.prepare('PRAGMA user_version').get()?.user_version === 2;
+      if (mode) check(this.clocked, 'publication_missing_clock');
+      if (this.clocked) {
+        this.observeTime = now => this.transaction(() => this.advanceClock(now), true);
+        this.withSendClock = (entry, tick, start) => {
+          const result = this.transaction(floor => {
+            check((entry.phase === 'pushing' || entry.phase === 'creating')
+              && equal(this.load(entry.intent.job.taskId), entry), 'publication_conflict');
+            // Sample after acquiring the writer and checking the exact marker.
+            // No other writer can change the floor before the port starts.
+            const now = tick();
+            check(isTimestamp(now) && now >= floor, 'publication_time');
+            let outcome;
+            try { outcome = { ok: true as const, value: start(now) }; }
+            catch (error) { outcome = { ok: false as const, error }; }
+            // A rejected approval must also advance the clock across restarts.
+            this.advanceClock(now);
+            return outcome;
+          }, true);
+          if (!result.ok) throw result.error;
+          return result.value;
+        };
+      }
       this.validate();
       db.exec('COMMIT');
       check(db.prepare('PRAGMA journal_mode=WAL').get()?.journal_mode === (this.memory ? 'memory' : 'wal'),
@@ -80,20 +127,32 @@ export class SQLitePublicationOutbox implements PublicationOutbox {
 
   private validate() {
     const db = this.db;
-    check(catalog(db) === schema && db.prepare('PRAGMA application_id').get()?.application_id === 35001
-      && db.prepare('PRAGMA user_version').get()?.user_version === 1
+    check(catalog(db) === (this.clocked ? clockSchema : schema)
+      && db.prepare('PRAGMA application_id').get()?.application_id === 35001
+      && db.prepare('PRAGMA user_version').get()?.user_version === (this.clocked ? 2 : 1)
       && db.prepare('PRAGMA synchronous').get()?.synchronous === 2
       && db.prepare('PRAGMA trusted_schema').get()?.trusted_schema === 0, 'publication_schema');
+    if (!this.clocked) return 0;
+    const row = this.db.prepare(`SELECT observed FROM publication_clock WHERE id=1 AND observed >=
+      COALESCE((SELECT json_extract(payload,'$.audit.observedAt') FROM delivery ORDER BY rowid DESC LIMIT 1),0)`).get();
+    check(row && typeof row.observed === 'number' && isTimestamp(row.observed), 'publication_time');
+    return row.observed;
   }
 
-  private transaction<T>(action: () => T, writing = false): T {
+  private advanceClock(now: number) {
+    check(isTimestamp(now) && this.db.prepare(
+      'UPDATE publication_clock SET observed=? WHERE id=1 AND observed<=?'
+    ).run(now, now).changes === 1, 'publication_time');
+  }
+
+  private transaction<T>(action: (floor: number) => T, writing = false): T {
     const db = this.db;
     db.exec(writing ? 'BEGIN IMMEDIATE' : 'BEGIN');
     try {
-      this.validate();
+      const floor = this.validate();
       check(db.prepare('PRAGMA journal_mode').get()?.journal_mode === (this.memory ? 'memory' : 'wal'),
         'publication_wal');
-      const result = action();
+      const result = action(floor);
       db.exec('COMMIT');
       return result;
     } catch (error) {
@@ -115,7 +174,7 @@ export class SQLitePublicationOutbox implements PublicationOutbox {
   read(taskId: Id<'task'>) { return this.transaction(() => this.load(taskId)); }
 
   pending() {
-    return this.transaction(() => this.db.prepare(`SELECT task FROM delivery WHERE phase='intended'
+    return this.transaction(() => this.db.prepare(`SELECT task FROM delivery
       EXCEPT SELECT task FROM delivery WHERE phase='acknowledged'`).all()
       .map(row => this.load(String(row.task))!.intent.job));
   }
@@ -129,9 +188,10 @@ export class SQLitePublicationOutbox implements PublicationOutbox {
       const tip = this.load(job.taskId);
       check(equal(tip, expected), 'publication_conflict');
       checkAppend(tip, next);
+      if (this.clocked) this.advanceClock(next.audit.observedAt);
       if (!tip) {
         // Never open another generation over an unresolved issue, or remap its external identity.
-        const old = this.db.prepare(`SELECT task FROM delivery WHERE phase='intended' AND repo=?
+        const old = this.db.prepare(`SELECT DISTINCT task FROM delivery WHERE repo=?
           AND (issue=? OR json_extract(payload,'$.intent.target.issueNumber')=?
           OR json_extract(payload,'$.intent.scope.issueId')=?)`)
           .all(job.repositoryId, target.issueExternalId, target.issueNumber, next.intent.scope.issueId);

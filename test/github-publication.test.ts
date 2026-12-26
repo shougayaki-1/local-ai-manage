@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,7 +15,7 @@ import type {
   Publisher, RemotePull, Target,
 } from '../src/v2/publication/ports.ts';
 import { publishDraft } from '../src/v2/publication/publish.ts';
-import { publishKey } from '../src/v2/publication/remote.ts';
+import { publishKey, refs } from '../src/v2/publication/remote.ts';
 import { admissionFor } from '../src/v2/sqlite/database.ts';
 import { SQLiteExecutionStore } from '../src/v2/sqlite/store.ts';
 import { supervisorChecks } from '../src/v2/supervisor/delivery.ts';
@@ -261,7 +261,7 @@ test('two publishers racing on the same preflight cannot consume the same outbox
   assert.deepEqual(f.github.calls, ['push', 'draft']);
 });
 
-async function sqlite(t: TestContext) {
+async function sqlite(t: TestContext, mode?: 'create-clocked') {
   const f = setup(t);
   const dir = mkdtempSync(join(tmpdir(), 'publication-'));
   const { currentOwner, goodFacts, audit } = f;
@@ -274,7 +274,7 @@ async function sqlite(t: TestContext) {
   function connect(create: boolean) {
     const store = new SQLiteExecutionStore(dbPath);
     const journal = new SQLiteSupervisorJournal(journalPath, create ? 'create' : 'open');
-    const outbox = new SQLitePublicationOutbox(outboxPath);
+    const outbox = new SQLitePublicationOutbox(outboxPath, mode && !create ? 'open-clocked' : mode);
     const gate = new OwnershipGate(store.ledger, supervisorChecks(fixtureChecks().checks, journal));
     const withAdmission = admissionFor(dbPath);
     Object.assign(f.deps, { store, outbox, gate, withAdmission });
@@ -471,4 +471,248 @@ test('stale approval during receipt commit preserves the exact Draft without adv
   f.change({ approvals: [{ ...grant, revision: 2, decidedAt: 210, expiresAt: 300 }] });
   assert.equal((await f.publish()).phase, 'acknowledged');
   assert.deepEqual(f.github.calls, ['push','draft']);
+});
+
+for (const phase of ['push', 'draft'] as const) {
+  test('synchronous ' + phase + ' error after dispatch preserves the marker and reconciles without replay', async t => {
+    const f = await fixture(t);
+    // A port may dispatch synchronously before returning its response promise.
+    const fail = () => { throw new Error('private adapter diagnostic'); };
+    if (phase === 'push') {
+      const push = f.github.pushNewHead.bind(f.github);
+      f.github.pushNewHead = (...args) => { void push(...args); return fail(); };
+    } else {
+      const draft = f.github.createDraft.bind(f.github);
+      f.github.createDraft = (...args) => { void draft(...args); return fail(); };
+    }
+    await assert.rejects(f.publish(), { message: 'publication_response_unknown' });
+    const marker = f.deps.outbox.read(taskId);
+    assert.equal(marker?.phase, phase === 'push' ? 'pushing' : 'creating');
+    const inspect = f.github.inspect.bind(f.github);
+    for (const unavailable of [fail, async () => fail(), async () => ({ kind: 'unknown' as const })]) {
+      f.github.inspect = unavailable;
+      await assert.rejects(f.publish(), { message: 'publication_response_unknown' });
+      assert.deepEqual(f.deps.outbox.read(taskId), marker);
+    }
+    f.github.inspect = inspect;
+    f.change({ approvals: [] });
+    await assert.rejects(f.publish(), /publication_binding/);
+    assert.deepEqual(f.deps.outbox.read(taskId), marker);
+    f.change({ approvals: [grant] });
+    assert.equal((await f.publish()).phase, 'acknowledged');
+    assert.deepEqual(f.github.calls, ['push', 'draft']);
+    assert.equal(f.github.pulls.length, 1);
+  });
+}
+
+test('a synchronous preflight failure does not send or expose the GitHub port error', async t => {
+  const f = await fixture(t);
+  f.github.inspect = () => { throw new Error('private adapter diagnostic'); };
+  await assert.rejects(f.publish(), { message: 'remote_reconciliation' });
+  assert.equal(f.deps.outbox.read(taskId)?.phase, 'intended');
+  assert.deepEqual(f.github.calls, []);
+});
+
+test('rolling the clock back cannot restore a publication grant observed expired before push', async t => {
+  const f = await fixture(t);
+  f.github.inspectHook = () => f.clock.advance(90);
+  await assert.rejects(f.publish(), /publication_binding/);
+  assert.equal(f.deps.outbox.read(taskId)?.phase, 'intended');
+  f.github.inspectHook = undefined;
+  f.deps.clock = new FakeClock(111);
+  await assert.rejects(f.publish(), /publication_time/);
+  assert.deepEqual(f.github.calls, []);
+});
+
+test('clock errors just before sending preserve the claim and redact diagnostics', async t => {
+  const f = await fixture(t);
+  const append = f.deps.outbox.append.bind(f.deps.outbox);
+  f.deps.outbox.append = (before, entry) => {
+    append(before, entry);
+    if (entry.phase === 'pushing') f.deps.clock = { now() { throw Error('private clock diagnostic'); } };
+  };
+  await assert.rejects(f.publish(), { message: 'publication_time' });
+  assert.equal(f.deps.outbox.read(taskId)?.phase, 'pushing');
+  f.deps.clock = f.clock;
+  await assert.rejects(f.publish(), /push_reconciliation/);
+  assert.deepEqual(f.github.calls, []);
+});
+
+for (const afterPush of [false, true]) {
+  test('SQLite clock survives expiry, reopen and paired restore after push=' + afterPush, async t => {
+    const f = await sqlite(t, 'create-clocked');
+    f.github.inspectHook = () => {
+      if (!!f.github.head === afterPush) f.clock.advance(90);
+    };
+    await assert.rejects(f.publish(), /publication_binding/);
+    const prior = f.db().outbox.read(taskId);
+    assert.equal(prior?.phase, afterPush ? 'pushing' : 'intended');
+    f.github.inspectHook = undefined;
+    f.deps.clock = new FakeClock(111);
+    for (const restart of [f.reopen, f.restore]) {
+      restart();
+      await assert.rejects(f.publish(), /publication_time/);
+      assert.deepEqual(f.db().outbox.read(taskId), prior);
+      assert.deepEqual(f.github.calls, afterPush ? ['push'] : []);
+    }
+    f.deps.clock = new FakeClock(200);
+    await assert.rejects(f.publish(), /publication_binding/);
+    f.change({ approvals: [{ ...grant, id: id<'approval'>(95), decidedAt: 200, expiresAt: 300 }] });
+    assert.equal((await f.publish()).phase, 'acknowledged');
+    assert.deepEqual(f.github.calls, ['push', 'draft']);
+  });
+}
+
+test('clocked creation rejects legacy outboxes and shares the floor across live connections', async t => {
+  const legacy = await sqlite(t);
+  assert.throws(() => new SQLitePublicationOutbox(legacy.path, 'create-clocked'), /publication_not_empty/);
+  assert.throws(() => new SQLitePublicationOutbox(legacy.path, 'open-clocked'), /publication_missing_clock/);
+  legacy.reopen();
+  assert.equal(legacy.db().outbox.observeTime, undefined);
+  assert.equal((await legacy.publish()).phase, 'acknowledged');
+  const f = await sqlite(t, 'create-clocked');
+  const second = new SQLitePublicationOutbox(f.path);
+  t.after(() => second.close());
+  second.observeTime!(200);
+  await assert.rejects(f.publish(), /publication_time/);
+  assert.equal(f.db().outbox.read(taskId), null);
+  assert.deepEqual(f.github.calls, []);
+});
+
+test('a slow clock commit at the send marker cannot carry an expired grant past final admission', async t => {
+  const f = await sqlite(t, 'create-clocked');
+  const box = f.db().outbox;
+  const observe = box.observeTime!;
+  Object.assign(box, { observeTime(now: number) {
+    observe(now);
+    if (box.read(taskId)?.phase === 'pushing') f.clock.advance(90);
+  } });
+  await assert.rejects(f.publish(), /publication_binding/);
+  f.reopen();
+  f.deps.clock = new FakeClock(111);
+  await assert.rejects(f.publish(), /publication_time/);
+  assert.deepEqual(f.github.calls, []);
+});
+
+for (const phase of ['pushing', 'creating']) {
+  test('a second clock observation during final policy lookup fences ' + phase, async t => {
+    const f = await sqlite(t, 'create-clocked');
+    const second = new SQLitePublicationOutbox(f.path, 'open-clocked');
+    t.after(() => second.close());
+    const current = f.deps.current;
+    f.deps.current = (...args) => {
+      if (second.read(taskId)?.phase === phase) second.observeTime!(200);
+      return current(...args);
+    };
+    await assert.rejects(f.publish(), /publication_time/);
+    assert.deepEqual(f.github.calls, phase === 'pushing' ? [] : ['push']);
+    assert.equal(second.read(taskId)?.phase, phase);
+  });
+}
+
+test('clocked readers reject a missing clock or a floor behind the latest delivery', async t => {
+  const f = await sqlite(t, 'create-clocked');
+  await f.publish();
+  const db = new DatabaseSync(f.path);
+  try {
+    db.exec('INSERT OR REPLACE INTO publication_clock VALUES(1,0)');
+    assert.throws(() => f.db().outbox.pending(), /publication_time/);
+    assert.throws(() => new SQLitePublicationOutbox(f.path, 'open-clocked'), /publication_time/);
+    const trigger = db.prepare("SELECT sql FROM sqlite_schema WHERE name='keep_clock'").get()!;
+    db.exec('DROP TRIGGER keep_clock; DELETE FROM publication_clock; ' + trigger.sql);
+    assert.throws(() => f.db().outbox.observeTime!(300), /publication_time/);
+    assert.throws(() => new SQLitePublicationOutbox(f.path, 'open-clocked'), /publication_time/);
+  } finally { db.close(); }
+});
+
+test('invalid clock mode cannot fall back to a legacy writer', () => {
+  assert.throws(() => new SQLitePublicationOutbox(':memory:', '' as 'open-clocked'), /publication_mode/);
+});
+
+test('waiting for the final clock writer cannot extend a grant', async t => {
+  const f = await sqlite(t, 'create-clocked');
+  const box = f.db().outbox;
+  const guarded = box.withSendClock!;
+  const withSendClock: typeof guarded = (expected, tick, start) => {
+    f.clock.advance(90);
+    return guarded(expected, tick, start);
+  };
+  Object.assign(box, { withSendClock });
+  await assert.rejects(f.publish(), /publication_binding/);
+  f.reopen();
+  f.deps.clock = new FakeClock(111);
+  await assert.rejects(f.publish(), /publication_time/);
+  assert.deepEqual(f.github.calls, []);
+});
+
+test('the send marker and clock are fenced only through synchronous dispatch, never the network wait', async t => {
+  const f = await sqlite(t, 'create-clocked');
+  const other = new DatabaseSync(f.path, { timeout: 0 });
+  t.after(() => other.close());
+  const active = deferred<void>(), response = deferred<void>();
+  const push = f.github.pushNewHead.bind(f.github);
+  let guarded = 0;
+  f.github.beforeSend = () => {
+    assert.throws(() => other.exec('BEGIN IMMEDIATE'), /locked/);
+    ++guarded;
+  };
+  f.github.pushNewHead = async (...args) => {
+    await push(...args);
+    active.resolve();
+    await response.promise;
+  };
+  const pending = f.publish();
+  try {
+    await Promise.race([active.promise, pending]);
+    assert.equal(guarded, 1);
+    other.exec('BEGIN IMMEDIATE; ROLLBACK');
+    assert.equal(f.db().outbox.read(taskId)?.phase, 'pushing');
+  } finally { response.resolve(); }
+  assert.equal((await pending).phase, 'acknowledged');
+  assert.equal(guarded, 2);
+  assert.deepEqual(f.github.calls, ['push', 'draft']);
+});
+
+test('explicit clocked reopen never creates an empty replacement on a missing path', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'clock-reopen-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'missing.db');
+  assert.throws(() => new SQLitePublicationOutbox(path, 'open-clocked'), /publication_missing_clock/);
+  assert.equal(existsSync(path), false);
+});
+
+test('a lost initial delivery cannot hide an unresolved push or free its Issue lane', async t => {
+  for (const mode of [undefined, 'create-clocked'] as const) {
+    const f = await sqlite(t, mode);
+    f.github.lose = 'push';
+    await assert.rejects(f.publish(), /response_unknown/);
+    const box = f.db().outbox;
+    const tip = box.read(taskId)!;
+    const raw = new DatabaseSync(f.path);
+    try {
+      const trigger = raw.prepare("SELECT sql FROM sqlite_schema WHERE name='retain'").get()!;
+      raw.exec("DROP TRIGGER retain; DELETE FROM delivery WHERE phase='intended'; " + trigger.sql);
+    } finally { raw.close(); }
+    const key = publishKey(tip.intent.target.repositoryId, tip.intent.target.issueExternalId, 2);
+    const conflicting: Publication = { phase: 'intended', pull: null,
+      audit: { ...tip.audit, reason: 'intended' }, intent: { ...tip.intent, key, generation: 2,
+        target: { ...tip.intent.target, ...refs(key) }, draftPrId: id<'pullRequest'>(79),
+        scope: { ...scope, taskId: id<'task'>(80) }, job: { ...job, taskId: id<'task'>(80) } } };
+    assert.throws(() => box.append(null, conflicting), /publication_transition/);
+    assert.throws(() => box.pending(), /publication_transition/);
+    assert.deepEqual(f.github.calls, ['push']);
+  }
+});
+
+test('reentrant writes on the dispatch connection cannot roll back its outer transaction', async t => {
+  const f = await sqlite(t, 'create-clocked');
+  const box = f.db().outbox;
+  let fenced = 0;
+  f.github.beforeSend = () => {
+    assert.throws(() => box.observeTime!(500), /within a transaction/);
+    ++fenced;
+  };
+  assert.equal((await f.publish()).phase, 'acknowledged');
+  assert.equal(fenced, 2);
+  assert.deepEqual(f.github.calls, ['push', 'draft']);
 });
