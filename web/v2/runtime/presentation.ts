@@ -76,11 +76,12 @@ export const short = (id: string) => id.slice(0, 4) + '…' + id.slice(-8);
 export const verification = { passed: '合格', failed: '失敗', blocked: '検証不可', unmeasured: '未計測', stale: '古い情報' };
 export const approval = { pending: '承認待ち', granted: '承認済み', rejected: '却下', revoked: '承認取消', stale: '承認の再確認が必要', unmeasured: '未計測' };
 
-export function sessionTasks(s: RuntimeSnapshot, query: string) {
+export function sessionTasks(s: RuntimeSnapshot, query: string, status: string) {
   const terms = query.trim().toLocaleLowerCase('ja-JP').split(/\s+/u).filter(Boolean);
   return s.tasks.filter(task => {
     const session = task.attempt?.session;
-    if (!session || !terms.length) return !!session;
+    if (!session || (status && task.status !== status)) return false;
+    if (!terms.length) return true;
     const { issue, label } = identity(s, task);
     const route = task.attempt?.effectiveRoute;
     const fields = [label, issue?.title, session.id, short(session.id), state[task.status],

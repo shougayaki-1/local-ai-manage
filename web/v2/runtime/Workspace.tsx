@@ -162,9 +162,10 @@ function Dashboard({ s, select }: { s: RuntimeSnapshot; select: Select }) {
 }
 function Sessions({ s, select }: { s: RuntimeSnapshot; select: Select }) {
   const [query, setQuery] = useState('');
+  const [status, setStatus] = useState('');
   return <>
-    <SessionSearch query={query} setQuery={setQuery} />
-    <Group name="セッション一覧"><TaskRows s={s} tasks={sessionTasks(s, query)} select={select} sessions /></Group>
+    <SessionSearch query={query} setQuery={setQuery} status={status} setStatus={setStatus} />
+    <Group name="セッション一覧"><TaskRows s={s} tasks={sessionTasks(s, query, status)} select={select} sessions /></Group>
   </>;
 }
 function Issues({ s, select }: { s: RuntimeSnapshot; select: Select }) {

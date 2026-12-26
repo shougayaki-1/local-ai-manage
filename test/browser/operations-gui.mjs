@@ -234,6 +234,13 @@ try {
   await sessionSearch.fill('実行中　検索結果');
   assert.equal(await sessionRows.count(), 1);
   assert.equal(await target.isChecked(), false);
+  const statusFilter = page.getByRole('combobox', { name: 'セッションの状態' });
+  await target.check();
+  await statusFilter.selectOption('running');
+  assert.equal(await target.isChecked(), false);
+  await statusFilter.selectOption('completed');
+  assert.equal(await sessionRows.count(), 0);
+  await statusFilter.selectOption('');
   await sessionSearch.clear();
   await select('セッション一覧', '検索結果の並び順');
   await button(dialog, '実行を中止').click();
