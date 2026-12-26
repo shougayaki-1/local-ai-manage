@@ -145,3 +145,21 @@ test('session detail rechecks authority after reading, during revocation and aft
   await delay(15);
   await expired.read(401);
 });
+
+test('only a review-enabled history preview returns the saved synthetic check target', async t => {
+  const { controlScenario } = await import('./fixtures/runtime-controls.ts');
+  const f = await controlScenario(Date.now, {}, { workbench: true });
+  t.after(f.close);
+  const { start } = await setup(t);
+  const frame = f.display.read(f.scope);
+  const review = frame.reviews.find(r => r.verification === 'failed')!;
+  const req = detailRequest(frame, review.taskId);
+  for (const capabilities of [undefined, ['pause'] as const, f.capabilities]) {
+    const preview = await start({ display: f.display, scope: f.scope, capabilities,
+      actions: capabilities ? f.actions : undefined });
+    const body = await preview.read(200, { ...preview.auth, [detailHeader]: JSON.stringify(req) });
+    assert.equal(body.verification.copyTarget, capabilities === f.capabilities ? 'link' : undefined);
+    assert.equal(body.verification.status, 'failed');
+    assert.equal(body.verification.log, 'unavailable');
+  }
+});

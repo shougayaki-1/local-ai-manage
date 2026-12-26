@@ -79,7 +79,7 @@ export async function openStatusServer(options: StatusOptions) {
       if (request.cursor !== frame.cursor || !scope.projects.includes(request.projectId)
         || !scope.accounts.includes(request.accountId)) return res.writeHead(409).end();
       const record = display.detail(scope, structuredClone(request));
-      const body = JSON.stringify(decodeDetail(record, request, frame));
+      const body = JSON.stringify(decodeDetail(record, request, frame, !materials));
       if (!authorized()) return res.writeHead(401).end();
       if (Buffer.byteLength(body) > detailBytes) return res.writeHead(503).end();
       return res.writeHead(200, { 'Content-Type': 'application/json' }).end(body);

@@ -98,3 +98,46 @@ test('a late response cannot revive an aborted selection after another selection
   reply(Response.json(first));
   assert.deepEqual(await pending, { status: 'unavailable' });
 });
+
+test('expiring a review at the same cursor removes only the check breakdown', async t => {
+  const { controlScenario } = await import('./fixtures/runtime-controls.ts');
+  let now = Date.now();
+  const f = await controlScenario(() => now, {}, { workbench: true });
+  t.after(f.close);
+  const frame = f.display.read(f.scope);
+  const review = frame.reviews.find(r => r.verification === 'passed')!;
+  const target = detailRequest(frame, review.taskId);
+  const previous = f.display.detail(f.scope, target);
+  assert.equal(previous.verification.copyTarget, 'action');
+  now = review.independent!.validUntil;
+  const expired = f.display.read(f.scope);
+  assert.equal(expired.cursor, frame.cursor);
+  const current = f.display.detail(f.scope, target);
+  assert.equal(current.verification.copyTarget, undefined);
+  const read = (body: unknown) => readSessionDetail(expired, review.taskId, new AbortController().signal,
+    previous, async () => Response.json(body));
+  assert.equal((await read(current)).status, 'ready');
+  assert.equal((await read(previous)).status, 'unavailable');
+});
+
+test('a delayed detail response cannot retain copy checks between the deadline and the next SSE tick', async t => {
+  const { controlScenario } = await import('./fixtures/runtime-controls.ts');
+  const now = Date.now();
+  const f = await controlScenario(() => now, {}, { workbench: true });
+  t.after(f.close);
+  const frame = f.display.read(f.scope);
+  const review = frame.reviews.find(r => r.verification === 'failed')!;
+  const previous = f.display.detail(f.scope, detailRequest(frame, review.taskId));
+  assert.equal(previous.verification.copyTarget, 'link');
+  const expired = structuredClone(previous);
+  delete expired.verification.copyTarget;
+  t.mock.method(Date, 'now', () => review.independent!.validUntil);
+  for (const body of [previous, expired]) {
+    const result = await readSessionDetail(frame, review.taskId, new AbortController().signal,
+      previous, async () => Response.json(body));
+    assert.deepEqual(result, { status: 'ready', view: expired });
+  }
+  const forged = { ...previous.verification, copyTarget: 'action' };
+  assert.equal((await readSessionDetail(frame, review.taskId, new AbortController().signal,
+    previous, async () => Response.json({ ...previous, verification: forged }))).status, 'unavailable');
+});

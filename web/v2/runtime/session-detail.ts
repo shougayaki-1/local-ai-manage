@@ -1,6 +1,6 @@
 import type { RuntimeSnapshot } from '../../../src/v2/runtime-status/contract.ts';
 import {
-  decodeDetail, detailBytes, detailHeader, detailPath, detailRequest, type DetailView,
+  copyTarget, decodeDetail, detailBytes, detailHeader, detailPath, detailRequest, type DetailView,
 } from '../../../src/v2/runtime-status/detail-contract.ts';
 
 type Result = { status: 'ready'; view: DetailView } | { status: 'expired' | 'unavailable' };
@@ -26,6 +26,12 @@ async function readBody(response: Response) {
   } finally { await reader.cancel(); }
 }
 
+export function checkDeadline(frame: RuntimeSnapshot, taskId: string, view?: DetailView) {
+  const brief = frame.reviews.find(r => r.taskId === taskId)?.brief;
+  return view?.taskId === taskId && view.cursor === frame.cursor && brief?.status === 'verified'
+    && view.verification.copyTarget === brief.id && copyTarget(frame, taskId) === brief.id ? brief.validUntil : 0;
+}
+
 export async function readSessionDetail(frame: RuntimeSnapshot, taskId: string, signal: AbortSignal,
   previous?: DetailView, request: typeof fetch = fetch): Promise<Result> {
   try {
@@ -37,7 +43,13 @@ export async function readSessionDetail(frame: RuntimeSnapshot, taskId: string, 
     if (response.status === 401 || response.status === 403) return { status: 'expired' };
     if (response.status !== 200) return { status: 'unavailable' };
     const view = decodeDetail(await readBody(response), target, frame);
-    if (signal.aborted || previous?.cursor === view.cursor && JSON.stringify(view) !== JSON.stringify(previous))
+    // Expiring review materials can remove only this optional projection
+    // without changing a commit. Keep every other same-cursor check intact.
+    const now = Date.now();
+    if (view.verification.copyTarget && checkDeadline(frame, taskId, view) <= now) delete view.verification.copyTarget;
+    const prior = previous?.verification.copyTarget && checkDeadline(frame, taskId, previous) <= now
+      ? { ...previous, verification: { ...previous.verification, copyTarget: undefined } } : previous;
+    if (signal.aborted || prior?.cursor === view.cursor && JSON.stringify(view) !== JSON.stringify(prior))
       return { status: 'unavailable' };
     // A new cursor can advance verification or append events. It cannot
     // change an event already observed in this attempt's retained suffix.

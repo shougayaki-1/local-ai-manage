@@ -79,7 +79,8 @@ test('canary binds the stored verification to the sealed diff and discards stale
     const result = projectDetail(db, frame, f.scope, detailRequest(frame, slot.task));
     assert.equal(result.verification.status, ordinal === 7 ? 'failed' : 'passed');
     assert.equal(result.events.at(-1)!.kind, 'complete');
-    assert.doesNotMatch(JSON.stringify(result), /evidenceRef|messageRef|diagnosticRef|nativeId|copy-check|canary-opencode/);
+    if (ordinal === 18) assert.equal(result.events.find(event => event.kind === 'progress')?.summary, summaries.progress.open);
+    assert.doesNotMatch(JSON.stringify(result), /evidenceRef|messageRef|diagnosticRef|nativeId|copy-check|canary-opencode|fixture:opencode/);
   }
 });
 
@@ -155,4 +156,30 @@ test('an omitted header preserves totals while explicit conflicting history disa
   assert.throws(() => decodeDetail(result, r, frame), /detail_unavailable/);
   session.history = null;
   assert.throws(() => detailRequest(frame, task.id), /detail_unavailable/);
+});
+
+test('history details expose a closed check target only on matching review evidence', async t => {
+  const { controlScenario } = await import('./fixtures/runtime-controls.ts');
+  const f = await controlScenario(Date.now, {}, { workbench: true });
+  t.after(f.close);
+  const frame = f.display.read(f.scope);
+  const targets = [];
+  for (const review of frame.reviews) {
+    const request = detailRequest(frame, review.taskId);
+    const view = decodeDetail(f.display.detail(f.scope, request), request, frame);
+    const { verification } = view;
+    targets.push([verification.status, verification.copyTarget]);
+    assert.equal(verification.log, 'unavailable');
+    assert.doesNotMatch(JSON.stringify(view), /evidenceRef|synthetic-copy-check|diff --git|戻る|保存ボタン/);
+    for (const copyTarget of ['private', verification.copyTarget === 'action' ? 'link' : 'action'])
+      assert.throws(() => decodeDetail({ ...view, verification: { ...verification, copyTarget } }, request, frame));
+    if (verification.copyTarget) {
+      assert.throws(() => decodeDetail(view, request, { ...frame, readOnly: true }));
+      const stripped = structuredClone(frame);
+      delete stripped.reviews.find(r => r.taskId === review.taskId)!.brief;
+      assert.throws(() => decodeDetail(view, request, stripped));
+      assert.throws(() => decodeDetail(view, request, { ...frame, observedAt: review.independent!.validUntil }));
+    }
+  }
+  assert.deepEqual(targets, [['unmeasured', undefined], ['failed', 'link'], ['passed', 'action']]);
 });

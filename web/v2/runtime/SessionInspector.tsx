@@ -4,7 +4,7 @@ import type { RuntimeSnapshot, SessionStatus } from '../../../src/v2/runtime-sta
 import { detailRequest, type DetailView } from '../../../src/v2/runtime-status/detail-contract.ts';
 import { SessionHistory } from './SessionHistory.tsx';
 import { SessionReport } from './SessionReport.tsx';
-import { readSessionDetail } from './session-detail.ts';
+import { checkDeadline, readSessionDetail } from './session-detail.ts';
 
 type Props = { frame: RuntimeSnapshot; taskId: string; session: SessionStatus; expire?: () => void };
 
@@ -21,6 +21,21 @@ export function SessionInspector({ frame, taskId, session, expire }: Props) {
   const enabled = !!expire && eligible(frame, taskId);
   const cursor = frame.cursor;
   const visible = result?.cursor === cursor ? result : undefined;
+  // SSE can be silent across the exact material deadline. Keep the saved
+  // verdict and filters, but remove the optional check without a new GET.
+  const deadline = checkDeadline(frame, taskId, visible?.view);
+  useEffect(() => {
+    if (!deadline) return;
+    const timer = setTimeout(() => {
+      setResult(current => {
+        if (current !== visible || !current?.view) return current;
+        const view = structuredClone(current.view);
+        delete view.verification.copyTarget;
+        return { ...current, view };
+      });
+    }, Math.min(2147483647, Math.max(0, deadline - Date.now())));
+    return () => clearTimeout(timer);
+  }, [deadline, visible]);
   useEffect(() => {
     if (!open || !enabled) return;
     const controller = new AbortController();
@@ -42,7 +57,8 @@ export function SessionInspector({ frame, taskId, session, expire }: Props) {
       setOpen(value => !value);
     }}>{open ? '実行履歴の概要に戻る' : '実行記録の詳細を見る'}</Button>}
     {!enabled || !open ? <SessionHistory session={session} />
-      : visible?.view ? <SessionReport view={visible.view} filter={filter} onFilter={setFilter} />
+      : visible?.view ? <SessionReport showCheck={deadline > Date.now()}
+          view={visible.view} filter={filter} onFilter={setFilter} />
         : <Typography role="status" variant="body2">{visible
           ? 'この実行の詳細を照合できません。最新の状態を取得してから再度お試しください。'
           : '保存済みの実行記録を確認しています。'}</Typography>}

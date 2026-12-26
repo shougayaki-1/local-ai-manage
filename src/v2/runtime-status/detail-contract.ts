@@ -1,4 +1,5 @@
 // Browser-safe, fixed vocabulary. A response is useful only for its exact frame.
+import { sameBriefTarget, type ArticleId } from './brief-catalog.ts';
 import type { ReviewStatus, RuntimeSnapshot, SessionEvent } from './contract.ts';
 import { cursorPattern } from './decode.ts';
 
@@ -13,7 +14,7 @@ export type DetailRequest = {
 export type DetailView = DetailRequest & {
   conversation: 'unavailable' | 'omitted'; tools: 'unavailable' | 'omitted'; omitted: number;
   events: (SessionEvent & { summary: string })[];
-  verification: { status: ReviewStatus['verification']; summary: string; log: 'unavailable' | 'omitted' };
+  verification: { status: ReviewStatus['verification']; summary: string; copyTarget?: ArticleId; log: 'unavailable' | 'omitted' };
 };
 
 export const summaries = {
@@ -69,7 +70,17 @@ export function detailRequest(frame: RuntimeSnapshot, taskId: string): DetailReq
     accountId: a.route.accountId, sessionId: a.session.id, checkpointId: task.checkpointId, digest: review?.diff?.digest ?? null });
 }
 
-export function decodeDetail(value: unknown, request: DetailRequest, frame: RuntimeSnapshot): DetailView {
+// This is an extra projection of an authenticated review fact, never a
+// substitute for the stored verdict or a permission to approve the change.
+export function copyTarget(frame: RuntimeSnapshot, taskId: string) {
+  const task = frame.tasks.find(t => t.id === taskId);
+  const project = frame.projects.find(p => p.id === task?.projectId);
+  const review = frame.reviews.find(r => r.taskId === taskId);
+  return !frame.readOnly && task && project && review?.brief?.status === 'verified'
+    && sameBriefTarget(project, task, review, frame.observedAt) ? review.brief.id : undefined;
+}
+
+export function decodeDetail(value: unknown, request: DetailRequest, frame: RuntimeSnapshot, omitCopyTarget = false): DetailView {
   fields(value, ids + ' conversation tools omitted events verification');
   const v = value as DetailView;
   const r = detailRequest(frame, decodeDetailRequest(request).taskId);
@@ -79,7 +90,9 @@ export function decodeDetail(value: unknown, request: DetailRequest, frame: Runt
   const session = attempt.session!;
   const agent = frame.agents.find(a => a.id === attempt.route.agentId)?.kind;
   const status = frame.reviews.find(row => row.taskId === r.taskId)?.verification ?? 'unmeasured';
-  fields(v.verification, 'status summary log');
+  const extra = v.verification && Object.hasOwn(v.verification, 'copyTarget');
+  fields(v.verification, 'status summary log' + (extra ? ' copyTarget' : ''));
+  if (extra && !omitCopyTarget) check(v.verification.copyTarget && v.verification.copyTarget === copyTarget(frame, task.id));
   check(v.verification.status === status && Object.hasOwn(summaries.verification, status)
     && v.verification.summary === summaries.verification[status] && v.verification.log === 'unavailable'
     && v.conversation === 'unavailable' && v.tools === 'unavailable');
@@ -120,5 +133,6 @@ export function decodeDetail(value: unknown, request: DetailRequest, frame: Runt
   if (task.stopReason !== null || ['succeeded', 'failed', 'interrupted'].includes(attempt.status))
     check(events.at(-1)?.kind === 'complete');
   return { ...r, conversation: 'unavailable', tools: 'unavailable', omitted: v.omitted, events,
-    verification: { status, summary: summaries.verification[status], log: 'unavailable' } };
+    verification: { status, summary: summaries.verification[status], log: 'unavailable',
+      ...extra && !omitCopyTarget && { copyTarget: v.verification.copyTarget } } };
 }

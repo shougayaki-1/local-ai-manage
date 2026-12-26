@@ -8,7 +8,8 @@ import { acceptedSeal } from '../session-recovery/evidence.ts';
 import { assertPreviewReader, operationFixture, transaction } from '../sqlite/database.ts';
 import { routeView } from './catalog.ts';
 import type { RuntimeSnapshot } from './contract.ts';
-import { decodeDetail, decodeDetailRequest, detailLimit, detailRequest, summaries,
+import { matchingRecord } from './synthetic-review.ts';
+import { copyTarget, decodeDetail, decodeDetailRequest, detailLimit, detailRequest, summaries,
   type DetailRequest, type DetailView } from './detail-contract.ts';
 import type { SavedReview } from './fixture-ledger.ts';
 import { executionSummary, type Scope } from './projection.ts';
@@ -69,7 +70,10 @@ export function projectDetail(db: DatabaseSync, frame: RuntimeSnapshot, scope: S
         && (!seal || equal(seal.scope, spec.scope) && equal(seal.worktree, spec.worktree)));
       const saved = operationFixture(db) && db.prepare(
         'SELECT payload FROM review_facts WHERE attempt=? ORDER BY id DESC LIMIT 1').get(attempt.id);
-      const fact = saved ? (JSON.parse(String(saved.payload)) as SavedReview).verification : e.repairVerification;
+      const record = saved ? JSON.parse(String(saved.payload)) as SavedReview : undefined;
+      const fact = record ? record.verification : e.repairVerification;
+      const target = record && seal && matchingRecord(spec, seal, record.verification, record.independent)
+        && equal(record.independent, review?.independent) ? copyTarget(frame, task.id) : undefined;
       if (fact) check(seal && fact.checkpointId === seal.id && equal(fact.scope, spec.scope) && equal(fact.diff, seal.diff));
       const status = fact?.verdict ?? 'unmeasured';
       check(status === (review?.verification ?? 'unmeasured') && Object.hasOwn(summaries.verification, status));
@@ -77,8 +81,12 @@ export function projectDetail(db: DatabaseSync, frame: RuntimeSnapshot, scope: S
         json_extract(item,'$.kind') AS kind, json_extract(item,'$.sequence') AS sequence,
         json_extract(item,'$.occurredAt') AS occurredAt,
         CASE json_extract(item,'$.kind')
-          WHEN 'progress' THEN CASE WHEN json_extract(item,'$.messageRef') IN
-            ('codex/item/completed','codex/item.completed','canary-opencode') THEN json_extract(item,'$.messageRef') END
+          WHEN 'progress' THEN CASE
+            WHEN json_extract(item,'$.messageRef') IN ('codex/item/completed','codex/item.completed')
+              THEN json_extract(item,'$.messageRef')
+            WHEN json_extract(item,'$.messageRef') IN ('canary-opencode',
+              'fixture:opencode:' || attempt || ':planning', 'fixture:opencode:' || attempt || ':editing',
+              'fixture:opencode:' || attempt || ':checking') THEN 'canary-opencode' END
           WHEN 'quota' THEN json_extract(item,'$.observation')
           WHEN 'session' THEN json_extract(item,'$.session.id') END AS detail,
         (json_extract(item,'$.attemptId')=? AND json_type(item,'$.version')='integer'
@@ -116,7 +124,7 @@ export function projectDetail(db: DatabaseSync, frame: RuntimeSnapshot, scope: S
         return { kind, sequence, occurredAt, summary };
       });
       return decodeDetail({ ...r, events, omitted, conversation: 'unavailable', tools: 'unavailable',
-        verification: { status, summary: summaries.verification[status], log: 'unavailable' } }, r, frame);
+        verification: { status, summary: summaries.verification[status], log: 'unavailable', ...target && { copyTarget: target } } }, r, frame);
     }, true);
   } catch { throw Error('detail_unavailable'); }
 }

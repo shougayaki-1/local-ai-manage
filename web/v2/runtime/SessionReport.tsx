@@ -7,8 +7,8 @@ const labels: Record<DetailView['events'][number]['kind'], string> = {
   session: 'セッション記録', progress: '進捗報告', quota: '利用枠の観測', complete: '終了報告',
 };
 
-export function SessionReport({ view, filter, onFilter }: {
-  view: DetailView; filter: string; onFilter: (value: string) => void;
+export function SessionReport({ showCheck, view, filter, onFilter }: {
+  showCheck: boolean; view: DetailView; filter: string; onFilter: (value: string) => void;
 }) {
   const { events, omitted, verification } = view;
   const last = events.at(-1);
@@ -24,6 +24,11 @@ export function SessionReport({ view, filter, onFilter }: {
         <strong>終了報告</strong>　{last?.kind === 'complete' ? last.summary : 'まだ届いていません。'}
       </Typography>
       <Typography variant="body2"><strong>差分の検証</strong>　{verification.summary}</Typography>
+      {showCheck && verification.copyTarget && <Box component="section" aria-label="保存済みの合成検証">
+        <Typography variant="body2"><strong>合成検証の対象</strong>　{verification.copyTarget}.txt</Typography>
+        <Typography variant="body2">artifact-integrity　変更前・変更後・保存差分のハッシュが一致</Typography>
+        <Typography variant="body2">copy-check　末尾の改行を含む指定文言と{verification.status === 'passed' ? '一致' : '不一致'}</Typography>
+      </Box>}
       <Typography variant="body2" color="text.secondary">
         {sources.every(([, status]) => status === 'unavailable')
           ? 'この環境では会話本文、ツールの入出力、検証ログは未取得です。'
