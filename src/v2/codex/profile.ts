@@ -40,7 +40,11 @@ export function validateProfile(profile: Profile, route: RunRoute) {
 export async function identity(rpc: Rpc, profile: Profile, strict = false) {
   const { account, userId, requiresOpenaiAuth } = await rpc.request('account/read', { refreshToken: false });
   check(account && object(account).type === 'chatgpt', 'codex_auth');
-  if (strict) {
+  if (!strict) {
+    // Older fixtures can omit these fields, but never contradict the login list.
+    check(requiresOpenaiAuth === undefined || requiresOpenaiAuth === true, 'codex_auth');
+    check(userId === undefined || userId === profile.account.subject, 'codex_auth_drift');
+  } else {
     check(requiresOpenaiAuth === true && typeof userId === 'string' && userId, 'codex_auth');
     check(userId === profile.account.subject, 'codex_auth_drift');
   }

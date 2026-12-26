@@ -3,6 +3,7 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { isAbsolute, resolve, basename, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sameRoute, supports } from '../authority.ts';
+import { matchesExecution, validLaunchIntent } from '../launch-intent.ts';
 import { resumeSource } from '../lifecycle.ts';
 import type { Execution } from '../lifecycle.ts';
 import { parseId } from '../model.ts';
@@ -67,12 +68,20 @@ export function codexAppServerArguments(): string[] {
 const operations = ['execute', 'native_resume', 'steer', 'cancel'] as const;
 const inputText = (text: string) => [{ type: 'text', text, text_elements: [] }];
 
+// A void callback can still return a promise at runtime. Never send on an
+// unresolved check, even if it ultimately succeeds.
+function checkedAdmission(result: unknown) {
+  if (result instanceof Promise) void result.catch(() => {});
+  check(result === undefined, 'codex_admission');
+}
+
 export class CodexAdapter implements AgentAdapter {
   private host: CodexHost;
   private profile: Profile;
   private binding?: Binding;
   private claimed = false;
-  private active?: { owner: ExecutionOwner; rpc: Rpc; threadId: string; turn: Turn };
+  private checking = false;
+  private active?: { owner: ExecutionOwner; rpc: Rpc; threadId: string; turn: Turn; cancelling: boolean };
 
   constructor(host: CodexHost, profile: Profile, binding?: Binding) {
     this.host = host;
@@ -137,7 +146,7 @@ export class CodexAdapter implements AgentAdapter {
     try { return await catalog(rpc); } finally { rpc.close(); }
   }
 
-  private proof(route: RunRoute, operation: CapabilityOperation, revision?: number) {
+  private proof(route: RunRoute, operation: CapabilityOperation, revision?: number, now = this.host.now()) {
     const { agent, proofs } = this.profile;
     if ((this.binding?.transport ?? 'app-server') !== this.profile.proofTransport) return;
     if (this.binding?.transport === 'exec' && (operation === 'steer' || operation === 'cancel')) return;
@@ -145,7 +154,7 @@ export class CodexAdapter implements AgentAdapter {
       && p.evidenceRef && p.adapterVersion === agent.adapterVersion && p.protocolVersion === agent.protocolVersion
       && p.binaryIdentity === agent.binaryIdentity && sameRoute(p.route, route)
       && (revision === undefined || revision === p.revision)
-      && p.observedAt <= this.host.now() && this.host.now() < p.validUntil);
+      && p.observedAt <= now && now < p.validUntil);
   }
 
   async discover(route: RunRoute): Promise<readonly Capability[]> {
@@ -165,9 +174,9 @@ export class CodexAdapter implements AgentAdapter {
     });
   }
 
-  private requireProof(spec: RunSpec, operation: CapabilityOperation) {
-    const proof = this.proof(spec.route, operation, spec.capabilityRevision);
-    check(proof && supports(proof, operation, this.profile.agent, spec, this.host.now()), 'codex_capability');
+  private requireProof(spec: RunSpec, operation: CapabilityOperation, now = this.host.now()) {
+    const proof = this.proof(spec.route, operation, spec.capabilityRevision, now);
+    check(proof && supports(proof, operation, this.profile.agent, spec, now), 'codex_capability');
   }
 
   private validate(spec: RunSpec, owner: ExecutionOwner, input: StartInput) {
@@ -176,9 +185,12 @@ export class CodexAdapter implements AgentAdapter {
       && binding.cwd !== '/' && binding.cwd !== this.profile.home && !binding.cwd.startsWith(this.profile.home + '/')
       && !this.profile.home.startsWith(binding.cwd + '/'));
     const { execution, source } = binding;
-    const { reservation, attempt } = execution;
+    const { reservation, attempt, launchIntent } = execution;
     check(execution.task.id === spec.scope.taskId && execution.task.attemptId === attempt.id
       && reservation.taskId === execution.task.id && execution.task.status === 'reserved'
+      && (launchIntent === undefined || validLaunchIntent(launchIntent)
+        && matchesExecution(launchIntent, execution) && equal(launchIntent, owner))
+      && !attempt.effectiveRoute && !attempt.completion
       && !execution.exitEvidence && !execution.launchReports?.length && !execution.exitReports?.length
       && !this.claimed && execution.launchClaimed && !execution.evidenceConflict && spec.version === 1
       && attempt.status === 'launching' && reservation.status === 'launching' && equal(attempt.spec, spec)
@@ -207,10 +219,18 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   private ready(spec: RunSpec) {
-    check(this.host.now() < Math.min(spec.expiresAt, this.binding!.execution.reservation.expiresAt), 'codex_expired');
-    this.requireProof(spec, 'execute');
-    if (spec.intent.kind === 'native_resume') this.requireProof(spec, 'native_resume');
-    this.host.assertCurrent?.();
+    const deadline = Math.min(spec.expiresAt, this.binding!.execution.reservation.expiresAt);
+    const before = this.host.now();
+    check(before < deadline, 'codex_expired');
+    this.requireProof(spec, 'execute', before);
+    if (spec.intent.kind === 'native_resume') this.requireProof(spec, 'native_resume', before);
+    checkedAdmission(this.host.assertCurrent?.());
+    // A synchronous lease or durable claim lookup can cross an expiry.
+    const now = this.host.now();
+    check(before <= now && now < deadline, 'codex_expired');
+    this.requireProof(spec, 'execute', now);
+    if (spec.intent.kind === 'native_resume') this.requireProof(spec, 'native_resume', now);
+    return now;
   }
 
   async start(spec: RunSpec, owner: ExecutionOwner, value: StartInput) {
@@ -218,9 +238,14 @@ export class CodexAdapter implements AgentAdapter {
     check(input && this.binding);
     spec = structuredClone(spec);
     owner = structuredClone(owner);
-    const session = this.validate(spec, owner, input);
-    this.ready(spec);
-    this.claimed = true;
+    check(!this.checking, 'codex_binding');
+    this.checking = true;
+    let session: Session;
+    try {
+      session = this.validate(spec, owner, input);
+      this.ready(spec);
+      this.claimed = true;
+    } finally { this.checking = false; }
     const { cwd, checkpointId, transport } = this.binding;
     const turn = new Turn(spec, session, checkpointId, this.host, cwd);
     const run = { get events() { return turn.evidence.events; }, completion: turn.evidence.completion,
@@ -285,7 +310,7 @@ export class CodexAdapter implements AgentAdapter {
       for (const [method, params] of early.splice(0)) turn.receive(method, params);
       if (this.host.verifyProvider) await this.host.verifyProvider(rpc);
       await identity(rpc, this.profile, !!this.host.verifyProvider);
-      this.host.beforeTurn?.();
+      checkedAdmission(this.host.beforeTurn?.());
       this.ready(spec);
       for (const [method, params] of early.splice(0)) turn.receive(method, params);
       requestedTurn = true;
@@ -294,7 +319,7 @@ export class CodexAdapter implements AgentAdapter {
       check(started.status === 'inProgress' && started.error === null && Array.isArray(started.items)
         && !started.items.length && ['full', 'notLoaded', 'summary'].includes(token(started.itemsView)));
       turn.turnId = token(started.id);
-      this.active = { rpc, owner, threadId, turn };
+      this.active = { rpc, owner, threadId, turn, cancelling: false };
       void rpc.closed.then(clean => turn.finish(clean));
       void run.completion.then(() => { this.active = undefined; rpc.close(); });
       rpc.notification = (method, params) => {
@@ -318,7 +343,10 @@ export class CodexAdapter implements AgentAdapter {
     const active = this.active;
     check(active && equal(active.owner, owner) && expectedTurnId === active.turn.turnId
       && typeof input === 'string' && Buffer.byteLength(input) <= this.binding!.execution.attempt.spec.maxInputBytes);
-    this.requireProof(this.binding!.execution.attempt.spec, 'steer');
+    check(!active.cancelling && !active.turn.reported, 'codex_disconnected');
+    const spec = this.binding!.execution.attempt.spec;
+    this.requireProof(spec, 'steer', this.ready(spec));
+    check(!active.cancelling, 'codex_disconnected');
     const reply = await active.rpc.request('turn/steer', { threadId: active.threadId, expectedTurnId, input: inputText(input) });
     if (reply.turnId !== expectedTurnId) {
       active.rpc.close();
@@ -330,6 +358,8 @@ export class CodexAdapter implements AgentAdapter {
     const active = this.active;
     check(active && equal(active.owner, owner));
     this.requireProof(this.binding!.execution.attempt.spec, 'cancel');
+    check(!active.cancelling && !active.turn.reported, 'codex_disconnected');
+    active.cancelling = true;
     const ack = await active.rpc.request('turn/interrupt', { threadId: active.threadId, turnId: active.turn.turnId });
     if (Object.keys(ack).length) {
       active.rpc.close();

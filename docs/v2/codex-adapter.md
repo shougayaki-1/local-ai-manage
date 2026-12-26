@@ -23,6 +23,8 @@ discovery は版、バイナリ、経路、アカウントと認証世代、モ�
 
 ## Supervisor と Domain の境界
 
+起動と途中指示では、Host が提供する同期的な許可確認の後に期限を照合する。許可失効後も所有者と有効な取消能力を確認できる場合は停止を要求できる。中断要求後は応答を待つ間も同じターンへの中断再送と新しい途中指示を拒否する。
+
 1. 観測には CodexHost と Profile を渡す。実行にはさらに保存した launching Execution、継続元の保存値、照合済み絶対 cwd、候補用の新規 Checkpoint UUID、transport を渡す。1インスタンス1回の start。起動許可、並列排他、Pause、消費上限、再起動後の再実行防止は Supervisor と Domain で確認する。
 2. CodexHost.connect はプロセスを所有する Supervisor の境界。実測した Invocation と専用のバイナリ stdout / stdin を返す。要求のコピーを証明として扱わない。Supervisor はバイナリ、owner、RunSpec、Worktree の実体、設定と資格情報の隔離、追加支出禁止を保証する。CODEX_HOME は管理ルート配下の `<profile UUID>/<generation>`。親の認証変数、共有 Keychain、外部 SQLite 保存先、プロジェクト設定の上書き、symlink による逸脱を許さない。exec 用 schema は指定内容を Worktree 外に用意する。プロセスごとの stderr 処理、期限、切断、回収も Supervisor の責務。
 3. Adapter は送信元と応答 ID を照合し、保存された claim と Session 全体を比較する。native ID は thread.id。サービス内の thread.sessionId と Domain の Session UUID は別。新規 UUID はローカルで生成する。実効モデル、強度、cwd、承認設定、sandbox が一致しない場合は停止する。exec は返却後まで thread ID を確認できないため、実行前の同一性を固定できない環境では許可しない。
