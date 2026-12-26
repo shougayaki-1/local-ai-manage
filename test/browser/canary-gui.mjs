@@ -11,8 +11,25 @@ import { canaryScenario } from '../fixtures/runtime-canary.ts';
 
 const output = process.env.RUNTIME_GUI_SCREENSHOTS;
 if (output) await mkdir(output, { recursive: true });
-const fixture = await canaryScenario();
-const server = await openStatusServer({ ...fixture, intervalMs: 350, webRoot: 'dist/runtime' });
+const faults = { holdProof: true, loseDraftResponse: true };
+const fixture = await canaryScenario(Date.now, faults);
+// Delay only the HTTP acknowledgement. The original operator grant, command
+// validation and synthetic scheduler still handle every mutation.
+let interrupt;
+const actions = {
+  menu: grant => fixture.actions.menu(grant),
+  async execute(grant, command) {
+    const pause = interrupt;
+    interrupt = undefined;
+    const result = await fixture.actions.execute(grant, command);
+    if (pause) {
+      pause.committed.resolve(result);
+      await pause.resume.promise;
+    }
+    return result;
+  },
+};
+const server = await openStatusServer({ ...fixture, actions, intervalMs: 350, webRoot: 'dist/runtime' });
 const problems = new Set(), requests = new Set();
 const current = () => fixture.display.read(fixture.scope);
 let browser, dropNextStream = false, dropped = 0, streams = 0;
@@ -82,6 +99,49 @@ try {
     await send(candidate, 'Issueを取得');
     await navigate('Issue');
   }
+  async function interruptLaunch() {
+    const sent = requests.size;
+    const pause = { committed: Promise.withResolvers(), resume: Promise.withResolvers() };
+    interrupt = pause;
+    let timer, attempt, cursor;
+    try {
+      await button(dialog, 'この設定で合成実行').click();
+      const result = await Promise.race([
+        pause.committed.promise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(Error('Launch did not settle')), 15000); }),
+      ]);
+      assert.equal(result.status, 'held');
+      assert.equal(result.reason, 'reconciling');
+      cursor = result.cursor;
+      attempt = current().tasks[0].attempt;
+      assert.equal(attempt.reservation, 'reconciling');
+      assert.equal(attempt.gateConfirmed, false);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+    } finally {
+      clearTimeout(timer);
+      interrupt = undefined;
+      pause.resume.resolve();
+    }
+    await ready();
+    await button(panel, '終了状態を再照合').waitFor();
+    assert.equal(requests.size, sent + 1);
+    assert.equal(current().cursor, cursor);
+    assert.deepEqual(current().tasks[0].attempt, attempt);
+    assert.equal(current().reviews.length, 0);
+    assert.equal(fixture.metrics().processes.length, 1);
+    for (const name of ['この設定で合成実行', 'この差分を検証', 'この差分を承認']) {
+      assert.equal(await button(page, name).count(), 0);
+    }
+    faults.holdProof = false;
+    await send(panel, '終了状態を再照合');
+    const settled = current().tasks[0].attempt;
+    assert.equal(settled.id, attempt.id);
+    assert.equal(settled.gateConfirmed, true);
+    assert.equal(settled.reservation, 'released');
+    assert.equal(settled.pendingReports, 0);
+    assert.equal(current().reviews[0].verification, 'unmeasured');
+    assert.equal(fixture.metrics().processes.length, 1);
+  }
   async function run(title) {
     const item = row(title).filter({ has: page.locator('strong').filter({ hasText: new RegExp('^' + (title === '次のIssue' ? '次のIssue：保存ボタンの文言' : title) + '$') }) });
     await send(item, '待機列に追加');
@@ -90,13 +150,15 @@ try {
     if (title === '見出しの修正') {
       await send(dialog, '高');
       await capture('canary-02-route');
+      await interruptLaunch();
+    } else {
+      await send(dialog, 'この設定で合成実行');
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      await navigate('ダッシュボード');
+      const decision = page.locator('.decision-open').filter({ hasText: title });
+      if ((await decision.getAttribute('aria-pressed') ?? await decision.getAttribute('aria-expanded')) !== 'true') await decision.click();
     }
-    await send(dialog, 'この設定で合成実行');
-    await page.keyboard.press('Escape');
-    await dialog.waitFor({ state: 'hidden' });
-    await navigate('ダッシュボード');
-    const decision = page.locator('.decision-open').filter({ hasText: title });
-    if ((await decision.getAttribute('aria-pressed') ?? await decision.getAttribute('aria-expanded')) !== 'true') await decision.click();
     await send(panel, 'この差分を検証');
   }
   async function accept(title) {
@@ -125,7 +187,22 @@ try {
     await send(panel, '合成Draft PRを作成', 'publication_unknown');
     assert.equal(fixture.metrics().drafts, before + 1);
     assert.equal(current().reviews.filter(r => r.draftPrId).length, before);
-    if (title === '見出しの修正') await capture('canary-04-response-loss');
+    if (title === '見出しの修正') {
+      await capture('canary-04-response-loss');
+      const cursor = current().cursor, sent = requests.size, pushes = fixture.metrics().pushes;
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await ready();
+      await button(panel, '合成Draft PRの結果を照合').waitFor();
+      assert.equal(await button(panel, '合成Draft PRを作成').count(), 0);
+      await navigate('Issue');
+      await row('次のIssue').first().waitFor();
+      assert.equal(await button(row('次のIssue'), '待機列に追加').count(), 0);
+      await navigate('ダッシュボード');
+      assert.equal(requests.size, sent);
+      assert.equal(current().cursor, cursor);
+      assert.equal(fixture.metrics().pushes, pushes);
+      assert.equal(fixture.metrics().drafts, before + 1);
+    }
     await send(panel, '合成Draft PRの結果を照合');
     assert.equal(fixture.metrics().drafts, before + 1);
     assert.equal(current().reviews.filter(r => r.draftPrId).length, before + 1);
