@@ -118,12 +118,19 @@ function taskView(db: DatabaseSync, e: Execution, row: Record<string, unknown>, 
   const { task, attempt, reservation } = e;
   const { id, projectId, issueId, status, checkpointId } = task;
   const confirmed = row.confirmed === 1;
+  // Conflict reports are retained after the accepted prefix for audit. Their
+  // duplicate cursors cannot contribute to progress or replace the session.
   const session = db.prepare(`SELECT json_extract(item,'$.session.id') AS id,
     json_extract(item,'$.session.status') AS status FROM journal WHERE attempt=? AND stream='events'
-    AND json_extract(item,'$.kind')='session' ORDER BY position DESC LIMIT 1`).get(attempt.id);
+    AND position<? AND json_extract(item,'$.kind')='session' ORDER BY position DESC LIMIT 1`)
+    .get(attempt.id, attempt.lastSequence);
   const progress = db.prepare(`SELECT COUNT(*) AS total FROM journal WHERE attempt=? AND stream='events'
-    AND json_extract(item,'$.kind')='progress'`).get(attempt.id)!;
-  const sessionId = attempt.sessionId ?? task.sessionId;
+    AND position<? AND json_extract(item,'$.kind')='progress'`).get(attempt.id, attempt.lastSequence)!;
+  // A handoff retains the old Task session for recovery, but that ID never
+  // identifies the replacement Attempt. Only a native resume can inherit it.
+  const intent = attempt.spec.intent;
+  const sessionId = attempt.sessionId ?? (intent.kind === 'native_resume' && intent.sessionId === task.sessionId
+    ? task.sessionId : null);
   // In the operations fixture, mandatory post-exit work runs automatically
   // through Gate confirmation, Inbox processing, ACK and dispatch settlement.
   // A transient blocked row during that interval is not a human decision.

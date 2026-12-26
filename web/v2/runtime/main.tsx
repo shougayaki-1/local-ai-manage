@@ -34,7 +34,7 @@ function App() {
     };
   }, []);
   if (view.snapshot) return <Suspense fallback={<LinearProgress aria-label="画面を読み込み中" />}>
-    <Workspace view={{ ...view, snapshot: view.snapshot }} refresh={feed.refresh} operator={operator} />
+    <Workspace view={{ ...view, snapshot: view.snapshot }} refresh={feed.refresh} expire={feed.expire} operator={operator} />
   </Suspense>;
   return <Box component="main" sx={{ mx: 'auto', p: 3, maxWidth: 680 }}>
     <h1>Local AI Manage v2</h1>

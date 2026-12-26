@@ -6,6 +6,8 @@ import { boundHistory, sessionHistory } from '../src/v2/runtime-status/projectio
 import { ownedFixture, sessionId } from './fixtures/owned.ts';
 import { decodeSnapshot, maxSnapshotBytes } from '../src/v2/runtime-status/decode.ts';
 import { historyLimit, type SessionEvent } from '../src/v2/runtime-status/contract.ts';
+import { audit } from './fixtures/scheduler.ts';
+import { controlScenario } from './fixtures/runtime-controls.ts';
 import { scenario } from './fixtures/runtime-status.ts';
 
 test('session history projects scoped journal headers without private agent data', async t => {
@@ -116,4 +118,49 @@ test('SQLite reads only the latest headers of the bound attempt and rejects mism
   assert.throws(() => sessionHistory(db, { ...e, attempt: { ...e.attempt, lastSequence: lastSequence + 1 } }), /display_binding/);
   db.prepare("UPDATE journal SET item=json_set(item,'$.attemptId','other') WHERE position=?").run(lastSequence - 1);
   assert.throws(() => sessionHistory(db, e), /display_binding/);
+});
+
+test('conflicting reports cannot inflate session totals or break other dashboard rows', async t => {
+  const f = await scenario(() => 1000);
+  t.after(f.close);
+  const before = f.display.read(f.scope);
+  const active = before.tasks.find(task => task.status === 'running')!;
+  const { intent } = f.scheduler.view().activeJobs.find(job => job.intent.taskId === active.id)!;
+  const report = { version: 1 as const, attemptId: intent.attemptId, sequence: 2, occurredAt: 1000, kind: 'progress' as const };
+  for (const messageRef of ['first-conflict', 'second-conflict']) {
+    await f.scheduler.ingest(intent, [{ ...report, messageRef }],
+      { ...audit, observedAt: 1000, eventAt: 1000 });
+  }
+  const after = f.display.read(f.scope);
+  const row = after.tasks.find(task => task.id === active.id)!;
+  assert.equal(row.recovery, 'review');
+  assert.equal(row.attempt?.session?.history, null);
+  assert.equal(row.attempt?.session?.progressEvents, 1);
+  assert.equal(row.attempt?.lastSequence, 2);
+  assert.equal(after.tasks.length, before.tasks.length);
+});
+
+test('handoff does not expose a prior session while the replacement attempt awaits its first report', async t => {
+  const f = await controlScenario(() => 1710000000000);
+  t.after(f.close);
+  const projectId = f.scope.projects[7]!;
+  const current = () => f.display.read(f.scope).tasks.find(task => task.projectId === projectId)!.attempt!;
+  const previous = current();
+  assert.ok(previous.session);
+  const grant = { ...f.scope, capabilities: f.capabilities, authorized: () => true };
+  const menu = f.actions.menu(grant);
+  const option = menu.actions.find(o => o.kind === 'handoff' && o.projectId === projectId && o.available)!;
+  const snapshots: typeof previous[] = [];
+  const result = await f.actions.execute({ ...grant, authorized() {
+    snapshots.push(current());
+    return true;
+  } }, { cursor: menu.cursor, requestId: randomUUID(), optionId: option.id });
+  assert.equal(result.status, 'applied');
+  const pending = snapshots.filter(attempt => attempt.number === 2 && !attempt.lastSequence);
+  assert.ok(pending.length);
+  assert.ok(pending.every(attempt => attempt.session === null));
+  const next = current();
+  assert.ok(next.session);
+  assert.notEqual(next.session.id, previous.session.id);
+  assert.deepEqual(next.session.history?.map(e => e.kind), ['session', 'progress']);
 });
