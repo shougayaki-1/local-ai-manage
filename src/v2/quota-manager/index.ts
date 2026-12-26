@@ -58,6 +58,7 @@ function record(db: DatabaseSync, policy: QuotaPolicy, sample: QuotaSample, now:
   const pool = policy.pools.find(p => p.id === o.poolId);
   requireQuota(pool, 'quota_topology');
   const window = gate(db, pool.id);
+  requireQuota(isTimestamp(o.topologyRevision), 'quota_sample');
   if (pool.revision !== o.topologyRevision) {
     // An obsolete topology is not evidence for the current mapping. A later
     // revision is not silently adopted during an admission or settlement.
@@ -171,12 +172,10 @@ export class QuotaManager {
     const result = this.#ledger.write(db => {
       const now = clockAt(db, this.#clock);
       if (now !== null) return record(db, configuration(db), sample, now, 'measured');
-      if (this.#ledger.integrated) {
-        const high = Number(db.prepare('SELECT high FROM control').get()?.high);
-        // Even "available" may be a lower balance than the old reading.
-        // Retain the sequence and any count, never spend it on a skewed clock.
-        record(db, configuration(db), sample, high, 'skew');
-      }
+      const high = Number(db.prepare('SELECT high FROM control').get()?.high);
+      // Even "available" may be a lower balance than the old reading.
+      // Retain the sequence and any count, never spend it on a skewed clock.
+      record(db, configuration(db), sample, high, 'skew');
       return null;
     });
     requireQuota(result !== null, 'quota_clock');
@@ -186,18 +185,16 @@ export class QuotaManager {
   /** Forward normalized runtime evidence as soon as received, not only at successful exit. */
   report(input: QuotaObservation) {
     const observation = snapshot(input);
-    return this.#ledger.write(db => {
+    const result = this.#ledger.write(db => {
       const now = clockAt(db, this.#clock);
-      // An integrated status-only report cannot grant units or reset a
-      // restriction. Keep the negative evidence on a slow reporting client
-      // without lowering the ledger's clock. Admission and numeric grants
-      // still require a fresh local read at or above this high-water mark.
-      if (now === null && this.#ledger.integrated) {
-        return project(db, configuration(db), observation, Number(db.prepare('SELECT high FROM control').get()?.high));
-      }
-      requireQuota(now !== null, 'quota_clock');
-      return project(db, configuration(db), observation, now);
+      if (now !== null) return project(db, configuration(db), observation, now);
+      // Persist negative evidence before reporting standalone clock failure.
+      // Status-only observations cannot grant units or reset a restriction.
+      const changed = project(db, configuration(db), observation, Number(db.prepare('SELECT high FROM control').get()?.high));
+      return this.#ledger.integrated ? changed : null;
     });
+    requireQuota(result !== null, 'quota_clock');
+    return result;
   }
 
   /** Reconcile against durable Domain/Gate state, never by simply expiring this list. */
@@ -272,7 +269,12 @@ export class QuotaManager {
     return this.#ledger.write(db => {
       const policy = configuration(db);
       const now = clockAt(db, this.#clock);
-      if (now === null) return blocked('clock');
+      if (now === null) {
+        // A rejected admission still carries shared status evidence. Project
+        // it without minting a hold or accepting any numerical credit.
+        if (expected) align(db, policy, pre, expected, Number(db.prepare('SELECT high FROM control').get()?.high));
+        return blocked('clock');
+      }
       const aligned = !expected || align(db, policy, pre, expected, now);
       const prior = db.prepare(`SELECT * FROM holds WHERE reservation=? OR attempt=? OR (repo=? AND run=?)`)
         .all(reservationId, attemptId, repositoryId, run);

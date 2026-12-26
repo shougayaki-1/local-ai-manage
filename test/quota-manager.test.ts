@@ -472,3 +472,62 @@ test('a newer topology quarantines the affected physical window across reopen an
     assert.equal(s.db.prepare(proposal(3)).kind, 'prepared');
   }
 });
+
+test('standalone clock rollback cannot discard a reduced balance or restriction on a shared pool', t => {
+  for (const kind of ['balance', 'restriction', 'admission'] as const) {
+    const s = setup(t);
+    s.clock.advance(2);
+    observe(s.db, sample(3, 2, 102), 2);
+    const slow = new QuotaManager(s.path, new FakeClock(101));
+    try {
+      const next = sample(1, 2, 101);
+      const limit = { ...next, status: 'limited', resetsAt: 130 } as const;
+      if (kind === 'admission') denial(slow.prepare(proposal(1), [limit, sample(2)]), 'clock');
+      else assert.throws(() => kind === 'balance' ? observe(slow, next, 0) : slow.report(limit), /quota_clock/);
+    } finally { slow.close(); }
+    s.reopen();
+    denial(s.db.prepare(proposal(2)), kind === 'balance' ? 'capacity_unknown' : 'quota_limited');
+    assert.equal(s.db.prepare(proposal(3)).kind, 'prepared');
+    observe(s.db, sample(1, 3, 102), 1);
+    if (kind !== 'balance') {
+      denial(s.db.prepare(proposal(2)), 'quota_limited');
+      s.clock.advance(28);
+      observe(s.db, sample(1, 4, 130), 1);
+    }
+    assert.equal(s.db.prepare(proposal(2)).kind, 'prepared');
+  }
+});
+
+test('a later sequence with a regressed provider timestamp still fences the known reset', t => {
+  const s = setup(t);
+  s.clock.advance(2);
+  observe(s.db, sample(1, 2, 102), 1);
+  assert.equal(s.db.report({ ...sample(1, 3, 101), status: 'limited', resetsAt: 150 }), false);
+  s.reopen();
+  observe(s.db, sample(1, 4, 102), 1);
+  assert.equal(denial(s.db.prepare(proposal(2)), 'quota_limited').retryAt, 150);
+  s.clock.advance(48);
+  observe(s.db, sample(1, 5, 150), 1);
+  assert.equal(s.db.prepare(proposal(2)).kind, 'prepared');
+});
+
+test('two versions of a single unknown reset do not count as two independent limits', t => {
+  const s = setup(t);
+  for (const sequence of [2, 3, 4]) {
+    const limit = { ...sample(1, sequence), status: 'limited', resetsAt: null } as const;
+    assert.equal(s.db.report(limit), true);
+    assert.equal(s.db.report({ ...limit, validUntil: 499_999_999 }), false);
+  }
+  s.reopen();
+  s.clock.advance(600_000);
+  observe(s.db, sample(1, 5, s.clock.now()), 1);
+  assert.equal(s.db.prepare(proposal(2)).kind, 'prepared');
+});
+
+test('invalid topology revision cannot permanently quarantine an unchanged pool', t => {
+  const s = setup(t);
+  assert.throws(() => s.db.report({ ...sample(1, 2), topologyRevision: 1.5 }), /quota_sample/);
+  s.reopen();
+  observe(s.db, sample(1, 3), 1);
+  assert.equal(s.db.prepare(proposal(2)).kind, 'prepared');
+});

@@ -60,11 +60,26 @@ export function ingest(window: Window, pool: QuotaPool, sample: QuotaSample, now
   const prior = window.sample?.observation ?? null;
   requireQuota(observation.poolId === pool.id && observation.topologyRevision === pool.revision, 'quota_topology');
   if (prior && observation.sequence < prior.sequence) return false;
-  if (window.conflict !== null && observation.sequence <= window.conflict) return false;
+  if (window.conflict !== null && observation.sequence <= window.conflict) {
+    // Conflicting evidence cannot restore capacity. A later known reset on
+    // that same cursor can extend the hold without counting another failure.
+    if (observation.sequence === window.conflict && observation.status === 'limited'
+      && observation.resetsAt !== null && observation.resetsAt > now
+      && acceptQuotaObservation(null, observation, now) === observation) {
+      restrict(window, pool.id, observation.resetsAt, now);
+    }
+    return false;
+  }
   if (prior && observation.sequence === prior.sequence) {
     if (!isDeepStrictEqual(prior, observation)) {
       window.conflict = prior.sequence;
-      if (observation.status === 'limited') restrict(window, pool.id, observation.resetsAt, now);
+      // A conflicting copy of the same limit may extend a reset, but
+      // differences in freshness are not another independent failure.
+      if (observation.status === 'limited' && (prior.status !== 'limited'
+        || observation.resetsAt !== null && observation.resetsAt > now
+        || prior.resetsAt !== null && prior.resetsAt > now)) {
+        restrict(window, pool.id, observation.resetsAt, now);
+      }
     } else if (reading !== 'status') {
       if ((!window.statusOnly || window.sample?.remaining !== null) && sample.remaining !== window.sample?.remaining) {
         window.conflict = prior.sequence;
@@ -79,7 +94,11 @@ export function ingest(window: Window, pool: QuotaPool, sample: QuotaSample, now
     }
     return false;
   }
-  if (acceptQuotaObservation(prior, observation, now) !== observation || prior && observation.observedAt < prior.observedAt) {
+  const valid = acceptQuotaObservation(prior, observation, now) === observation;
+  if (!valid || prior && observation.observedAt < prior.observedAt) {
+    // A regressed provider timestamp cannot credit units. Retain the
+    // restriction from this otherwise valid, newer sequence exactly once.
+    if (valid && observation.status === 'limited') restrict(window, pool.id, observation.resetsAt, now);
     window.conflict = Number.isSafeInteger(observation.sequence) ? observation.sequence : prior?.sequence ?? 0;
     return false;
   }

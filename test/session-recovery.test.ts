@@ -366,3 +366,38 @@ test('unknown side effects retain both reservations even after independent exit'
   assert.equal(gateValue(ports.gate.status(repo)).run?.id, intent.gateRunId);
   assert.equal((await plan()).kind, 'hold');
 });
+
+test('native resume cannot roll back to an older session revision reported at a newer stream cursor', async t => {
+  const { ports, intent, audit, plan, reopen, sim } = await setup(t);
+  await ports.supervisor.start(intent, input, audit);
+  await ports.supervisor.ingest(intent, [
+    { ...sessionEvent, session: { ...active, revision: 2 } },
+    { ...sessionEvent, sequence: 2 },
+    complete(interrupted, 3),
+  ], audit);
+  assert.equal((await reconcileSession(ports, intent, audit)).kind, 'settled');
+  reopen();
+  const before = await ports.store.read(intent.taskId);
+  assert.equal(before?.execution.task.sessionId, savedSession.id);
+  assert.deepEqual(await plan(), { kind: 'hold', reason: 'binding' });
+  assert.deepEqual(await ports.store.read(intent.taskId), before);
+  assert.equal(sim.launches, 1);
+});
+
+test('repeated and increasing session revisions allow only the latest measured revision', async t => {
+  const { ports, intent, audit, plan, sim } = await setup(t);
+  await ports.supervisor.start(intent, input, audit);
+  await ports.supervisor.ingest(intent, [
+    sessionEvent,
+    { ...sessionEvent, sequence: 2 },
+    { ...sessionEvent, sequence: 3, session: { ...active, revision: 2 } },
+    complete(interrupted, 4),
+  ], audit);
+  assert.equal((await reconcileSession(ports, intent, audit)).kind, 'settled');
+  assert.equal((await plan()).kind, 'hold');
+  const measured = { ...savedSession, revision: 2 };
+  const result = await plan(o => ({ ...o, session: measured }));
+  assert.equal(result.kind, 'recommend');
+  assert.deepEqual(result.continuation, { kind: 'native_resume', session: measured });
+  assert.equal(sim.launches, 1);
+});
