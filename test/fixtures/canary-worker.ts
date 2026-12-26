@@ -4,9 +4,10 @@ import { isDeepStrictEqual as equal } from 'node:util';
 import { CodexAdapter, type CodexHost, type Invocation } from '../../src/v2/codex/adapter.ts';
 import { outputSchema } from '../../src/v2/codex/evidence.ts';
 import type { Profile } from '../../src/v2/codex/profile.ts';
-import { deferred, FakeAgentAdapter, fakeRun } from '../../src/v2/fakes.ts';
+import { openCode, type OpenCodeFaults } from './canary-opencode.ts';
+import { deferred } from '../../src/v2/fakes.ts';
 import type { LaunchIntent } from '../../src/v2/launch-intent.ts';
-import { parseId, type RunSpec, type Session } from '../../src/v2/model.ts';
+import type { RunSpec } from '../../src/v2/model.ts';
 import type { StartInput } from '../../src/v2/ports.ts';
 import { check } from '../../src/v2/runtime-status/catalog.ts';
 import type { FixtureLedger } from '../../src/v2/runtime-status/fixture-ledger.ts';
@@ -14,7 +15,7 @@ import type { ProcessHost, ProcessIdentity, Reconciler } from '../../src/v2/supe
 import type { Sources } from './control-projects.ts';
 import type { CanaryWork } from './canary-projects.ts';
 
-export type WorkerFaults = { abnormalExit?: boolean; holdProof?: boolean; lostAck?: boolean; wrongBytes?: boolean };
+export type WorkerFaults = OpenCodeFaults & { abnormalExit?: boolean; holdProof?: boolean; lostAck?: boolean; wrongBytes?: boolean };
 
 // Build the diff from an isolated one-file edit at execution time. The
 // pre-authorized catalog is an independent oracle, not the source of bytes.
@@ -133,29 +134,14 @@ function channels(work: CanaryWork, profile: Profile, intent: LaunchIntent, inpu
   return { host, cwd, close };
 }
 
-async function openCode(work: CanaryWork, intent: LaunchIntent, input: StartInput, source: Sources, abnormal: boolean) {
-  const { spec, row } = work;
-  const session: Session = { id: parseId(randomUUID()), revision: 1, taskId: spec.scope.taskId, createdBy: spec.attemptId,
-    nativeId: randomUUID(), namespace: spec.sessionNamespace, route: spec.route, worktree: spec.worktree, status: 'active' };
-  const h = { version: 1 as const, occurredAt: source.clock.now(), attemptId: spec.attemptId };
-  const agent = new FakeAgentAdapter(async () => {
-    const result = fakeRun([{ ...h, sequence: 1, kind: 'session', session },
-      { ...h, sequence: 2, kind: 'progress', messageRef: 'canary-opencode' }]);
-    result.complete(abnormal ? null : { ...h, sequence: 3, kind: 'complete', outcome: { kind: 'candidate', checkpointId: work.seal.id } });
-    return result.run;
-  }, row.runtime.capabilities);
-  check((await agent.discover()).some(c => c.operation === 'execute' && equal(c.route, spec.route)), 'route_denied');
-  return agent.start(spec, intent, input);
-}
-
 type Process = { intent: LaunchIntent; identity: ProcessIdentity; stopped: boolean; calls: string[];
   output?: ReturnType<typeof edit> };
 export function isolatedWorkers(source: Sources, resolve: (spec: RunSpec) => CanaryWork,
   ledger: () => FixtureLedger, faults: WorkerFaults, permit: () => void) {
   const processes = new Map<string, Process>();
   const host: ProcessHost = {
-    boot: 'synthetic-canary',
-    spawn(key, spec, intent, input) {
+    boot: 'synthetic-canary', requiresBoundContext: true,
+    spawn(key, spec, intent, input, context) {
       permit();
       const work = resolve(spec);
       const { row, seal } = work;
@@ -178,8 +164,9 @@ export function isolatedWorkers(source: Sources, resolve: (spec: RunSpec) => Can
         if (faults.lostAck) throw Error('lost_ack');
         const connect = async () => {
           if (row.agent.kind === 'opencode') {
-            proc.calls.push('opencode:execute');
-            return openCode(work, intent, input, source, abnormal);
+            check(context && equal(context.execution, execution), 'stale');
+            return openCode(work, intent, input, source, context, permit, proc.calls, faults,
+              exit.promise.then(() => proc.stopped), abnormal);
           }
           check(row.agent.kind === 'codex');
           const proofTransport = work.slot.ordinal === 7 ? 'exec' : 'app-server';

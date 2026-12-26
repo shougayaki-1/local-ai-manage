@@ -149,6 +149,10 @@ function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, u
     checkpointId: kind === 'handoff' ? cp.id : null };
   const execution = beginLaunch(reserveTask(task, { ...attempt, spec: current }, reservation, facts),
     { ...facts, capabilities, continuation });
+  if (overrides.boundIntent) Object.assign(execution, { launchIntent: overrides.boundIntent });
+  if (overrides.staleIntent) Object.assign(execution, { launchIntent: {
+    ...owner, ownerEpoch: 'old', taskId, worktree, engine: 'v2', repositoryId: '10', gateRunId: 'gate',
+  } });
   const adapter = new CodexAdapter(host, {
     home, loginSessionId: 's', account: facts.backend.account, agent: facts.agent, auth: facts.backend.profile,
     proofTransport: transport, proofs: capabilities,
@@ -158,7 +162,7 @@ function fixture(kind: StartInput['kind'] = 'fresh', overrides: Record<string, u
   const prompt = 'private';
   const input: StartInput = kind === 'native_resume' ? { kind, prompt, nativeId: native }
     : kind === 'handoff' ? { kind, prompt, checkpoint: cp } : { kind, prompt };
-  return { adapter, execution, requests, calls, send, input, get stdout() { return stdout; },
+  return { adapter, execution, requests, calls, send, input, host, get stdout() { return stdout; },
     start: () => adapter.start(current, owner, input) };
 }
 
@@ -953,5 +957,145 @@ test('Codex late process and search identifiers bind only after they become know
     const op = { type, id: 'operation', [field]: 'interacted' };
     await execOperation(op, op, true);
     await execOperation(op, { ...op, [field]: 'interrupted' }, false);
+  }
+});
+
+test('Codex rejects duplicate interrupts and new steering before and after the interrupt ACK', async () => {
+  const f = fixture();
+  const run = await f.start();
+  const first = f.adapter.cancel(owner);
+  const concurrent = f.adapter.cancel(owner).then(() => true, () => false);
+  const steer = f.adapter.steer(owner, 't', 'later').then(() => true, () => false);
+  await first;
+  const retry = await f.adapter.cancel(owner).then(() => true, () => false);
+  f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'interrupted' } });
+  assert.equal((await run.completion)?.outcome.kind, 'interrupted');
+  assert.deepEqual([await concurrent, await steer, retry], [false, false, false]);
+  assert.equal(f.requests.filter(r => r.method === 'turn/interrupt').length, 1);
+  assert.ok(!f.requests.some(r => r.method === 'turn/steer'));
+});
+
+test('Codex stale launch ownership fails before connecting', async () => {
+  const f = fixture('fresh', { staleIntent: true });
+  await assert.rejects(f.start(), /codex_binding/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('Codex explicitly conflicting account evidence overrides a matching login list', async () => {
+  for (const change of [{ userId: 'other' }, { requiresOpenaiAuth: false }]) {
+    const f = fixture('native_resume', { 'account/read': { account: { type: 'chatgpt' }, ...change } });
+    await assert.rejects(f.start(), /codex_auth/);
+    assert.ok(!f.requests.some(r => r.method === 'thread/resume' || r.method === 'turn/start'));
+  }
+});
+
+test('Codex revoked admission prevents steering but does not remove the stop path', async () => {
+  const f = fixture();
+  const run = await f.start();
+  f.host.assertCurrent = () => { throw Error('revoked'); };
+  const sent = await f.adapter.steer(owner, 't', 'later').then(() => true, () => false);
+  await f.adapter.cancel(owner);
+  f.stdout.end();
+  assert.equal(await run.completion, null);
+  assert.equal(sent, false);
+  assert.ok(!f.requests.some(r => r.method === 'turn/steer'));
+});
+
+test('Codex an asynchronous admission result is not a synchronous permit', async () => {
+  const f = fixture();
+  f.host.assertCurrent = async () => false;
+  await assert.rejects(f.start(), /codex_admission/);
+  assert.deepEqual(f.calls, []);
+});
+
+test('Codex a reentrant admission hook cannot spend one launch twice', async () => {
+  const f = fixture();
+  let nested: Promise<Run> | undefined;
+  f.host.assertCurrent = () => {
+    delete f.host.assertCurrent;
+    nested = f.start();
+  };
+  const outer = f.start();
+  assert.ok(nested);
+  const starts = await Promise.allSettled([outer, nested]);
+  f.stdout.end();
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(starts.map(r => r.status), ['fulfilled', 'rejected']);
+  for (const result of starts) if (result.status === 'fulfilled') assert.equal(await result.value.completion, null);
+});
+
+test('Codex cannot deliver a prompt when the last synchronous admission crosses a deadline', async () => {
+  for (const deadline of [capability.validUntil, reservation.expiresAt, 99]) {
+    const proofs = deadline === reservation.expiresAt ? capabilities.map(c => ({ ...c, validUntil: 300 })) : capabilities;
+    const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+    let now = 100;
+    f.host.now = () => now;
+    f.host.assertCurrent = () => {
+      if (f.requests.some(r => r.method === 'thread/start')) now = deadline;
+    };
+    await assert.rejects(f.start(), /codex_expired|codex_capability/);
+    assert.equal(f.requests.some(r => r.method === 'thread/start'), true);
+    assert.equal(f.requests.some(r => r.method === 'turn/start'), false);
+  }
+});
+
+test('Codex a claimed Gate run cannot supply a different repository or run at connection time', async () => {
+  const boundIntent = { ...owner, taskId, worktree, engine: 'v2', repositoryId: '10', gateRunId: 'gate' };
+  for (const change of [{ repositoryId: '11' }, { gateRunId: 'other' }]) {
+    const f = fixture('fresh', { boundIntent });
+    const supplied = { ...boundIntent, ...change };
+    await assert.rejects(f.adapter.start(spec, supplied, f.input), /codex_binding/);
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('Codex conflicts for one active capability cannot authorize execution or resume in either order', async () => {
+  for (const operation of ['execute', 'native_resume'] as const) {
+    const negative: Capability = { ...capability, id: id(950), operation, status: 'unsupported' };
+    for (const proofs of [[negative, ...capabilities], [...capabilities, negative]]) {
+      const f = fixture(operation === 'execute' ? 'fresh' : 'native_resume', {}, 'app-server', undefined, { proofs });
+      await assert.rejects(f.start(), /codex_capability/);
+      assert.equal(f.calls.length, 0);
+      assert.equal((await f.adapter.discover(route)).find(p => p.operation === operation)?.status, 'unknown');
+    }
+  }
+});
+
+test('Codex ignores unrelated negative proofs and keeps interruption independent of steering', async () => {
+  const negative: Capability = { ...capability, id: id(950), status: 'unsupported' };
+  const proofs: Capability[] = [{ ...negative, revision: 1 }, { ...negative, validUntil: 100 },
+    { ...negative, observedAt: 101 }, { ...negative, binaryIdentity: 'other' },
+    { ...negative, route: { ...route, model: 'other' } }, { ...negative, operation: 'steer' }, ...capabilities];
+  const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+  const run = await f.start();
+  await f.adapter.cancel(owner);
+  f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'interrupted', error: null } });
+  assert.equal((await run.completion)?.outcome.kind, 'interrupted');
+});
+
+test('Codex ambiguous cancellation discovery does not remove an existing owner-bound stop', async () => {
+  const proofs: Capability[] = [...capabilities, { ...capability, id: id(959), operation: 'cancel', status: 'unsupported' }];
+  const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+  assert.equal((await f.adapter.discover(route)).find(c => c.operation === 'cancel')?.status, 'unknown');
+  const run = await f.start();
+  await f.adapter.cancel(owner);
+  f.send('turn/completed', { threadId: native, turn: { ...empty, id: 't', status: 'interrupted', error: null } });
+  assert.equal((await run.completion)?.outcome.kind, 'interrupted');
+});
+
+test('Codex duplicate positive rows with overlapping lifetimes are not separate grants', async () => {
+  const proofs = [...capabilities, { ...capability, id: id<'capability'>(960), observedAt: 90, validUntil: 140 }];
+  const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+  await assert.rejects(f.start(), /codex_capability/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('Codex cannot use a blank runtime reference or ignore a conflicting row with an empty reference', async () => {
+  const blank = { ...capability, id: id<'capability'>(961), evidenceRef: '  ' };
+  for (const proofs of [[blank], [...capabilities, { ...blank, status: 'unsupported' as const }]]) {
+    const f = fixture('fresh', {}, 'app-server', undefined, { proofs });
+    await assert.rejects(f.start(), /codex_capability/);
+    assert.equal(f.calls.length, 0);
+    assert.equal((await f.adapter.discover(route)).find(c => c.operation === 'execute')?.status, 'unknown');
   }
 });
