@@ -19,6 +19,7 @@ import { agentName, approval, freshness, gateState, identity, instant, poolWindo
 import type { View } from './feed.ts';
 import { draftLabels } from './operation-labels.ts';
 import { ActionInbox } from './ActionInbox.tsx';
+import { ReviewFiles } from './ReviewFiles.tsx';
 import { BatchResults } from './BatchResults.tsx';
 import { WorkList } from './WorkList.tsx';
 import { inboxRows, type Detail, type Select } from './decisions.ts';
@@ -421,6 +422,8 @@ export function Workspace({ view, refresh, operator }: {
           {warning}
           <OperationNotice />
           {detailContent && detail.kind === 'issue' && <IssueProgress issueId={detail.id} select={setDetail} />}
+          {detailContent && connected && !s.readOnly && detail.kind === 'review' && operation.stage === 'ready'
+            && <ReviewFiles s={s} menu={operation.menu} taskId={detail.id} />}
           {detailContent && <OperationPanel target={detail} />}
           {detailContent?.[1] ?? 'このデータは現在の状態に含まれていません。'}
         </Stack>

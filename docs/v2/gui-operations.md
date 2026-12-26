@@ -30,6 +30,8 @@ npm run preview:operations
 4. **見出しの修正** は検証前で解説も未生成です。「この差分を検証」の後、内容を確認します。**リンクの文言** は指定の「戻る」に対して「戻るる」となり、検証に失敗する例です。要修正の理由は読めますが承認できません。修正依頼の記録と、検証失敗後に人が「新しいセッションに引き継ぐ」を選ぶことは別です。レビュー一覧でも対象を選んで比較できます。
 5. **ページ移動** は「終了状態を再照合」で確認します。再開は別操作で、以前とは別の Attempt で同じ Session を再開する例です。**入力欄の改善** は合成アカウントの期限切れです。プレビュー自体の認証切れとは別で、ここから実際のログインや認証情報の変更はできません。
 
+レビュー一覧から対象を開くと、照合できた合成例に限り **ファイル別の変更** が表示されます。変更前後の1行、指定文言と検証結果、差分の承認状態を確認できます。**照合したSHA-256を表示** で、末尾の改行を含む各ファイルと保存差分の照合値を確認できます。表示や開閉でチェックや承認が入ることはありません。対象や権限が変わったとき、検証が未実施のとき、証拠が期限切れのときには表示しません。
+
 **解説の出所と限界**：実装担当の原稿作成、変更自体の独立レビュー、別担当による原稿と差分の照合はすべて合成例です。実際の AI 生成・外部レビューには未接続です。提案は参考情報で、サーバーの承認条件を変更しません。解説が未生成・未検証・無効なら本文、画像、提案を表示せず、理由と手元で確認できる記録を表示します。
 
 - サーバーはリポジトリ、実行仕様（対象・Attempt・期限など）、確定した Checkpoint、比較元と HEAD、差分本文、検証結果と独立レビューを組にして保存記録と照合します。解説の文章、処理図、前後の PNG の SHA-256 が別担当の確認した組と一致することも検査します。読み出し時に確認済みの記録を捏造しません。
@@ -67,7 +69,7 @@ npm run preview:operations
 ## 再現試験
 
 ```sh
-node --experimental-strip-types --test test/v2-runtime-gui.test.ts test/v2-operations-gui.test.ts test/v2-workbench-gui.test.ts test/v2-review-brief.test.ts
+node --experimental-strip-types --test test/v2-runtime-gui.test.ts test/v2-operations-gui.test.ts test/v2-workbench-gui.test.ts test/v2-review-brief.test.ts test/v2-review-files.test.ts
 npm run build:runtime
 npm run test:runtime-gui
 npm run test:operations-gui
